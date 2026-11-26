@@ -1,7 +1,7 @@
 //go:build linux
 
 // Package afpacket drives a NIC through an ordinary AF_PACKET socket: a
-// TPACKET_V3 memory-mapped ring on receive, and batched sendmmsg on transmit.
+// memory-mapped ring on receive, and batched sendmmsg on transmit.
 //
 // It is the backend that works everywhere. There is no hardware requirement, no
 // driver requirement, no cgo, and nothing to load: if the interface exists and
@@ -28,7 +28,10 @@
 // Different queues of one Device are independent and may run concurrently.
 //
 // The receive path is a TPACKET_V3 memory-mapped ring; see tpacket.go for how
-// it works and why it is a ring rather than recvmmsg.
+// it works and why it is a ring rather than recvmmsg. That ring hands packets
+// over in blocks, which is what makes it fast and also what makes a lone
+// packet wait up to a millisecond in it. [WithLowLatency] selects a TPACKET_V2
+// ring instead, which hands over each packet as it arrives; see tpacket2.go.
 package afpacket
 
 import (
@@ -61,7 +64,7 @@ type Device struct {
 	// RxQueues so that Close unmaps the ones a failed Open created before any
 	// queue existed. Closing a packet socket does not unmap its ring, and a
 	// live mapping keeps the socket alive and still taking its fanout share.
-	rings   []*ring
+	rings   []rxRing
 	closeMu sync.Mutex
 	closed  bool
 }
@@ -131,7 +134,7 @@ func Open(iface string, opts ...Option) (d *Device, err error) {
 		base += perQueue
 	}
 	for i := 0; i < cfg.rxQueues; i++ {
-		q, err := newRxQueue(d.region, d.socks[i], d.rings[i], base, perQueue)
+		q, err := newRxQueue(d.region, d.socks[i], d.rings[i], cfg.gso, cfg.multiBuffer, base, perQueue)
 		if err != nil {
 			return nil, err
 		}
@@ -153,7 +156,7 @@ func fanoutGroup() uint16 { return uint16(rand.Uint32()) }
 
 // openSocket creates one AF_PACKET socket bound to the interface, gives it a
 // receive ring if it needs one, and joins it to the fanout group last.
-func (d *Device) openSocket(index int, wantRing, fanout bool, group uint16) (int, *ring, error) {
+func (d *Device) openSocket(index int, wantRing, fanout bool, group uint16) (int, rxRing, error) {
 	// A socket with no ring never receives, so it is bound with protocol 0,
 	// which registers no receive hook at all. Bound with ETH_P_ALL instead, as
 	// this once was, the kernel copies every frame on the wire into a receive
@@ -184,7 +187,7 @@ func (d *Device) openSocket(index int, wantRing, fanout bool, group uint16) (int
 	unix.SetsockoptInt(fd, unix.SOL_PACKET, packetQdiscBypass, 1)
 	unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, d.cfg.socketBuffer)
 	unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_SNDBUF, d.cfg.socketBuffer)
-	// PACKET_AUXDATA is not what carries the VLAN tag here -- TPACKET_V3 puts
+	// PACKET_AUXDATA is not what carries the VLAN tag here -- either ring puts
 	// it in the frame header -- so this failing costs nothing.
 	unix.SetsockoptInt(fd, unix.SOL_PACKET, packetAuxdata, 1)
 	if d.cfg.promiscuous && wantRing {
@@ -204,7 +207,8 @@ func (d *Device) openSocket(index int, wantRing, fanout bool, group uint16) (int
 				"support offload passthrough here; open without WithGSO)", d.iface, err)
 		}
 	}
-	var r *ring
+	// An interface, so it is nil and not a nil *ring when there is no ring.
+	var r rxRing
 	if wantRing {
 		// The ring has to exist before the socket joins the fanout group. A
 		// socket that joins first is handed its share of the traffic straight
@@ -212,7 +216,12 @@ func (d *Device) openSocket(index int, wantRing, fanout bool, group uint16) (int
 		// never releases a block -- the reader then waits forever on a socket
 		// whose drop counter is climbing.
 		var err error
-		if r, err = setupRing(fd, d.cfg.gso, d.cfg.multiBuffer); err != nil {
+		if d.cfg.lowLatency {
+			r, err = setupRing2(fd, d.cfg.gso, d.cfg.multiBuffer, d.mtu, d.cfg.socketBuffer)
+		} else {
+			r, err = setupRing(fd, d.cfg.gso, d.cfg.multiBuffer)
+		}
+		if err != nil {
 			unix.Close(fd)
 			return -1, nil, fmt.Errorf("afpacket: receive ring on %s: %w", d.iface, err)
 		}

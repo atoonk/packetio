@@ -7,8 +7,9 @@ It is also by far the slowest - roughly **1-2 Mpps**, against 66 for Direct
 Verbs. It is here so that code written against this library runs anywhere, and
 as the floor the other backends are measured against.
 
-Receive is a TPACKET_V3 mmap ring; transmit is batched `sendmmsg`. A transmit
-ring was tried and measured slower, so it is deliberately absent.
+Receive is a TPACKET_V3 mmap ring, or a TPACKET_V2 one under
+[`WithLowLatency`](#low-latency-receive); transmit is batched `sendmmsg`. A
+transmit ring was tried and measured slower, so it is deliberately absent.
 
 ## What you need
 
@@ -34,6 +35,7 @@ run as written.
     WithPromiscuous()
     WithGSO()                 segmentation and checksum metadata per frame
     WithMultiBuffer()         a received packet may span several frames
+    WithLowLatency()          wake the reader for every packet, not once a millisecond
 
 There is no `WithSteering` and no affinity option, and both absences are
 deliberate - see below.
@@ -124,6 +126,54 @@ descriptors:
 Transmit has always been able to do this: hand `Transmit` a chain marked the
 same way and the kernel gathers it. `Capabilities().MultiBuffer` reports both
 halves.
+
+## Low-latency receive
+
+By default the kernel hands packets over a block at a time, and a block that
+is not full is handed over a millisecond after its first packet. Under load
+that is free batching. For a ping, or one request waiting for its answer, it
+is a millisecond of waiting at every receive queue on the path.
+
+```go
+d, _ := afpacket.Open("eth0", afpacket.WithLowLatency())
+```
+
+With the option the ring holds one slot per packet and `Poll` returns as each
+packet is stored.
+
+| | default | `WithLowLatency` |
+| --- | ---: | ---: |
+| one packet sent to reader running, veth pair | 0.9 ms | 0.01 ms |
+| ping between two pods on two nodes, four queues each way | 5.06 ms | 0.13 ms |
+| HTTP on one connection, same path | 203 req/s | 8,316 req/s |
+| receive ring per queue, MTU 1500 | 10 MiB | 4 MiB |
+
+Slots are sized for the interface MTU as it is at `Open`: 2048 bytes at 1500,
+16384 at 9000. A packet larger than a slot (a super-frame under `WithGSO`, or
+a full-size packet after the MTU was raised) stays on the socket's receive
+queue and is fetched with one `recvfrom`. `Stats().Backend["socket_copies"]`
+counts those.
+
+What you give up is the batching. A forwarder that sends each packet on as it
+arrives spends more per packet, and so does the next hop. On the same two
+nodes, flooded with 1400-byte packets, the daemon used 40% more CPU per packet
+at 130,000 packets a second and delivered a third fewer at the ceiling.
+`Waiting(n)` on the queue reports whether a batch of `n` is ready, so a busy
+caller can hold off a read for a few tens of microseconds and an idle one need
+not:
+
+```go
+rx := d.Rx(0)
+if busy && !rx.Waiting(16) {
+        // come back shortly; a batch is still forming
+}
+```
+
+The mode depends on `PACKET_COPY_THRESH`, a socket option few programs set. It
+has been run on Linux 6.8, on veth and virtio interfaces. It has not been run
+on a hardware NIC or another kernel. `Stats().Backend["copy_mismatch"]` counts
+a packet whose two halves disagree, which is what a kernel that behaves
+differently would produce, and it should stay at zero.
 
 ## Why there is no steering
 

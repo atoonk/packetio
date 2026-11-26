@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+**afpacket: `WithLowLatency`, a receive ring that wakes its reader for every
+packet.** The default TPACKET_V3 ring hands packets over a block at a time,
+and a block that is not full is handed over when its 1 ms retire timer fires.
+A lone packet therefore waits up to a millisecond at every receive queue on
+its path. The option selects a TPACKET_V2 ring instead: one slot per packet,
+no timer. Slots are sized for the interface MTU at `Open` (2048 bytes at 1500,
+16384 at 9000), and `PACKET_COPY_THRESH` keeps anything larger, such as a
+segmentation super-frame, whole on the socket's receive queue, from where it
+is fetched with one `recvfrom` in its place in the order. The default is
+unchanged. Measured on a veth pair, one packet sent to a parked reader running:
+0.9 ms to 0.01 ms. Measured between two Kubernetes pods on two nodes (KVM
+guests, Linux 6.8, four such queues on the path each way): ping 5.06 to
+0.13 ms, HTTP on one connection 203 to 8,316 requests a second, bulk TCP 9.4
+to 21.6 Gbit/s. The ring is 4 MiB a queue where the default is 10. The cost is
+the batching the block gave for free: a forwarder that sends each packet on as
+it arrives used 40% more CPU per packet at 130,000 packets a second, and a
+flood of 1400-byte UDP delivered 1.4 to 1.8 Gbit/s where the default delivers
+2.5 to 2.8. `RxQueue.Waiting(n)` reports whether a batch of `n` is ready, so
+a caller can batch for itself when it is busy. New counters in
+`Stats().Backend` for such a queue: `socket_copies` and `copy_mismatch`. Not
+measured: hardware NICs, kernels other than 6.8. Tests: the slot reader over
+rings laid out by hand, including forged headers and a socket queue out of
+step; on veth, the conformance suite over the new ring, the offset the kernel
+stores a packet at, super-frames whole and chained, jumbo frames in a slot and
+through the queue, the VLAN tag restored on both rings, and a flood that
+overflows the ring and the socket buffer together with nobody reading, after
+which every packet delivered is a packet that was sent and the queue is empty.
+
 **mlx5: IPv6 and TCP are spread across the receive queues.** The receive
 group had one hash, over the IPv4 addresses and the UDP ports. A packet with
 none of those fields got no hash and went to the first queue, so all IPv6

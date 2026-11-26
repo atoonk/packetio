@@ -26,6 +26,9 @@ type config struct {
 	// multiBuffer lets a received packet span several frames; see
 	// WithMultiBuffer.
 	multiBuffer bool
+
+	// lowLatency selects the slot ring on receive; see WithLowLatency.
+	lowLatency bool
 }
 
 func defaults() config {
@@ -225,6 +228,43 @@ func (c *config) resolve() {
 // unfinished, because no one frame holds all the bytes it covers; the caller
 // finishes it after reassembly, and nothing detects the omission.
 func WithMultiBuffer() Option { return func(c *config) { c.multiBuffer = true } }
+
+// WithLowLatency makes a receive queue ready the moment a packet arrives.
+//
+// By default a packet is handed over with the block of the ring it was written
+// into, and a block that is not full is handed over a millisecond after its
+// first packet. That is what a capture or a forwarder under load wants: one
+// wakeup per block of forty packets. It is the wrong trade for traffic that is
+// one packet and then a wait for the answer, because every such packet sits
+// out the millisecond at every receive queue on its path. Measured on a veth
+// pair, from sending one packet to a parked reader running: 0.9 ms by default
+// and 0.01 ms with this option. Measured between two Kubernetes pods on two
+// nodes, with four such queues on the path each way: a ping took 5 ms and one
+// connection carried 200 requests a second, against 0.13 ms and 8,300 with it.
+//
+// With it the ring is one slot per packet and [RxQueue.Poll] returns as each
+// packet is stored. Slots are sized for the interface MTU as it is when the
+// device is opened; anything bigger -- a segmentation super-frame under
+// [WithGSO], or a full-size packet after the MTU was raised -- is taken from
+// the socket's receive queue instead, at one system call a packet, and counted
+// in Stats().Backend["socket_copies"]. The ring is 4 MiB a queue, 8 MiB at an
+// MTU of 9000, where the default is 10, or 18 with [WithGSO].
+//
+// What it gives up is the batching the block did for free. A receiver that
+// forwards each packet as it arrives spends more per packet than one handed
+// forty at a time, and so does whatever it forwards to. Measured on the same
+// two nodes with a flood of 1400-byte packets: 40% more CPU per packet at
+// 130,000 packets a second, and a third fewer packets delivered at the
+// ceiling. [RxQueue.Waiting] is there so that a caller can batch for itself
+// when it is busy and not when it is idle, which the kernel's timer could not
+// tell apart.
+//
+// It relies on PACKET_COPY_THRESH, a socket option of long standing that few
+// programs set. It has been run on Linux 6.8. Stats().Backend["copy_mismatch"]
+// counts the one thing that would show a kernel behaving differently, and
+// stays at zero where it does not. A device with no receive queues ignores the
+// option.
+func WithLowLatency() Option { return func(c *config) { c.lowLatency = true } }
 
 // WithPromiscuous puts the interface into promiscuous mode for as long as the
 // device is open, so it takes packets not addressed to it. The kernel undoes

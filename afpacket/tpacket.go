@@ -116,6 +116,32 @@ type tpacket3Hdr struct {
 	tpPad2       [8]uint8
 }
 
+// rxRing is a mapped receive ring: the V3 block ring below, or the V2 slot ring
+// in tpacket2.go that WithLowLatency selects. An RxQueue holds one and does not
+// know which.
+type rxRing interface {
+	// read copies ready packets into the buffers dst yields; see ring.read,
+	// whose contract both keep.
+	read(max int, dst func(i int) []byte, lens []int, offs []packetio.Offload, tss []uint64, cont []bool) int
+	// ready is how many packets are known to be waiting, without consuming
+	// them, and zero once the ring is unmapped.
+	ready() int
+	// waiting reports whether a batch of n is waiting; see RxQueue.Waiting.
+	waiting(n int) bool
+	counters() ringCounters
+	close() error
+}
+
+// ringCounters is what a ring has counted so far. copies and mismatch are the
+// slot ring's and stay zero on the block ring.
+type ringCounters struct {
+	packets       uint64
+	oversize      uint64
+	batchTooSmall uint64
+	copies        uint64
+	mismatch      uint64
+}
+
 // ring is one socket's mapped receive ring and the cursor into it. It is
 // walked by a single goroutine, so the cursor needs no lock.
 type ring struct {
@@ -220,6 +246,35 @@ func (r *ring) close() error {
 		return fmt.Errorf("unmapping rx ring: %w", err)
 	}
 	return nil
+}
+
+// ready reports how many packets the current block holds, without consuming
+// them.
+func (r *ring) ready() int {
+	if r.mem == nil {
+		return 0
+	}
+	if r.pending {
+		return int(r.numPkts)
+	}
+	bd := r.blockDesc(r.block)
+	if atomic.LoadUint32(&bd.blockStatus)&tpStatusUser == 0 {
+		return 0
+	}
+	return int(bd.numPkts)
+}
+
+// waiting reports whether the current block holds n packets or more. A block
+// is already a batch -- the kernel hands one over full, or a millisecond after
+// its first packet -- so this is rarely what decides anything here.
+func (r *ring) waiting(n int) bool { return r.ready() >= max(n, 1) }
+
+func (r *ring) counters() ringCounters {
+	return ringCounters{
+		packets:       r.packets.Load(),
+		oversize:      r.oversize.Load(),
+		batchTooSmall: r.batchTooSmall.Load(),
+	}
 }
 
 // blockDesc returns the header of ring block i. Indexing the mapped slice
@@ -464,7 +519,13 @@ func (r *ring) offloadFor(d uint32, tagLen int) packetio.Offload {
 	if !r.vnet {
 		return o
 	}
-	o = packetio.UnmarshalOffload(r.mem[d-packetio.OffloadHdrLen : d])
+	return shiftOffload(packetio.UnmarshalOffload(r.mem[d-packetio.OffloadHdrLen:d]), tagLen)
+}
+
+// shiftOffload moves a virtio header's offsets past a tag of tagLen bytes put
+// back in front of what they measure. See offloadFor for why each moves on its
+// own and why they saturate.
+func shiftOffload(o packetio.Offload, tagLen int) packetio.Offload {
 	if tagLen == 0 {
 		return o
 	}

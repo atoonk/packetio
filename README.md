@@ -538,7 +538,7 @@ region entirely and sends from your slices.
     mlx5                   Direct Verbs; see mlx5/README.md
     afxdp                  AF_XDP over go-afxdp; see afxdp/README.md
     dpdk                   a poll-mode driver in-process; see dpdk/README.md
-    afpacket               TPACKET_V3 and sendmmsg; see afpacket/README.md
+    afpacket               TPACKET_V3 or V2 and sendmmsg; see afpacket/README.md
 
 [BACKENDS.md](BACKENDS.md) is the contract a backend must honour;
 `internal/conform` is that contract as a runnable suite.

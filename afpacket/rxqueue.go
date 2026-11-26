@@ -28,8 +28,13 @@ import (
 type RxQueue struct {
 	region *region
 	fd     int
-	ring   *ring
+	ring   rxRing
 	pool   *pool.Frames
+
+	// What the ring was set up with: whether a packet may be laid across
+	// several frames, and whether a virtio header comes in front of each.
+	chain bool
+	vnet  bool
 
 	// wake is an eventfd in the poll set. Closing the socket does not wake a
 	// poll(2) already blocked on it, so without this a goroutine in Poll(-1)
@@ -65,7 +70,7 @@ type RxQueue struct {
 	closed atomic.Bool
 }
 
-func newRxQueue(r *region, fd int, rg *ring, firstFrame, frames int) (*RxQueue, error) {
+func newRxQueue(r *region, fd int, rg rxRing, vnet, chain bool, firstFrame, frames int) (*RxQueue, error) {
 	wake, err := unix.Eventfd(0, unix.EFD_CLOEXEC|unix.EFD_NONBLOCK)
 	if err != nil {
 		return nil, fmt.Errorf("afpacket: eventfd for the receive queue: %w", err)
@@ -74,6 +79,8 @@ func newRxQueue(r *region, fd int, rg *ring, firstFrame, frames int) (*RxQueue, 
 		region: r,
 		fd:     fd,
 		ring:   rg,
+		vnet:   vnet,
+		chain:  chain,
 		wake:   wake,
 		pool:   pool.New(firstFrame, frames, r.frameSize),
 		lens:   make([]int, rxFramesPerBlock),
@@ -174,22 +181,35 @@ func (q *RxQueue) Poll(timeout time.Duration) (int, error) {
 	}
 }
 
-// ready reports how many packets the current block holds, without consuming
+// ready reports how many packets the ring knows are waiting, without consuming
 // them. It takes ringMu because Poll's caller may be racing a Close.
 func (q *RxQueue) ready() int {
 	q.ringMu.Lock()
 	defer q.ringMu.Unlock()
-	if q.ring.mem == nil {
-		return 0
+	return q.ring.ready()
+}
+
+// Waiting reports whether a batch of n packets is waiting to be received,
+// without receiving them. It is for a caller that would rather take packets
+// several at a time and has to decide whether to take the few that are there
+// or look again shortly, which is the caller's decision to make and only
+// matters under [WithLowLatency]: there a queue is ready from its first
+// packet, where the default ring hands packets over a block at a time and has
+// done the batching already.
+//
+// A packet too big for a ring slot counts as a batch by itself. It is a
+// segmentation super-frame, which is tens of packets' worth of work, and the
+// connection that sent it is waiting for the acknowledgement.
+//
+// The cost is two reads of ring memory whatever n is, so it can be asked every
+// time round a loop. The answer can be true with fewer than n packets ready,
+// when the kernel is still writing one of them; it is never true for an empty
+// queue. Like Receive, it must not run during Close.
+func (q *RxQueue) Waiting(n int) bool {
+	if q.closed.Load() {
+		return false
 	}
-	if q.ring.pending {
-		return int(q.ring.numPkts)
-	}
-	bd := q.ring.blockDesc(q.ring.block)
-	if atomic.LoadUint32(&bd.blockStatus)&tpStatusUser == 0 {
-		return 0
-	}
-	return int(bd.numPkts)
+	return q.ring.waiting(n)
 }
 
 // Receive copies up to max packets out of the ring into free frames and returns
@@ -276,7 +296,7 @@ func (q *RxQueue) receive(max int, wantTimestamps bool) ([]packetio.Desc, []pack
 	// Only a chaining ring reports which slots continue into the next; a
 	// caller that never sees a chain never pays for the slice.
 	var cont []bool
-	if q.ring.chain {
+	if q.chain {
 		if cap(q.cont) < max {
 			q.cont = make([]bool, max)
 		}
@@ -347,7 +367,7 @@ func (q *RxQueue) receive(max int, wantTimestamps bool) ([]packetio.Desc, []pack
 	// Without a vnet header the kernel never reports a partial checksum, and
 	// this would still walk every descriptor to discover that; skip it
 	// outright on the configuration nearly everyone runs.
-	if !q.ring.vnet {
+	if !q.vnet {
 		return q.descs, q.offs[:got]
 	}
 	var completed []bool
@@ -391,7 +411,8 @@ func (q *RxQueue) NumFreeFrames() int { return q.pool.Len() }
 
 // NumReceived is at least how many packets Receive would return now: it counts
 // the block the ring is on, and Receive drains across every block that is
-// ready, so a busy queue often has more waiting than this reports.
+// ready, so a busy queue often has more waiting than this reports. Under
+// [WithLowLatency] it counts ready packets one by one and stops at 32.
 func (q *RxQueue) NumReceived() int {
 	if q.closed.Load() {
 		return 0
@@ -409,27 +430,43 @@ func (q *RxQueue) NumReceived() int {
 // dropped for not fitting, and Backend["batch_too_small"] is the part of that
 // caused by the caller's max rather than its frame size -- the part a bigger
 // batch would have fixed.
+//
+// Under [WithLowLatency] there are two more. Backend["socket_copies"] is how
+// many packets were too big for a ring slot and came through the socket queue
+// instead, one system call each: with segmentation offload that is every
+// super-frame and is expected, and without it a number that keeps pace with
+// Packets means the interface MTU was raised after the device was opened.
+// Backend["copy_mismatch"] should stay at zero; it counts packets from the
+// socket queue that were not the length their ring slot said, which would mean
+// the kernel does not keep the two in step the way this backend relies on.
 func (q *RxQueue) Stats() (packetio.RxStats, error) {
 	if !q.closed.Load() {
 		q.readKernelStats()
 	}
+	c := q.ring.counters()
+	backend := map[string]uint64{
+		// A block freeze is the signal that this reader is too slow: the
+		// kernel had no block to fill and had to wait for one back. The slot
+		// ring has no such event, and its losses are all in Dropped.
+		"freeze_q_count":  q.freeze.Load(),
+		"bad_checksum":    q.badCsum.Load(),
+		"oversize":        c.oversize,
+		"batch_too_small": c.batchTooSmall,
+		"pool_rejected":   q.pool.Rejected(),
+	}
+	if _, slots := q.ring.(*ring2); slots {
+		backend["socket_copies"] = c.copies
+		backend["copy_mismatch"] = c.mismatch
+	}
 	return packetio.RxStats{
-		Packets:   q.ring.packets.Load(),
+		Packets:   c.packets,
 		Batches:   q.batches.Load(),
 		Bytes:     q.bytes.Load(),
 		Polls:     q.polls.Load(),
 		PoolEmpty: q.empty.Load(),
-		Errors:    q.ring.oversize.Load() + q.badCsum.Load(),
+		Errors:    c.oversize + q.badCsum.Load(),
 		Dropped:   q.drops.Load(),
-		Backend: map[string]uint64{
-			// A block freeze is the signal that this reader is too slow: the
-			// kernel had no block to fill and had to wait for one back.
-			"freeze_q_count":  q.freeze.Load(),
-			"bad_checksum":    q.badCsum.Load(),
-			"oversize":        q.ring.oversize.Load(),
-			"batch_too_small": q.ring.batchTooSmall.Load(),
-			"pool_rejected":   q.pool.Rejected(),
-		},
+		Backend:   backend,
 	}, nil
 }
 

@@ -32,24 +32,51 @@ func TestConformanceTimestamps(t *testing.T) {
 		return d
 	}
 	conform.RunTimestamps(t, open, func(t *testing.T, _ conform.Device) int {
-		s, err := afpacket.Open(peer, afpacket.WithTxQueues(1), afpacket.WithRxQueues(0))
-		if err != nil {
-			t.Logf("cannot open a sender on %s: %v", peer, err)
-			return 0
-		}
-		defer s.Close()
-		n, err := s.TxQueue(0).SendFunc(8, func(i int, buf []byte) int {
-			return copy(buf, []byte{
-				0x02, 0, 0, 0, 0, 2, 0x02, 0, 0, 0, 0, 1, 0x08, 0x00,
-				byte(i), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-				0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-				0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-			})
+		return sendEight(t, peer)
+	})
+}
+
+// sendEight sends eight small frames from the far end of the pair and returns
+// how many the kernel took.
+func sendEight(t *testing.T, peer string) int {
+	s, err := afpacket.Open(peer, afpacket.WithTxQueues(1), afpacket.WithRxQueues(0))
+	if err != nil {
+		t.Logf("cannot open a sender on %s: %v", peer, err)
+		return 0
+	}
+	defer s.Close()
+	n, err := s.TxQueue(0).SendFunc(8, func(i int, buf []byte) int {
+		return copy(buf, []byte{
+			0x02, 0, 0, 0, 0, 2, 0x02, 0, 0, 0, 0, 1, 0x08, 0x00,
+			byte(i), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+			0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		})
-		if err != nil {
-			t.Fatalf("send: %v", err)
-		}
-		return n
+	})
+	if err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	return n
+}
+
+// The same two suites over the slot ring WithLowLatency selects. The contract
+// is the backend's, not the ring's, so every line of it has to hold for both.
+func TestConformanceLowLatency(t *testing.T) {
+	conform.Run(t, func(t *testing.T) packetio.Device {
+		d, _ := openOnVethPeer(t, afpacket.WithLowLatency())
+		return d
+	})
+}
+
+func TestConformanceTimestampsLowLatency(t *testing.T) {
+	var peer string
+	open := func(t *testing.T) packetio.Device {
+		d, p := openOnVethPeer(t, afpacket.WithLowLatency())
+		peer = p
+		return d
+	}
+	conform.RunTimestamps(t, open, func(t *testing.T, _ conform.Device) int {
+		return sendEight(t, peer)
 	})
 }
 
@@ -59,7 +86,7 @@ func openOnVeth(t *testing.T) packetio.Device {
 }
 
 // openOnVethPeer is openOnVeth, and also names the far end of the pair.
-func openOnVethPeer(t *testing.T) (packetio.Device, string) {
+func openOnVethPeer(t *testing.T, extra ...afpacket.Option) (packetio.Device, string) {
 	{
 		if os.Geteuid() != 0 {
 			t.Log("needs root to create a veth pair and open AF_PACKET sockets")
@@ -86,8 +113,8 @@ func openOnVethPeer(t *testing.T) (packetio.Device, string) {
 			exec.Command("sysctl", "-qw", "net.ipv6.conf."+n+".disable_ipv6=1").Run()
 			exec.Command("ip", "link", "set", n, "up").Run()
 		}
-		d, err := afpacket.Open(name, afpacket.WithTxQueues(1), afpacket.WithRxQueues(1),
-			afpacket.WithFrames(256))
+		d, err := afpacket.Open(name, append([]afpacket.Option{afpacket.WithTxQueues(1),
+			afpacket.WithRxQueues(1), afpacket.WithFrames(256)}, extra...)...)
 		if err != nil {
 			t.Logf("open: %v", err)
 			return nil, ""
