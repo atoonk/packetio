@@ -20,9 +20,14 @@ the batching the block gave for free: a forwarder that sends each packet on as
 it arrives used 40% more CPU per packet at 130,000 packets a second, and a
 flood of 1400-byte UDP delivered 1.4 to 1.8 Gbit/s where the default delivers
 2.5 to 2.8. `RxQueue.Waiting(n)` reports whether a batch of `n` is ready, so
-a caller can batch for itself when it is busy. New counters in
-`Stats().Backend` for such a queue: `socket_copies` and `copy_mismatch`. Not
-measured: hardware NICs, kernels other than 6.8. Tests: the slot reader over
+a caller can batch for itself when it is busy: a forwarder that held a busy
+queue for at most 100 microseconds, or until 32 packets waited, delivered the
+default ring's 2.5 Gbit/s again. New counters in
+`Stats().Backend` for such a queue: `socket_copies` and `copy_mismatch`.
+Measured on an Intel X550 (ixgbe) under a router between two hosts: ping
+through the router 3.75 to 0.16 ms, requests on one connection 220 to 6,119 a
+second, bulk TCP 9.3 Gbit/s on either ring with a million super-frames through
+the socket queue and no mismatch. Not measured: kernels other than 6.8. Tests: the slot reader over
 rings laid out by hand, including forged headers and a socket queue out of
 step; on veth, the conformance suite over the new ring, the offset the kernel
 stores a packet at, super-frames whole and chained, jumbo frames in a slot and

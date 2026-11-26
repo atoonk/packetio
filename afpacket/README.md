@@ -157,23 +157,33 @@ counts those.
 What you give up is the batching. A forwarder that sends each packet on as it
 arrives spends more per packet, and so does the next hop. On the same two
 nodes, flooded with 1400-byte packets, the daemon used 40% more CPU per packet
-at 130,000 packets a second and delivered a third fewer at the ceiling.
+at 130,000 packets a second and delivered two fifths fewer at the ceiling.
 `Waiting(n)` on the queue reports whether a batch of `n` is ready, so a busy
-caller can hold off a read for a few tens of microseconds and an idle one need
-not:
+caller can hold off a read and an idle one need not:
 
 ```go
 rx := d.Rx(0)
-if busy && !rx.Waiting(16) {
+if busy && !rx.Waiting(32) {
         // come back shortly; a batch is still forming
 }
 ```
 
+On those nodes a forwarder that held a queue for at most 100 microseconds,
+once it had carried 100 packets in a millisecond and until 32 were waiting,
+delivered what the default ring delivers at the ceiling (2.5 Gbit/s). A hold
+of 50 microseconds and 16 packets delivered 8% less, and 200 microseconds was
+no better than 100. A ping sharing the held queue took 0.28 ms, against 5.2 ms
+on the default ring.
+
 The mode depends on `PACKET_COPY_THRESH`, a socket option few programs set. It
-has been run on Linux 6.8, on veth and virtio interfaces. It has not been run
-on a hardware NIC or another kernel. `Stats().Backend["copy_mismatch"]` counts
-a packet whose two halves disagree, which is what a kernel that behaves
-differently would produce, and it should stay at zero.
+has been run on Linux 6.8: on veth and virtio interfaces, and on an Intel X550
+(ixgbe, 10 Gbit/s) under a router between two hosts. There a ping through the
+router took 0.16 ms against 3.75 on the default ring, one connection carried
+6,119 requests a second against 220, and bulk TCP ran at 9.3 Gbit/s on either
+ring, a million super-frames of it through the socket queue. It has not been
+run on another kernel. `Stats().Backend["copy_mismatch"]` counts a packet whose
+two halves disagree, which is what a kernel that behaves differently would
+produce, and it should stay at zero.
 
 ## Why there is no steering
 
@@ -213,6 +223,11 @@ if r, ok := d.RxQueue(0).(packetio.OffloadReceiver); ok {
 A received frame whose checksum is only the pseudo-header partial is completed
 on the way out, and a VLAN tag the kernel stripped is put back with the checksum
 offsets shifted to match.
+
+`Offload.HdrLen` on a received super-frame is a hint. The kernel reports how
+much of the packet it holds in one piece, which is the header length on veth
+and virtio and the whole first segment on ixgbe (1518 where the headers are
+70 bytes). Parse the headers, or count from `CsumStart`.
 
 ## Performance
 

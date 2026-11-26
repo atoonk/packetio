@@ -25,6 +25,12 @@ type Offload struct {
 
 	// HdrLen is how many bytes of headers (L2, L3 and L4 together) are
 	// replicated into every segment.
+	//
+	// On a frame received from the kernel, treat it as a hint. The kernel
+	// reports how much of the packet it holds in one piece: the header
+	// length on veth and virtio, the whole first segment (1518 for a tagged
+	// frame with 70 bytes of headers) on ixgbe. Parse the headers, or count
+	// from CsumStart, before relying on it.
 	HdrLen uint16
 
 	// GSOSize is the MSS: payload bytes per segment.

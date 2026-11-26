@@ -254,13 +254,14 @@ func WithMultiBuffer() Option { return func(c *config) { c.multiBuffer = true } 
 // forwards each packet as it arrives spends more per packet than one handed
 // forty at a time, and so does whatever it forwards to. Measured on the same
 // two nodes with a flood of 1400-byte packets: 40% more CPU per packet at
-// 130,000 packets a second, and a third fewer packets delivered at the
+// 130,000 packets a second, and two fifths fewer packets delivered at the
 // ceiling. [RxQueue.Waiting] is there so that a caller can batch for itself
 // when it is busy and not when it is idle, which the kernel's timer could not
 // tell apart.
 //
 // It relies on PACKET_COPY_THRESH, a socket option of long standing that few
-// programs set. It has been run on Linux 6.8. Stats().Backend["copy_mismatch"]
+// programs set. It has been run on Linux 6.8, on veth, virtio and an Intel
+// X550 (ixgbe); the README has the numbers. Stats().Backend["copy_mismatch"]
 // counts the one thing that would show a kernel behaving differently, and
 // stays at zero where it does not. A device with no receive queues ignores the
 // option.
