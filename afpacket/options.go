@@ -261,7 +261,8 @@ func WithMultiBuffer() Option { return func(c *config) { c.multiBuffer = true } 
 //
 // It relies on PACKET_COPY_THRESH, a socket option of long standing that few
 // programs set. It has been run on Linux 6.8, on veth, virtio and an Intel
-// X550 (ixgbe); the README has the numbers. Stats().Backend["copy_mismatch"]
+// X550 (ixgbe), and on veth on six more kernels from 5.4 to 7.0; the README
+// has the numbers. Stats().Backend["copy_mismatch"]
 // counts the one thing that would show a kernel behaving differently, and
 // stays at zero where it does not. A device with no receive queues ignores the
 // option.

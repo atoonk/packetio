@@ -180,10 +180,15 @@ has been run on Linux 6.8: on veth and virtio interfaces, and on an Intel X550
 (ixgbe, 10 Gbit/s) under a router between two hosts. There a ping through the
 router took 0.16 ms against 3.75 on the default ring, one connection carried
 6,119 requests a second against 220, and bulk TCP ran at 9.3 Gbit/s on either
-ring, a million super-frames of it through the socket queue. It has not been
-run on another kernel. `Stats().Backend["copy_mismatch"]` counts a packet whose
-two halves disagree, which is what a kernel that behaves differently would
-produce, and it should stay at zero.
+ring, a million super-frames of it through the socket queue.
+
+On veth it has also been run in virtual machines on Linux 5.4, 5.14 (RHEL 9),
+5.15, 6.1, 6.12 and 7.0: this package's tests, and the forwarding labs of a
+router built on it, with no failure the default ring does not have. It has not
+been run on a hardware NIC on a kernel other than 6.8.
+`Stats().Backend["copy_mismatch"]` counts a packet whose two halves disagree,
+which is what a kernel that behaves differently would produce. It stayed at
+zero on all seven, and it should stay at zero.
 
 ## Why there is no steering
 

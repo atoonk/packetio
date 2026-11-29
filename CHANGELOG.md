@@ -27,7 +27,9 @@ default ring's 2.5 Gbit/s again. New counters in
 Measured on an Intel X550 (ixgbe) under a router between two hosts: ping
 through the router 3.75 to 0.16 ms, requests on one connection 220 to 6,119 a
 second, bulk TCP 9.3 Gbit/s on either ring with a million super-frames through
-the socket queue and no mismatch. Not measured: kernels other than 6.8. Tests: the slot reader over
+the socket queue and no mismatch. On veth, the tests also pass on Linux 5.4,
+5.14 (RHEL 9), 5.15, 6.1, 6.12 and 7.0, with no mismatch. Not measured: a
+hardware NIC on a kernel other than 6.8. Tests: the slot reader over
 rings laid out by hand, including forged headers and a socket queue out of
 step; on veth, the conformance suite over the new ring, the offset the kernel
 stores a packet at, super-frames whole and chained, jumbo frames in a slot and
