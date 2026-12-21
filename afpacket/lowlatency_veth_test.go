@@ -260,111 +260,137 @@ func TestVethLowLatencySuperFrame(t *testing.T) {
 		{"one frame", []Option{WithGSO(), WithFrames(64)}, false},
 		{"chained across small frames", []Option{WithGSO(), WithMultiBuffer(), WithFrameSize(2048), WithFrames(512)}, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			a, b := vethPair(t)
-			opts := append([]Option{WithTxQueues(0), WithRxQueues(1), WithPromiscuous(), WithLowLatency()}, tc.opts...)
-			rx, err := Open(b, opts...)
-			if err != nil {
-				t.Skipf("GSO receive unavailable here: %v", err)
-			}
-			defer rx.Close()
-			tx, err := Open(a, WithTxQueues(1), WithRxQueues(0), WithGSO(), WithFrames(64))
-			if err != nil {
-				t.Skipf("GSO transmit unavailable here: %v", err)
-			}
-			defer tx.Close()
+		// A link that went down leaves ENETDOWN pending on the socket, and
+		// the receive of the first super-frame after it came back consumed
+		// it instead of the packet: the slot was released without its
+		// packet and the queue ran one ahead of the ring for good. So each
+		// shape runs on a link that never went down, on one that went down
+		// and came back, and on one opened down.
+		for _, start := range []string{"up", "flapped", "opened down"} {
+			t.Run(tc.name+"/"+start, func(t *testing.T) {
+				a, b := vethPair(t)
+				opts := append([]Option{WithTxQueues(0), WithRxQueues(1), WithPromiscuous(), WithLowLatency()}, tc.opts...)
+				if start == "opened down" {
+					setLink(t, b, "down")
+					opts = append(opts, WithAllowDown())
+				}
+				rx, err := Open(b, opts...)
+				if err != nil {
+					t.Skipf("GSO receive unavailable here: %v", err)
+				}
+				defer rx.Close()
+				tx, err := Open(a, WithTxQueues(1), WithRxQueues(0), WithGSO(), WithFrames(64))
+				if err != nil {
+					t.Skipf("GSO transmit unavailable here: %v", err)
+				}
+				defer tx.Close()
+				switch start {
+				case "flapped":
+					setLink(t, b, "down")
+					setLink(t, b, "up")
+					time.Sleep(50 * time.Millisecond)
+				case "opened down":
+					setLink(t, b, "up")
+					time.Sleep(50 * time.Millisecond)
+				}
 
-			// small, super, small, super, small: order across the two paths
-			// is what a reader that mishandles the queue gets wrong first.
-			const supers = 6
-			big := make([][]byte, supers)
-			q := tx.TxQueue(0)
-			otx := q.(packetio.OffloadTransmitter)
-			var sentOff packetio.Offload
-			for i := 0; i < supers; i++ {
-				seg, hdrLen, csumStart, csumOff := tcpSegment(20000 + 1448*i)
-				seg[54] = byte(i) // tell them apart
-				big[i] = seg
-				sentOff = packetio.Offload{
-					Flags:     packetio.OffloadNeedsCsum,
-					GSOType:   packetio.OffloadGSOTCPv4,
-					GSOSize:   1448,
-					HdrLen:    uint16(hdrLen),
-					CsumStart: uint16(csumStart),
-					CsumOff:   uint16(csumOff),
+				// small, super, small, super, small: order across the two paths
+				// is what a reader that mishandles the queue gets wrong first.
+				const supers = 6
+				big := make([][]byte, supers)
+				q := tx.TxQueue(0)
+				otx := q.(packetio.OffloadTransmitter)
+				var sentOff packetio.Offload
+				for i := 0; i < supers; i++ {
+					seg, hdrLen, csumStart, csumOff := tcpSegment(20000 + 1448*i)
+					seg[54] = byte(i) // tell them apart
+					big[i] = seg
+					sentOff = packetio.Offload{
+						Flags:     packetio.OffloadNeedsCsum,
+						GSOType:   packetio.OffloadGSOTCPv4,
+						GSOSize:   1448,
+						HdrLen:    uint16(hdrLen),
+						CsumStart: uint16(csumStart),
+						CsumOff:   uint16(csumOff),
+					}
+					sendFrames(t, tx, frame(byte(i), 200))
+					descs := q.Alloc(1)
+					if len(descs) != 1 {
+						t.Fatalf("no transmit frame")
+					}
+					descs[0].Len = uint32(copy(q.Region().Writable(descs[0]), seg))
+					if n, err := otx.TransmitOffload(descs, []packetio.Offload{sentOff}); err != nil || n != 1 {
+						t.Fatalf("super-frame %d: sent %d: %v (errno %d)", i, n, err, tx.Tx(0).LastErrno())
+					}
+					q.Complete(1 << 20)
 				}
-				sendFrames(t, tx, frame(byte(i), 200))
-				descs := q.Alloc(1)
-				if len(descs) != 1 {
-					t.Fatalf("no transmit frame")
-				}
-				descs[0].Len = uint32(copy(q.Region().Writable(descs[0]), seg))
-				if n, err := otx.TransmitOffload(descs, []packetio.Offload{sentOff}); err != nil || n != 1 {
-					t.Fatalf("super-frame %d: sent %d: %v (errno %d)", i, n, err, tx.Tx(0).LastErrno())
-				}
-				q.Complete(1 << 20)
-			}
 
-			rxq := rx.Rx(0)
-			var orx packetio.OffloadReceiver = rxq
-			type pkt struct {
-				data []byte
-				off  packetio.Offload
-			}
-			var got []pkt
-			var cur []byte
-			var curOff packetio.Offload
-			deadline := time.Now().Add(3 * time.Second)
-			for len(got) < 2*supers && time.Now().Before(deadline) {
-				if _, err := rxq.Poll(100 * time.Millisecond); err != nil {
-					t.Fatalf("poll: %v", err)
+				rxq := rx.Rx(0)
+				var orx packetio.OffloadReceiver = rxq
+				type pkt struct {
+					data []byte
+					off  packetio.Offload
 				}
-				ds, offs := orx.ReceiveOffload(64)
-				for i, d := range ds {
-					if cur == nil {
-						curOff = offs[i]
+				var got []pkt
+				var cur []byte
+				var curOff packetio.Offload
+				frames := 0
+				deadline := time.Now().Add(3 * time.Second)
+				for len(got) < 2*supers && time.Now().Before(deadline) {
+					if _, err := rxq.Poll(100 * time.Millisecond); err != nil {
+						t.Fatalf("poll: %v", err)
 					}
-					cur = append(cur, rxq.Region().Frame(d)...)
-					if d.Options&packetio.OptContinued != 0 {
-						continue
+					ds, offs := orx.ReceiveOffload(64)
+					frames += len(ds)
+					for i, d := range ds {
+						if cur == nil {
+							curOff = offs[i]
+						}
+						cur = append(cur, rxq.Region().Frame(d)...)
+						if d.Options&packetio.OptContinued != 0 {
+							continue
+						}
+						if ours(cur) {
+							got = append(got, pkt{cur, curOff})
+						}
+						cur = nil
 					}
-					if ours(cur) {
-						got = append(got, pkt{cur, curOff})
+					rxq.Recycle(ds)
+					rxq.Fill(rxq.NumFreeFillSlots())
+				}
+				if len(got) != 2*supers {
+					st, _ := rxq.Stats()
+					t.Fatalf("received %d of %d packets (%+v)", len(got), 2*supers, st)
+				}
+				for i := 0; i < supers; i++ {
+					if small := got[2*i]; !bytes.Equal(small.data, frame(byte(i), 200)) {
+						t.Fatalf("packet %d is %d bytes, want the 200-byte frame sent before super-frame %d",
+							2*i, len(small.data), i)
 					}
-					cur = nil
+					s := got[2*i+1]
+					if !bytes.Equal(s.data, big[i]) {
+						t.Fatalf("super-frame %d arrived as %d bytes, want the %d sent, byte for byte",
+							i, len(s.data), len(big[i]))
+					}
+					if !s.off.Segmented() || s.off.GSOSize != 1448 || s.off.HdrLen != sentOff.HdrLen ||
+						s.off.CsumStart != sentOff.CsumStart || s.off.CsumOff != sentOff.CsumOff {
+						t.Errorf("super-frame %d: offload %+v, sent with %+v", i, s.off, sentOff)
+					}
 				}
-				rxq.Recycle(ds)
-				rxq.Fill(rxq.NumFreeFillSlots())
-			}
-			if len(got) != 2*supers {
-				st, _ := rxq.Stats()
-				t.Fatalf("received %d of %d packets (%+v)", len(got), 2*supers, st)
-			}
-			for i := 0; i < supers; i++ {
-				if small := got[2*i]; !bytes.Equal(small.data, frame(byte(i), 200)) {
-					t.Fatalf("packet %d is %d bytes, want the 200-byte frame sent before super-frame %d",
-						2*i, len(small.data), i)
+				if n := backend(t, rxq, "socket_copies"); n != supers {
+					t.Errorf("socket_copies is %d after %d super-frames", n, supers)
 				}
-				s := got[2*i+1]
-				if !bytes.Equal(s.data, big[i]) {
-					t.Fatalf("super-frame %d arrived as %d bytes, want the %d sent, byte for byte",
-						i, len(s.data), len(big[i]))
+				if n := backend(t, rxq, "copy_mismatch"); n != 0 {
+					t.Errorf("copy_mismatch is %d", n)
 				}
-				if !s.off.Segmented() || s.off.GSOSize != 1448 || s.off.HdrLen != sentOff.HdrLen ||
-					s.off.CsumStart != sentOff.CsumStart || s.off.CsumOff != sentOff.CsumOff {
-					t.Errorf("super-frame %d: offload %+v, sent with %+v", i, s.off, sentOff)
+				if st, _ := rxq.Stats(); st.Packets != uint64(frames) {
+					t.Errorf("Stats().Packets is %d after %d frames were received", st.Packets, frames)
 				}
-			}
-			if n := backend(t, rxq, "socket_copies"); n != supers {
-				t.Errorf("socket_copies is %d after %d super-frames", n, supers)
-			}
-			if n := backend(t, rxq, "copy_mismatch"); n != 0 {
-				t.Errorf("copy_mismatch is %d", n)
-			}
-			if n := backend(t, rxq, "oversize"); n != 0 {
-				t.Errorf("oversize is %d: a super-frame was dropped", n)
-			}
-		})
+				if n := backend(t, rxq, "oversize"); n != 0 {
+					t.Errorf("oversize is %d: a super-frame was dropped", n)
+				}
+			})
+		}
 	}
 }
 

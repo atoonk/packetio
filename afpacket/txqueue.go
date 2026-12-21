@@ -361,6 +361,7 @@ func (q *TxQueue) wireOnePerPacket() {
 func (q *TxQueue) sendAll(n int) int {
 	const maxStall = 16
 	sent, stall := 0, 0
+	retriedDown := false
 	for sent < n {
 		got, _, errno := unix.Syscall6(unix.SYS_SENDMMSG, uintptr(q.fd),
 			uintptr(unsafe.Pointer(&q.msgs[sent])), uintptr(n-sent), 0, 0, 0)
@@ -375,6 +376,15 @@ func (q *TxQueue) sendAll(n int) int {
 			// rather than guessing.
 			q.ringFull.Add(1)
 			break
+		}
+		if errno == unix.ENETDOWN && !retriedDown {
+			// The kernel reports an interface that went down as a pending
+			// error on the socket, and the next send consumes it whether or
+			// not the interface is back: the first batch after a link comes
+			// back up was lost to it. Try once more; a link still down fails
+			// again, and that batch is dropped below.
+			retriedDown = true
+			continue
 		}
 		stall++
 		if errno != 0 && errno != unix.EINTR || stall >= maxStall {

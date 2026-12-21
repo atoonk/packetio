@@ -83,11 +83,19 @@ func Open(iface string, opts ...Option) (d *Device, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("afpacket: interface %q: %w", iface, err)
 	}
-	if ifi.Flags&net.FlagUp == 0 {
+	if ifi.Flags&net.FlagUp == 0 && !cfg.allowDown {
 		// Transmit would fail with ENETDOWN for every batch and receive would
 		// block forever, neither saying why.
 		return nil, fmt.Errorf("afpacket: interface %s is down; bring it up with "+
-			"`sudo ip link set %s up`", iface, iface)
+			"`sudo ip link set %s up`, or open it with WithAllowDown", iface, iface)
+	}
+
+	if ifi.Flags&net.FlagUp == 0 && cfg.rxQueues > 1 {
+		// Receive queues share the traffic through a fanout group, and the
+		// kernel refuses to join one on a down interface (EINVAL).
+		return nil, fmt.Errorf("afpacket: interface %s is down, and %d receive queues "+
+			"need it up to share its traffic; open it with one receive queue, or bring it up",
+			iface, cfg.rxQueues)
 	}
 
 	d = &Device{iface: iface, index: ifi.Index, mtu: ifi.MTU, cfg: cfg}

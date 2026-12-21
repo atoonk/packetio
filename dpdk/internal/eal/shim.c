@@ -464,6 +464,7 @@ int pio_dev_info(uint16_t port, struct pio_dev_info *out, char *err, size_t errl
 	 * share: its steering diverts traffic and the rest reaches the host.
 	 * if_index is how the ethdev layer reports that. */
 	out->is_bifurcated = info.if_index != 0;
+	out->if_index = info.if_index;
 	return 0;
 }
 

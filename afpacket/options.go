@@ -29,6 +29,9 @@ type config struct {
 
 	// lowLatency selects the slot ring on receive; see WithLowLatency.
 	lowLatency bool
+
+	// allowDown opens an interface that is down; see WithAllowDown.
+	allowDown bool
 }
 
 func defaults() config {
@@ -272,3 +275,13 @@ func WithLowLatency() Option { return func(c *config) { c.lowLatency = true } }
 // device is open, so it takes packets not addressed to it. The kernel undoes
 // this when the socket closes, including if the process dies.
 func WithPromiscuous() Option { return func(c *config) { c.promiscuous = true } }
+
+// WithAllowDown opens the interface even while it is down. By default Open
+// refuses one, because a program that opens a down interface by mistake would
+// otherwise see every transmit fail and receive wait for ever without saying
+// why. A router opens its ports whatever their link, and follows the link
+// instead: while the interface is down Transmit counts its frames as dropped
+// and Poll waits, and both work again once it comes back up. A down interface
+// opens with one receive queue only: the kernel will not let more share its
+// traffic until it is up, and Open says so.
+func WithAllowDown() Option { return func(c *config) { c.allowDown = true } }

@@ -58,6 +58,7 @@ struct pio_dev_info {
 	uint16_t tx_desc_max;
 	uint8_t  mac[6];
 	int      is_bifurcated;  /* the kernel keeps a netdev for this device */
+	uint32_t if_index;       /* that netdev's ifindex, 0 if there is none */
 };
 
 /* Offload bits this backend asks for, translated in shim.c so that Go does not
