@@ -11,6 +11,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,6 +41,8 @@ type DevInfo struct {
 	// this device, which is what decides whether steering can promise that
 	// unmatched traffic still reaches the host.
 	Bifurcated bool
+	// IfIndex is the kernel netdev's ifindex where Bifurcated, else 0.
+	IfIndex int
 }
 
 // Offload bits asked for at configure time.
@@ -136,6 +139,7 @@ func Info(p Port) (DevInfo, error) {
 		MaxRxDesc:     int(info.rx_desc_max),
 		MaxTxDesc:     int(info.tx_desc_max),
 		Bifurcated:    info.is_bifurcated != 0,
+		IfIndex:       int(info.if_index),
 	}
 	for i := range d.MAC {
 		d.MAC[i] = byte(info.mac[i])
@@ -269,15 +273,30 @@ func Promiscuous(p Port, on bool) error {
 }
 
 // Link reports whether the port has carrier, and at what speed in megabits.
+// A port whose state cannot be read reads as down.
 func Link(p Port) (up bool, speed uint32) {
+	up, speed, _ = LinkStatus(p)
+	return up, speed
+}
+
+// LinkStatus is Link that also says whether the read worked: ok false means
+// the driver gave no answer, which is not the same as no carrier. It does not
+// wait (rte_eth_link_get_nowait).
+func LinkStatus(p Port) (up bool, speed uint32, ok bool) {
 	var (
 		u  C.int
 		sp C.uint32_t
 	)
 	if C.pio_link_status(C.uint16_t(p), &u, &sp) != 0 {
-		return false, 0
+		return false, 0, false
 	}
-	return u != 0, uint32(sp)
+	speed = uint32(sp)
+	if speed == math.MaxUint32 {
+		// RTE_ETH_SPEED_NUM_UNKNOWN: a driver with no negotiated speed,
+		// virtio among them, reports all ones.
+		speed = 0
+	}
+	return u != 0, speed, true
 }
 
 // WaitLink waits for the port to gain carrier, up to timeout, and reports

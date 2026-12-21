@@ -69,6 +69,13 @@ type Info struct {
 	// from it, and a filter only chooses which queue a packet lands on.
 	Coexists bool
 
+	// KernelIfIndex is the ifindex of the kernel network interface the
+	// device is reached through where Coexists, and 0 where it is not: a
+	// bifurcated card's own netdev, or the interface an af_packet virtual
+	// device was opened on. Its carrier is the device's carrier, which matters
+	// where the driver does not report one (net_af_packet reads as always up).
+	KernelIfIndex int
+
 	// MAC is the port's own Ethernet address.
 	MAC [6]byte
 
@@ -263,7 +270,7 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 	d.info = Info{
 		Device: name, Port: int(port), Driver: di.Driver, Socket: di.Socket,
 		RingsPerQueue: rings,
-		Coexists:      di.Bifurcated, MAC: di.MAC,
+		Coexists:      di.Bifurcated, KernelIfIndex: di.IfIndex, MAC: di.MAC,
 		FrameSize: cfg.frameSize, Frames: cfg.frames, MaxPacket: d.layout.MaxPacket(),
 		TxQueues: cfg.txQueues, TxDepth: cfg.txDepth,
 		RxQueues: cfg.rxQueues, RxDepth: cfg.rxDepth,
@@ -586,6 +593,35 @@ func (d *Device) Rx(i int) *RxQueue {
 
 // Region is the frame memory every queue of this device draws on.
 func (d *Device) Region() packetio.Region { return &region{d: d} }
+
+// ErrLinkUnknown is Link's answer when the ethdev layer reports that the
+// port's link could not be read. It is not a loss of carrier. A driver whose
+// own hardware query fails without saying so to ethdev may report the link as
+// down instead; that is the driver's answer, and Link passes it on.
+var ErrLinkUnknown = errors.New("dpdk: link state could not be read")
+
+// Link reads the port's carrier now, and the speed it negotiated in megabits
+// (0 where the driver does not know it), without waiting. Info.LinkUp is the state at the end of Open; this is the
+// one to poll for a link that goes down and comes back while the port is
+// open. It is cheap enough to call a few times a second from a monitoring
+// goroutine, but it is not for the packet path.
+//
+// It is safe to call while other goroutines receive and transmit, and
+// concurrently with Close: a closed device returns packetio.ErrClosed. A read the
+// driver cannot answer returns ErrLinkUnknown, which a caller should not
+// treat as down.
+func (d *Device) Link() (up bool, speedMbps uint32, err error) {
+	d.closeMu.Lock()
+	defer d.closeMu.Unlock()
+	if d.closed || !d.started {
+		return false, 0, packetio.ErrClosed
+	}
+	up, speedMbps, ok := eal.LinkStatus(d.port)
+	if !ok {
+		return false, 0, ErrLinkUnknown
+	}
+	return up, speedMbps, nil
+}
 
 // PortStats are the device's own counters, which are the ones to believe about
 // what reached the wire.
