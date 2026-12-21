@@ -45,7 +45,12 @@ type RxQueue struct {
 	// Close can unmap it while another goroutine sits in Poll. It is taken
 	// once per Poll and once per wakeup, never per packet: Receive walks the
 	// ring without it, and Receive is not safe to run during Close.
+	// SocketEvents holds it to read the socket, which Close's caller closes
+	// only after Close has taken it.
 	ringMu sync.Mutex
+	// closeMu makes Close whole: a second caller returns only after the first
+	// has finished.
+	closeMu sync.Mutex
 
 	lens  []int
 	cont  []bool
@@ -66,6 +71,9 @@ type RxQueue struct {
 	// drops accumulates PACKET_STATISTICS, whose read is destructive.
 	drops  atomic.Uint64
 	freeze atomic.Uint64
+	// netDown counts the kernel's ENETDOWN reports: the interface went down
+	// under the socket. See Poll.
+	netDown atomic.Uint64
 
 	closed atomic.Bool
 }
@@ -168,8 +176,8 @@ func (q *RxQueue) Poll(timeout time.Duration) (int, error) {
 		if q.closed.Load() || fds[1].Revents != 0 {
 			return 0, packetio.ErrClosed
 		}
-		if fds[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
-			return 0, fmt.Errorf("afpacket: poll reported 0x%x on the socket", fds[0].Revents)
+		if err := q.SocketEvents(fds[0].Revents); err != nil {
+			return 0, err
 		}
 		if n == 0 {
 			return 0, nil // timed out
@@ -178,6 +186,78 @@ func (q *RxQueue) Poll(timeout time.Duration) (int, error) {
 			return r, nil
 		}
 		// Spurious: readable for some reason that is not a block of packets.
+	}
+}
+
+// SocketEvents deals with what poll(2) reported on [RxQueue.Fd] besides
+// readable data, for a caller that polls the descriptor itself rather than
+// calling Poll. Poll calls it too.
+//
+// The kernel raises ENETDOWN on a bound packet socket when its interface goes
+// down, and poll keeps reporting POLLERR until the error is read. That is a
+// link going down, not a broken socket: SocketEvents reads it, which clears it,
+// counts it in Stats().Backend["net_down"], and returns nil, so the caller can
+// go on waiting. A caller that instead treats POLLERR as readiness and polls
+// again spins a core for as long as the link stays down. Reading the error also
+// keeps it from failing the first transmit after the link comes back.
+//
+// It returns [packetio.ErrClosed] once the queue is closed, and an error for
+// anything else: a hung-up or invalid socket, or a socket error other than
+// ENETDOWN.
+func (q *RxQueue) SocketEvents(revents int16) error {
+	if q.closed.Load() {
+		return packetio.ErrClosed
+	}
+	if revents&(unix.POLLHUP|unix.POLLNVAL) != 0 {
+		return fmt.Errorf("afpacket: poll reported 0x%x on the socket", revents)
+	}
+	if revents&unix.POLLERR == 0 {
+		return nil
+	}
+	// The socket is the Device's, closed after this queue's Close, which
+	// takes ringMu: holding it with closed checked inside keeps the
+	// descriptor this queue's for the length of the call.
+	q.ringMu.Lock()
+	if q.closed.Load() {
+		q.ringMu.Unlock()
+		return packetio.ErrClosed
+	}
+	soErr, err := unix.GetsockoptInt(q.fd, unix.SOL_SOCKET, unix.SO_ERROR)
+	if err == nil && soErr == 0 {
+		// The socket is shared with transmit, and a send consumes the same
+		// pending error: between the wakeup and this read, a successful
+		// transmit may have taken it. Look again; an error that has gone is
+		// no error, and one still reported is returned below so that it is
+		// not spun on.
+		fds := []unix.PollFd{{Fd: int32(q.fd), Events: unix.POLLIN}}
+		if _, perr := unix.Poll(fds, 0); perr == nil && fds[0].Revents&unix.POLLERR == 0 {
+			q.ringMu.Unlock()
+			return nil
+		}
+		// Still reported: the link may have gone down again since the read,
+		// which is a new error to read, not a condition without one.
+		soErr, err = unix.GetsockoptInt(q.fd, unix.SOL_SOCKET, unix.SO_ERROR)
+		if err == nil && soErr == 0 {
+			// And transmit may have taken that one too.
+			if _, perr := unix.Poll(fds, 0); perr == nil && fds[0].Revents&unix.POLLERR == 0 {
+				q.ringMu.Unlock()
+				return nil
+			}
+		}
+	}
+	q.ringMu.Unlock()
+	switch {
+	case err != nil:
+		return fmt.Errorf("afpacket: poll reported 0x%x and the socket error cannot be read: %w", revents, err)
+	case unix.Errno(soErr) == unix.ENETDOWN:
+		q.netDown.Add(1)
+		return nil
+	case soErr != 0:
+		return fmt.Errorf("afpacket: socket error: %w", unix.Errno(soErr))
+	default:
+		// POLLERR with no error to read is not a condition this backend
+		// knows; returning it keeps a caller from spinning on it unseen.
+		return fmt.Errorf("afpacket: poll reported 0x%x with no socket error", revents)
 	}
 }
 
@@ -429,7 +509,8 @@ func (q *RxQueue) NumReceived() int {
 // it consistent with the pool arithmetic. Backend["oversize"] is every packet
 // dropped for not fitting, and Backend["batch_too_small"] is the part of that
 // caused by the caller's max rather than its frame size -- the part a bigger
-// batch would have fixed.
+// batch would have fixed. Backend["net_down"] counts the times the interface
+// went down under the socket.
 //
 // Under [WithLowLatency] there are two more. Backend["socket_copies"] is how
 // many packets were too big for a ring slot and came through the socket queue
@@ -453,6 +534,7 @@ func (q *RxQueue) Stats() (packetio.RxStats, error) {
 		"oversize":        c.oversize,
 		"batch_too_small": c.batchTooSmall,
 		"pool_rejected":   q.pool.Rejected(),
+		"net_down":        q.netDown.Load(),
 	}
 	if _, slots := q.ring.(*ring2); slots {
 		backend["socket_copies"] = c.copies
@@ -495,6 +577,11 @@ func (q *RxQueue) readKernelStats() {
 // Close stops the queue, waking any goroutine blocked in Poll, and unmaps its
 // ring. The socket belongs to the Device. It is safe to call twice.
 func (q *RxQueue) Close() error {
+	// A second Close waits for the first to finish: the Device closes the
+	// socket once its queues' Close returns, and a SocketEvents that is
+	// still reading it must be done first.
+	q.closeMu.Lock()
+	defer q.closeMu.Unlock()
 	if q.closed.Swap(true) {
 		return nil
 	}

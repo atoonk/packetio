@@ -302,10 +302,27 @@ func (r *ring2) waiting(n int) bool {
 	return atomic.LoadUint32(&r.hdr(i).tpStatus)&tpStatusUser != 0
 }
 
+// fetchResult is what fetch made of the socket queue.
+type fetchResult int
+
+const (
+	fetched     fetchResult = iota // the packet is in land
+	fetchFailed                    // nothing usable: release the slot
+	fetchLater                     // the read was spent on an error; keep the slot
+)
+
 // fetch takes the next packet off the socket queue into land, for a slot whose
-// header says it should be want bytes long. It reports false when there was
-// nothing usable: an empty queue, or a packet bigger than land.
-func (r *ring2) fetch(want uint32) bool {
+// header says it should be want bytes long. It reports fetchFailed when there
+// was nothing usable, an empty queue or a packet bigger than land, and
+// fetchLater when the read returned ENETDOWN.
+//
+// A link that went down leaves ENETDOWN pending on the socket, and a read
+// consumes it instead of the packet, which is still queued. Releasing the slot
+// then would leave the queue one ahead of the ring for the life of the socket,
+// every later packet paired with the wrong slot. The slot is kept instead, and
+// the next read takes the packet. Each read consumes one pending error, so
+// this always moves on.
+func (r *ring2) fetch(want uint32) fetchResult {
 	hl := 0
 	if r.vnet {
 		hl = packetio.OffloadHdrLen
@@ -320,20 +337,23 @@ func (r *ring2) fetch(want uint32) bool {
 		if errno == unix.EINTR {
 			continue
 		}
+		if errno == unix.ENETDOWN {
+			return fetchLater
+		}
 		if errno != 0 {
 			// A flagged slot with nothing behind it.
 			r.mismatch.Add(1)
-			return false
+			return fetchFailed
 		}
 		r.copies.Add(1)
 		if int(n)-hl != int(want) {
 			r.mismatch.Add(1)
 		}
 		if int(n) <= hl || int(n) > len(r.land) {
-			return false
+			return fetchFailed
 		}
 		r.landLen = int(n)
-		return true
+		return fetched
 	}
 }
 
@@ -360,10 +380,17 @@ func (r *ring2) read(max int, dst func(i int) []byte, lens []int, offs []packeti
 			// looking at anything else in the slot: a flagged slot released
 			// without its packet would leave the queue one ahead of the ring
 			// for the life of the socket.
-			if r.landLen == 0 && !r.fetch(h.tpLen) {
-				r.oversize.Add(1)
-				r.release(h)
-				continue
+			if r.landLen == 0 {
+				switch r.fetch(h.tpLen) {
+				case fetchLater:
+					// The slot stays, for the next call: see fetch.
+					r.packets.Add(uint64(out))
+					return out
+				case fetchFailed:
+					r.oversize.Add(1)
+					r.release(h)
+					continue
+				}
 			}
 			pkt, vhdr = r.land[hl:r.landLen], r.land[:hl]
 		} else {
