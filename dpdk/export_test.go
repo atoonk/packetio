@@ -2,6 +2,46 @@
 
 package dpdk
 
+import (
+	"runtime"
+	"testing"
+
+	"github.com/atoonk/packetio/dpdk/internal/eal"
+	"github.com/atoonk/packetio/dpdk/internal/mbuf"
+)
+
+// FailAt has Open ask fail before each step that has to do with the layout, and
+// treat an error from it as the step's own, until the test ends.
+func FailAt(t *testing.T, fail func(step string, stride int) error) {
+	failAtHook = fail
+	t.Cleanup(func() { failAtHook = nil })
+}
+
+// LayoutReason is layoutReason.
+func LayoutReason(arch, driver string, iovaMode int) string {
+	return layoutReason(arch, driver, iovaMode)
+}
+
+// PlainReason is why d may not have the spread layout, or empty if it may.
+func PlainReason(d *Device) string {
+	return layoutReason(runtime.GOARCH, d.info.Driver, eal.IOVAMode())
+}
+
+// Where the packet buffer and the packet start in a frame, on this platform.
+var (
+	BufferStart = mempoolHeader + mbuf.Size
+	DataStart   = BufferStart + mbuf.Headroom
+)
+
+// Divide is divide, as the first frame and count of every share.
+func Divide(frames, txQueues, rings, rxQueues int) (names []string, runs [][2]int) {
+	for _, s := range divide(0, frames, txQueues, rings, rxQueues) {
+		names = append(names, s.name)
+		runs = append(runs, [2]int{s.first, s.frames})
+	}
+	return names, runs
+}
+
 // BreakRx has the driver give back a buffer that is not from this device, after
 // which the queue is out of service. It takes effect at the next Fill.
 func BreakRx(q *RxQueue) { q.pool.Returned.PushOne(1) }

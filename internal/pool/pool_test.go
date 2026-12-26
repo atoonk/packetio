@@ -133,8 +133,8 @@ func TestPopPushDoNotAllocate(t *testing.T) {
 }
 
 // Base must round to the frame start for every offset inside a frame, which is
-// what a masked implementation has to get right at the boundaries.
-func TestBaseIsAMask(t *testing.T) {
+// what an implementation without a divide has to get right at the boundaries.
+func TestBaseIsTheFrameStart(t *testing.T) {
 	for _, frameSize := range []int{64, 128, 2048, 4096} {
 		p := New(3, 4, frameSize)
 		for f := 3; f < 7; f++ {

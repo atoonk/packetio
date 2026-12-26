@@ -85,14 +85,14 @@ func (c Config) validate() error {
 	switch {
 	case len(c.Region) == 0:
 		return fmt.Errorf("dpdk: a queue with no region")
-	case len(c.Region)%c.Layout.FrameSize != 0:
+	case len(c.Region)%c.Layout.Stride != 0:
 		// Checked once here so the packet path need not: a descriptor that
 		// stays inside its own frame is then inside the region by construction.
-		return fmt.Errorf("dpdk: a region of %d bytes is not a whole number of %d-byte frames",
-			len(c.Region), c.Layout.FrameSize)
+		return fmt.Errorf("dpdk: a region of %d bytes is not a whole number of frames %d bytes apart",
+			len(c.Region), c.Layout.Stride)
 	case c.Frames <= 0:
 		return fmt.Errorf("dpdk: a queue with %d frames", c.Frames)
-	case (c.FirstFrame+c.Frames)*c.Layout.FrameSize > len(c.Region):
+	case (c.FirstFrame+c.Frames)*c.Layout.Stride > len(c.Region):
 		return fmt.Errorf("dpdk: frames %d..%d run past the %d-byte region",
 			c.FirstFrame, c.FirstFrame+c.Frames, len(c.Region))
 	case c.Depth <= 0:
@@ -113,12 +113,14 @@ type base struct {
 	l      mbuf.Layout
 	pool   *pool.Frames
 
-	// regionLen and frameMask are captured rather than read through the config
-	// on every descriptor: this is the packet path.
+	// These are captured rather than read through the config on every
+	// descriptor: this is the packet path. bufLen is what follows bufStart in a
+	// frame, and stops short of the next frame where the layout leaves a gap.
 	regionLen uint64
-	frameMask uint64
+	spacing   pool.Spacing
 	dataStart uint64
 	bufStart  uint64
+	bufLen    uint64
 
 	// scratch reused by every call so nothing allocates per batch.
 	addrs []uint64
@@ -151,11 +153,12 @@ func initBase(b *base, cfg Config) error {
 	b.cfg = cfg
 	b.region = cfg.Region
 	b.l = l
-	b.pool = pool.New(cfg.FirstFrame, cfg.Frames, l.FrameSize)
+	b.pool = pool.New(cfg.FirstFrame, cfg.Frames, l.Stride)
 	b.regionLen = uint64(len(cfg.Region))
-	b.frameMask = uint64(l.FrameSize - 1)
+	b.spacing = pool.NewSpacing(l.Stride)
 	b.dataStart = uint64(l.DataStart())
 	b.bufStart = uint64(l.ObjHeader + l.MbufSize)
+	b.bufLen = uint64(l.BufferLen())
 	n := cfg.Depth
 	b.addrs = make([]uint64, 0, n)
 	b.descs = make([]packetio.Desc, 0, n)
@@ -177,28 +180,30 @@ func initBase(b *base, cfg Config) error {
 //
 // The arithmetic subtracts rather than adds, because on a forwarding path the
 // length came from the hardware, and an addition on the left of the comparison
-// is how this kind of check goes wrong. Subtracting one from the length folds
-// the zero-length case in: zero wraps to the largest uint64 and fails.
+// is how this kind of check goes wrong. Below the buffer the subtraction wraps
+// to more than any buffer holds, so one comparison covers both ends of it.
+// Subtracting one from the length folds the zero-length case in the same way:
+// zero wraps to the largest uint64 and fails.
 func (b *base) descOK(d packetio.Desc) bool {
 	if d.Addr >= b.regionLen {
 		return false
 	}
-	within := d.Addr & b.frameMask
-	if within < b.bufStart {
+	within := d.Addr - b.frameOf(d.Addr) - b.bufStart
+	if within >= b.bufLen {
 		return false
 	}
-	return uint64(d.Len)-1 < b.frameMask+1-within
+	return uint64(d.Len)-1 < b.bufLen-within
 }
 
 // frameOf is the start of the frame an address is in, and mbufOf that frame's
-// mbuf. Both are masks, and both run once per packet.
-func (b *base) frameOf(addr uint64) uint64 { return addr &^ b.frameMask }
+// mbuf. Both run once per packet.
+func (b *base) frameOf(addr uint64) uint64 { return b.spacing.Base(addr) }
 
 func (b *base) mbufOf(addr uint64) int {
 	return int(b.frameOf(addr)) + b.l.ObjHeader
 }
 
-// addrOfMbuf turns an address the driver handed back into the offset of that
+// offsetOfVA turns an address the driver handed back into the offset of that
 // mbuf in the region. It is the inverse of the one addition made on the way out.
 func (b *base) offsetOfVA(va uint64) (int, bool) {
 	if va < b.cfg.RegionVA {
@@ -219,8 +224,8 @@ func (b *base) Region() []byte { return b.region }
 // queues out behind one logical queue uses it to route a descriptor back to
 // the queue whose pool the frame belongs to.
 func (b *base) Owns(addr uint64) bool {
-	lo := uint64(b.cfg.FirstFrame) * uint64(b.l.FrameSize)
-	hi := lo + uint64(b.cfg.Frames)*uint64(b.l.FrameSize)
+	lo := uint64(b.cfg.FirstFrame) * uint64(b.l.Stride)
+	hi := lo + uint64(b.cfg.Frames)*uint64(b.l.Stride)
 	return addr >= lo && addr < hi
 }
 
@@ -602,7 +607,7 @@ func (t *Tx) reclaim(max int, give func(frame uint64)) {
 // Free returns frames to the free list without transmitting them.
 func (t *Tx) Free(descs []packetio.Desc) {
 	for _, d := range descs {
-		t.pool.Push(t.pool.Base(d.Addr))
+		t.pool.Push(t.frameOf(d.Addr))
 	}
 }
 
@@ -722,7 +727,6 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 	}
 
 	q.descs = q.descs[:0]
-	bufLen := uint64(q.l.BufferLen())
 	bytes, taken := uint64(0), 0
 	for _, va := range q.burst[:got] {
 		off, ok := q.offsetOfVA(va)
@@ -757,7 +761,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 		// Measured in the buffer the driver delivered, not in whichever frame
 		// the address is in: an offset wild enough to reach another frame's
 		// buffer names a packet somebody else owns.
-		if within := uint64(dataOff); within >= bufLen || uint64(dataLen)-1 >= bufLen-within {
+		if within := uint64(dataOff); within >= q.bufLen || uint64(dataLen)-1 >= q.bufLen-within {
 			q.Stats.BadLen.Add(1)
 			q.pool.Push(frame)
 			continue
@@ -817,7 +821,7 @@ func (q *Rx) checkChain(head uint64) (int, error) {
 	segs := 0
 	for va, n := head, 0; ; n++ {
 		off, ok := q.offsetOfVA(va)
-		if !ok || !q.Owns(uint64(off)) || uint64(off)&q.frameMask != uint64(q.l.ObjHeader) ||
+		if !ok || !q.Owns(uint64(off)) || off != q.mbufOf(uint64(off)) ||
 			mbuf.Pool(q.region, off) != q.cfg.PoolVA {
 			q.Stats.Foreign.Add(1)
 			return 0, fmt.Errorf("with segment %d at address %#x, which is not one of this queue's buffers", n, va)
@@ -840,7 +844,7 @@ func (q *Rx) checkChain(head uint64) (int, error) {
 // Recycle returns received frames to the free list.
 func (q *Rx) Recycle(descs []packetio.Desc) {
 	for _, d := range descs {
-		q.pool.Push(q.pool.Base(d.Addr))
+		q.pool.Push(q.frameOf(d.Addr))
 	}
 }
 

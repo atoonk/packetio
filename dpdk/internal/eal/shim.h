@@ -164,11 +164,25 @@ int  pio_region_free(const char *name, char *err, size_t errlen);
  * The mempool is populated by virtual address in runs of page_size, so each
  * mbuf carries the address the NIC really has for its buffer whether that is
  * the virtual address (an IOMMU, or a bifurcated card) or a physical one (no
- * IOMMU, as on EC2). It then checks a sample of them against the kernel's own
- * map and refuses if the two disagree. */
+ * IOMMU, as on EC2).
+ *
+ * Objects are stride bytes apart, and each has a data buffer of room bytes. */
 int  pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t n,
-		     uint32_t frame_size, uint32_t ring_size, int socket,
+		     uint32_t stride, uint32_t room, uint32_t ring_size, int socket,
 		     void **mp, struct pio_pool **pool, char *err, size_t errlen);
+
+/* pio_mempool_check looks at every mbuf of a fresh mempool: that it is where
+ * the frame arithmetic will look for it, that its buffer follows it and is room
+ * bytes long, and that the address the NIC has for the buffer is what the
+ * environment says its pages map to.
+ *
+ * That map is also what populate drew on, so this is not independent of it. What
+ * it proves is that no step in between gave a frame the wrong address, such as a
+ * virtual address passed off as the IOVA. Get that wrong and the card reads and
+ * writes memory that is not the region, and the only symptom is counters that
+ * advance while every frame stays empty. */
+int  pio_mempool_check(void *mp, void *vaddr, uint64_t page_size, uint32_t n, uint32_t stride,
+		       uint32_t room, char *err, size_t errlen);
 int  pio_mempool_free(void *mp, struct pio_pool *pool);
 
 /* pio_mempool_layout reports what the mempool library actually built, so the

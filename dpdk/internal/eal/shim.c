@@ -119,6 +119,32 @@ static unsigned pio_mp_get_count(const struct rte_mempool *mp)
 	return p->supply.tail - p->supply.head;
 }
 
+/* Places the objects of one chunk. The library's own function moves an object
+ * that would cross a page to the next one, which leaves frames that are not
+ * evenly spaced. Objects of a power of two never cross a page, so they are left
+ * to it. Others go end to end: the chunk is one run of addresses to the NIC as
+ * well, however many pages it covers. pio_mempool_check looks at the result. */
+static int pio_mp_populate(struct rte_mempool *mp, unsigned max_objs, void *vaddr,
+			   rte_iova_t iova, size_t len,
+			   rte_mempool_populate_obj_cb_t *obj_cb, void *arg)
+{
+	const size_t stride = (size_t)mp->header_size + mp->elt_size + mp->trailer_size;
+	size_t off = 0;
+	unsigned i;
+
+	if ((stride & (stride - 1)) == 0)
+		return rte_mempool_op_populate_default(mp, max_objs, vaddr, iova, len,
+						       obj_cb, arg);
+	for (i = 0; i < max_objs && len - off >= stride; i++, off += stride) {
+		void *obj = (char *)vaddr + off + mp->header_size;
+
+		obj_cb(mp, arg, obj, iova == RTE_BAD_IOVA ? RTE_BAD_IOVA :
+							    iova + off + mp->header_size);
+		rte_mempool_ops_enqueue_bulk(mp, &obj, 1);
+	}
+	return i;
+}
+
 static struct rte_mempool_ops pio_mp_ops = {
 	.name = "packetio",
 	.alloc = pio_mp_alloc,
@@ -126,6 +152,7 @@ static struct rte_mempool_ops pio_mp_ops = {
 	.enqueue = pio_mp_enqueue,
 	.dequeue = pio_mp_dequeue,
 	.get_count = pio_mp_get_count,
+	.populate = pio_mp_populate,
 };
 RTE_MEMPOOL_REGISTER_OPS(pio_mp_ops);
 
@@ -140,47 +167,100 @@ static int ring_init(struct pio_ring *r, uint32_t size, int socket)
 	return 0;
 }
 
-/* The address check run over a fresh mempool: see pio_mempool_new. */
-struct iova_check {
+/* What pio_mempool_check compares the mbufs of a mempool with. */
+struct layout_check {
+	uintptr_t vaddr;    /* where the first object was to go */
+	size_t stride;      /* from one object to the next */
+	uint32_t room;      /* the data buffer of each */
 	uint64_t page;      /* the page size the region was populated with */
 	uint32_t n;         /* objects in the pool */
 	uint32_t bad;       /* index of the first object that failed, plus one */
-	void *addr;         /* what that object's buf_addr said */
-	uint64_t claimed;   /* what its buf_iova said */
-	uint64_t actual;    /* what the kernel says that address maps to */
+	const char *what;   /* what is wrong with it: is and want say how */
+	uint64_t is, want;
 };
 
-static void check_iova(struct rte_mempool *mp, void *arg, void *obj, unsigned idx)
+static void refuse(struct layout_check *c, unsigned idx, const char *what, uint64_t is,
+		   uint64_t want)
 {
-	struct iova_check *c = arg;
+	c->bad = idx + 1;
+	c->what = what;
+	c->is = is;
+	c->want = want;
+}
+
+static void check_object(struct rte_mempool *mp, void *arg, void *obj, unsigned idx)
+{
+	struct layout_check *c = arg;
 	struct rte_mbuf *m = obj;
-	uint64_t frame = (uintptr_t)obj - mp->header_size;
-	rte_iova_t real;
+	uintptr_t object = c->vaddr + idx * c->stride, buf = (uintptr_t)m->buf_addr, at, end;
 
 	if (c->bad)
 		return;
-	/* The first frame of every page and the last frame of the pool. An IOVA
-	 * is linear within a page, so one look per page proves the lot, and
-	 * each look is a read of /proc/self/pagemap in PA mode. */
-	if ((frame & (c->page - 1)) != 0 && idx != c->n - 1)
+	if ((uintptr_t)obj != object + mp->header_size) {
+		refuse(c, idx, "the mbuf is at", (uintptr_t)obj, object + mp->header_size);
 		return;
-	real = rte_mem_virt2iova(m->buf_addr);
-	if (m->buf_addr != (char *)m + sizeof(struct rte_mbuf) || m->buf_iova != real) {
-		c->bad = idx + 1;
-		c->addr = m->buf_addr;
-		c->claimed = m->buf_iova;
-		c->actual = real;
+	}
+	if (buf != (uintptr_t)(m + 1)) {
+		refuse(c, idx, "the buffer is at", buf, (uintptr_t)(m + 1));
+		return;
+	}
+	if (m->buf_len != c->room) {
+		refuse(c, idx, "the buffer's length is", m->buf_len, c->room);
+		return;
+	}
+	/* Objects of a power of two never cross a page, and within one an IOVA is
+	 * linear: the first frame of every page and the last frame of the pool
+	 * prove the lot. Each look is a read of /proc/self/pagemap in PA mode. */
+	if ((c->stride & (c->stride - 1)) == 0) {
+		if ((object & (c->page - 1)) != 0 && idx != c->n - 1)
+			return;
+		if (rte_mem_virt2iova(m->buf_addr) != m->buf_iova)
+			refuse(c, idx, "the NIC's address for the buffer is", m->buf_iova,
+			       rte_mem_virt2iova(m->buf_addr));
+		return;
+	}
+	/* Any other object may cross one, and the NIC takes the buffer as one run:
+	 * look at both ends of every buffer and at each page it enters. */
+	end = buf + c->room - 1;
+	for (at = buf;; at = RTE_MIN(RTE_ALIGN_FLOOR(at, c->page) + c->page, end)) {
+		if (rte_mem_virt2iova((void *)at) != m->buf_iova + (at - buf)) {
+			refuse(c, idx, "the NIC's address inside the buffer is",
+			       m->buf_iova + (at - buf), rte_mem_virt2iova((void *)at));
+			return;
+		}
+		if (at == end)
+			return;
 	}
 }
 
+int pio_mempool_check(void *mp_, void *vaddr, uint64_t page_size, uint32_t n, uint32_t stride,
+		      uint32_t room, char *err, size_t errlen)
+{
+	struct rte_mempool *mp = mp_;
+	struct layout_check c = {
+		.vaddr = (uintptr_t)vaddr, .stride = stride, .room = room,
+		.page = page_size, .n = n,
+	};
+	uint32_t seen = rte_mempool_obj_iter(mp, check_object, &c);
+
+	if (seen != n)
+		return failf(err, errlen, "%s holds %u frames and not %u", mp->name, seen, n);
+	if (c.bad)
+		return failf(err, errlen, "%s, frame %u: %s %#" PRIx64 " and not %#" PRIx64
+			     " (IOVA mode %s, %" PRIu64 "-byte pages); refusing to run with memory "
+			     "that is not laid out as this process and the NIC both expect",
+			     mp->name, c.bad - 1, c.what, c.is, c.want,
+			     rte_eal_iova_mode() == RTE_IOVA_PA ? "PA" : "VA", page_size);
+	return 0;
+}
+
 int pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t n,
-		    uint32_t frame_size, uint32_t ring_size, int socket,
+		    uint32_t stride, uint32_t room, uint32_t ring_size, int socket,
 		    void **mp_out, struct pio_pool **pool_out, char *err, size_t errlen)
 {
 	struct rte_mempool *mp;
 	struct rte_pktmbuf_pool_private priv;
 	struct pio_pool *pool;
-	struct iova_check chk;
 	uint32_t elt_size;
 	int rc;
 
@@ -198,15 +278,24 @@ int pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t 
 	}
 
 	/* One object per frame: the mempool's own object header, then the mbuf,
-	 * then the data buffer. RTE_MEMPOOL_F_NO_SPREAD is not optional --
-	 * without it the library pads between objects to stripe them across
-	 * memory channels, and an object stops being exactly one frame.
+	 * then the data buffer, then whatever the stride adds, which the driver
+	 * never hears of: it is told of room bytes and no more.
+	 *
+	 * RTE_MEMPOOL_F_NO_SPREAD is not optional, whichever layout this is.
+	 * Without it the library adds padding of its own choice between objects,
+	 * to stripe them across memory channels, and an object stops being
+	 * exactly one stride.
 	 *
 	 * The header is PIO_OBJ_HEADER rather than RTE_MEMPOOL_HEADER_SIZE,
 	 * which is the size of the mempool struct and not of an object header.
 	 * Using it put 4 KiB between objects and fitted 511 of 1024 frames.
-	 * What the library actually chose is checked below. */
-	elt_size = frame_size - PIO_OBJ_HEADER;
+	 * What the library actually chose is for the caller to check, with
+	 * pio_mempool_check and pio_mempool_layout. */
+	if (stride < PIO_OBJ_HEADER + sizeof(struct rte_mbuf) + room || room > UINT16_MAX) {
+		pio_mempool_free(NULL, pool);
+		return failf(err, errlen, "a buffer of %u bytes in a frame of %u", room, stride);
+	}
+	elt_size = stride - PIO_OBJ_HEADER;
 	mp = rte_mempool_create_empty(name, n, elt_size, 0,
 				      sizeof(struct rte_pktmbuf_pool_private),
 				      socket, RTE_MEMPOOL_F_NO_SPREAD);
@@ -230,7 +319,7 @@ int pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t 
 		return failf(err, errlen, "set_ops_byname(packetio): %d", rc);
 	}
 	memset(&priv, 0, sizeof(priv));
-	priv.mbuf_data_room_size = (uint16_t)(elt_size - sizeof(struct rte_mbuf));
+	priv.mbuf_data_room_size = (uint16_t)room;
 	priv.mbuf_priv_size = 0;
 	rte_pktmbuf_pool_init(mp, &priv);
 
@@ -247,7 +336,7 @@ int pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t 
 	 * expected an address it could DMA to -- right by coincidence wherever
 	 * IOVA is VA, and on an ENA in PA mode a card writing zero-length
 	 * silence into the wrong physical pages. */
-	rc = rte_mempool_populate_virt(mp, vaddr, (size_t)n * frame_size, (size_t)page_size,
+	rc = rte_mempool_populate_virt(mp, vaddr, (size_t)n * stride, (size_t)page_size,
 				       NULL, NULL);
 	if (rc < 0) {
 		rte_mempool_free(mp);
@@ -263,32 +352,6 @@ int pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t 
 	}
 	/* Bind every mbuf to the data buffer that follows it, once and for all. */
 	rte_mempool_obj_iter(mp, rte_pktmbuf_init, NULL);
-
-	/* Then check what the mbufs were given. Each sampled buf_iova is
-	 * compared with rte_mem_virt2iova of its own buffer -- the same source
-	 * populate drew on, so this is not an independent map; what it proves
-	 * is that no step between populate and rte_pktmbuf_init handed a frame
-	 * the wrong address, which is exactly the bug this replaced (a virtual
-	 * address passed off as the IOVA). Get that wrong and the card reads
-	 * and writes memory that is not the region, and the only symptom is
-	 * counters that advance while every frame stays empty. That is not a
-	 * failure to discover on the wire. */
-	memset(&chk, 0, sizeof(chk));
-	chk.page = page_size;
-	chk.n = n;
-	rte_mempool_obj_iter(mp, check_iova, &chk);
-	if (chk.bad) {
-		uint32_t i = chk.bad - 1;
-		void *addr = chk.addr;
-		uint64_t claimed = chk.claimed, actual = chk.actual;
-		rte_mempool_free(mp);
-		pio_mempool_free(NULL, pool);
-		return failf(err, errlen, "%s: frame %u's buffer at %p is addressed by the NIC as "
-			     "%#" PRIx64 " but maps to %#" PRIx64 " (IOVA mode %s, %" PRIu64
-			     "-byte pages); refusing to run with memory the device cannot see",
-			     name, i, addr, claimed, actual,
-			     rte_eal_iova_mode() == RTE_IOVA_PA ? "PA" : "VA", page_size);
-	}
 
 	/* Populate handed every object to our enqueue, so they are all sitting
 	 * in the returned ring. The caller's free list already accounts for

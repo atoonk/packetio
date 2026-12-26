@@ -5,6 +5,7 @@ package dpdk
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -14,18 +15,20 @@ import (
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
 	"github.com/atoonk/packetio/internal/affinity"
+	"github.com/atoonk/packetio/internal/pool"
 )
 
 // Device is an open NIC: one region of frame memory and the queues that move
 // packets through it.
 type Device struct {
-	port   eal.Port
-	handle eal.DeviceHandle
-	region *eal.Region
-	layout mbuf.Layout
-	info   Info
-	cfg    config
-	place  *affinity.Placement
+	port    eal.Port
+	handle  eal.DeviceHandle
+	region  *eal.Region
+	layout  mbuf.Layout
+	spacing pool.Spacing
+	info    Info
+	cfg     config
+	place   *affinity.Placement
 
 	// What the device took at configure time, as opposed to what was asked
 	// for. Capabilities and the queues are built from these.
@@ -34,9 +37,12 @@ type Device struct {
 	tso         bool
 	maxQueues   int
 
-	tx    []*TxQueue
-	rx    []*RxQueue
-	pools []*eal.Mempool
+	tx     []*TxQueue
+	rx     []*RxQueue
+	shares []share // one per hardware queue, transmit first
+
+	// plainReason is why the frames may not be spread, or empty.
+	plainReason string
 
 	closeMu sync.Mutex
 	closed  bool
@@ -81,13 +87,20 @@ type Info struct {
 
 	// FrameSize, Frames, and the queue counts and depths are what was opened;
 	// MaxPacket is how much of a frame a packet may use.
-	FrameSize int
-	Frames    int
-	MaxPacket int
-	TxQueues  int
-	TxDepth   int
-	RxQueues  int
-	RxDepth   int
+	//
+	// Stride is how far apart the frames are, which is what Region.FrameSize
+	// reports. It is FrameSize and one cache line, because frames a power of
+	// two apart compete for the same few cache sets. It is FrameSize alone
+	// where a device cannot have that, and StrideReason then says why.
+	FrameSize    int
+	Stride       int
+	StrideReason string
+	Frames       int
+	MaxPacket    int
+	TxQueues     int
+	TxDepth      int
+	RxQueues     int
+	RxDepth      int
 
 	// RingsPerQueue is how many hardware send queues sit behind each
 	// TxQueue; Transmit deals batches over them round-robin. More than one
@@ -186,7 +199,6 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 
 	// The frames have to cover every queue's ring twice over, or a queue can
 	// never reach the depth it was given.
-	queues := cfg.txQueues*rings + cfg.rxQueues
 	need := cfg.txQueues*rings*cfg.txDepth + cfg.rxQueues*cfg.rxDepth
 	if cfg.framesSet {
 		// The caller chose the count; refuse one the queues cannot work in
@@ -216,6 +228,19 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 		return nil, err
 	}
 
+	d, err = openPort(name, devargs, cfg, rings, "")
+	var refused spreadRefused
+	if errors.As(err, &refused) {
+		// The port was left the way a failed Open always leaves it, for the
+		// next one to configure afresh.
+		d, err = openPort(name, devargs, cfg, rings, refused.Error())
+	}
+	return d, err
+}
+
+// openPort is Open from the point where the environment is up. plainReason, if
+// there is one, is why the frames may not be spread; see layout.go.
+func openPort(name, devargs string, cfg config, rings int, plainReason string) (d *Device, err error) {
 	port, err := open(devargs)
 	if err != nil {
 		return nil, err
@@ -223,7 +248,7 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 
 	// The device handle is taken now, while the port still exists: closing the
 	// port releases its id and with it the only route back to the device.
-	d = &Device{port: port, handle: eal.Handle(port), cfg: cfg}
+	d = &Device{port: port, handle: eal.Handle(port), cfg: cfg, plainReason: plainReason}
 	// Anything that fails from here leaves nothing behind that the next Open
 	// cannot take over: the memzone and mempools are freed, and the port is
 	// left as Close describes. The cleanup holds its own reference, because
@@ -251,12 +276,8 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 	// can open, not what packetio would allow some other device.
 	d.maxQueues = min(maxQueues, di.MaxRxQueues, di.MaxTxQueues)
 
-	d.layout = mbuf.Layout{
-		FrameSize: cfg.frameSize,
-		ObjHeader: mempoolHeader,
-		MbufSize:  mbuf.Size,
-		Headroom:  mbuf.Headroom,
-	}
+	// The layout every device can have, until buildMemory finds a better one.
+	d.layout = newLayout(cfg.frameSize, false)
 	if err := d.layout.Validate(); err != nil {
 		return nil, err
 	}
@@ -281,11 +302,13 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 	// port but its memory node, and everything that can go wrong with it --
 	// too few hugepages, above all -- then goes wrong while the port is still
 	// only probed and there is nothing to undo.
-	if d.region, err = eal.ReserveRegion(regionName(port), cfg.frames*cfg.frameSize,
-		cfg.frameSize, di.Socket); err != nil {
+	d.shares = divide(port, cfg.frames, cfg.txQueues, rings, cfg.rxQueues)
+	if d.plainReason == "" {
+		d.plainReason = layoutReason(runtime.GOARCH, di.Driver, eal.IOVAMode())
+	}
+	if err := d.buildMemory(); err != nil {
 		return nil, err
 	}
-	d.info.RegionVA = d.region.VA
 
 	if !cfg.noAffinity {
 		if d.place, err = affinity.New(name, cfg.affinity); err != nil {
@@ -332,43 +355,19 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 			packetio.ErrUnsupported)
 	}
 
-	// Each queue owns a disjoint run of frames and a mempool over exactly
-	// those, so no two free lists can ever name the same frame. The division
-	// is rarely exact, so the first frames%queues queues take one frame more:
-	// every frame in the region has exactly one owner, with none left at the
-	// end belonging to nobody.
-	perQueue := cfg.frames / max(queues, 1)
-	leftover := cfg.frames % max(queues, 1)
-	take := func() int {
-		if leftover > 0 {
-			leftover--
-			return perQueue + 1
-		}
-		return perQueue
-	}
-	first := 0
 	for i := 0; i < cfg.txQueues; i++ {
-		starts := make([]int, rings)
-		counts := make([]int, rings)
-		for r := 0; r < rings; r++ {
-			counts[r] = take()
-			starts[r] = first
-			first += counts[r]
-		}
-		q, err := d.newTxQueue(i, starts, counts)
+		q, err := d.newTxQueue(i, d.shares[i*rings:(i+1)*rings])
 		if err != nil {
 			return nil, fmt.Errorf("dpdk: transmit queue %d: %w", i, err)
 		}
 		d.tx = append(d.tx, q)
 	}
 	for i := 0; i < cfg.rxQueues; i++ {
-		n := take()
-		q, err := d.newRxQueue(i, first, n)
+		q, err := d.newRxQueue(i, d.shares[cfg.txQueues*rings+i])
 		if err != nil {
 			return nil, fmt.Errorf("dpdk: receive queue %d: %w", i, err)
 		}
 		d.rx = append(d.rx, q)
-		first += n
 	}
 
 	// Fill everything the queue owns, not just the ring depth: the driver
@@ -433,78 +432,58 @@ const maxEthernetHeader = 22
 // ring has its own mempool over its own slice of the region, so the driver
 // frees every mbuf back to the ring that sent it and frame ownership stays
 // provable per ring.
-func (d *Device) newTxQueue(index int, starts, counts []int) (*TxQueue, error) {
+func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 	tq := &TxQueue{dev: d, index: index}
-	for r := range starts {
-		pmdIdx := index*len(starts) + r
-		mp, err := eal.NewMempool(fmt.Sprintf("piotx%d_%d_%d", d.port, index, r), d.region,
-			starts[r], counts[r], d.cfg.frameSize, ringSize(counts[r]), d.info.Socket)
+	for r, s := range rings {
+		pmdIdx := index*len(rings) + r
+		err := failAt("setup "+s.name, d.layout.Stride)
+		if err == nil {
+			err = eal.SetupTx(d.port, pmdIdx, d.cfg.txDepth, d.info.Socket)
+		}
 		if err != nil {
-			return nil, err
-		}
-		d.pools = append(d.pools, mp)
-		if err := d.checkLayout(mp); err != nil {
-			return nil, err
-		}
-		if err := eal.SetupTx(d.port, pmdIdx, d.cfg.txDepth, d.info.Socket); err != nil {
-			return nil, err
+			return nil, d.setupError(err)
 		}
 		q, err := queue.NewTx(queue.Config{
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
-			PoolVA: mp.VA, FirstFrame: starts[r], Frames: counts[r], Depth: d.cfg.txDepth,
-			Returned: mp.Returned, PMD: eal.Queue{Port: d.port, Index: uint16(pmdIdx)},
+			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,
+			Returned: s.pool.Returned, PMD: eal.Queue{Port: d.port, Index: uint16(pmdIdx)},
 			Checksums: d.txChecksums, TSO: d.tso,
 		})
 		if err != nil {
 			return nil, err
 		}
 		tq.qs = append(tq.qs, q)
-		tq.pools = append(tq.pools, mp)
+		tq.pools = append(tq.pools, s.pool)
 	}
 	return tq, nil
 }
 
-func (d *Device) newRxQueue(index, firstFrame, frames int) (*RxQueue, error) {
-	mp, err := eal.NewMempool(fmt.Sprintf("piorx%d_%d", d.port, index), d.region,
-		firstFrame, frames, d.cfg.frameSize, ringSize(frames), d.info.Socket)
+func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
+	err := failAt("setup "+s.name, d.layout.Stride)
+	if err == nil {
+		err = eal.SetupRx(d.port, index, d.cfg.rxDepth, d.info.Socket, s.pool)
+	}
 	if err != nil {
-		return nil, err
-	}
-	d.pools = append(d.pools, mp)
-	if err := d.checkLayout(mp); err != nil {
-		return nil, err
-	}
-	if err := eal.SetupRx(d.port, index, d.cfg.rxDepth, d.info.Socket, mp); err != nil {
-		return nil, err
+		return nil, d.setupError(err)
 	}
 	q, err := queue.NewRx(queue.Config{
 		Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
-		PoolVA: mp.VA, FirstFrame: firstFrame, Frames: frames, Depth: d.cfg.rxDepth,
-		Supply: mp.Supply, Returned: mp.Returned,
+		PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.rxDepth,
+		Supply: s.pool.Supply, Returned: s.pool.Returned,
 		PMD: eal.Queue{Port: d.port, Index: uint16(index)},
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &RxQueue{q: q, dev: d, pool: mp, index: index}, nil
+	return &RxQueue{q: q, dev: d, pool: s.pool, index: index}, nil
 }
 
-// checkLayout compares what the mempool library built against what the frame
-// arithmetic assumes.
-//
-// It is not defensive programming for its own sake. DPDK pads between objects
-// to stripe them across memory channels unless it is told not to, and an object
-// that is not exactly one frame moves every mbuf a little further along than
-// the layout expects -- which would be read as silent nonsense, not as an error.
-func (d *Device) checkLayout(mp *eal.Mempool) error {
-	header, elt, trailer := mp.Layout()
-	if header != d.layout.ObjHeader || trailer != 0 || header+elt+trailer != d.cfg.frameSize {
-		return fmt.Errorf("dpdk: this DPDK lays out a mempool object as %d + %d + %d bytes, "+
-			"and this backend's frame arithmetic needs %d + %d + 0 = %d",
-			header, elt, trailer, d.layout.ObjHeader, d.cfg.frameSize-d.layout.ObjHeader,
-			d.cfg.frameSize)
+// setupError marks a queue the driver refused as worth another try.
+func (d *Device) setupError(err error) error {
+	if d.layout.Stride != d.layout.FrameSize {
+		return spreadRefused{err}
 	}
-	return nil
+	return err
 }
 
 // ringSize is how many addresses a queue's rings must hold, rounded up to a
@@ -732,11 +711,7 @@ func (d *Device) Close() error {
 			d.info.Promiscuous = false
 		}
 	}
-	for _, mp := range d.pools {
-		mp.Free()
-	}
-	d.pools = nil
-	if err := d.region.Free(); err != nil {
+	if err := d.freeMemory(); err != nil {
 		errs = append(errs, err)
 	}
 	// Removing the device is what lets the same one be opened again. Without

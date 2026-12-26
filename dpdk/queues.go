@@ -16,14 +16,14 @@ import (
 
 // region is the frame memory, as packetio describes it.
 //
-// FrameSize is the whole frame, not the packet area: the descriptors this
-// backend hands out already start past the mbuf, and Writable runs from there
-// to the end of the frame. A caller who never looks below a descriptor's own
-// address cannot reach anything the driver owns.
+// FrameSize is the distance between frames, not the packet area: the
+// descriptors this backend hands out already start past the mbuf, and Writable
+// runs from there to the end of the packet buffer. A caller who never looks
+// below a descriptor's own address cannot reach anything the driver owns.
 type region struct{ d *Device }
 
 func (r *region) Bytes() []byte  { return r.d.region.Bytes }
-func (r *region) FrameSize() int { return r.d.layout.FrameSize }
+func (r *region) FrameSize() int { return r.d.layout.Stride }
 func (r *region) NumFrames() int { return r.d.cfg.frames }
 
 // Frame is the bytes a descriptor names, or nil when it names anything else.
@@ -35,15 +35,17 @@ func (r *region) Frame(d packetio.Desc) []byte {
 	return b[d.Addr : d.Addr+uint64(d.Len) : d.Addr+uint64(d.Len)]
 }
 
-// Writable is everything from a descriptor's address to the end of its frame.
+// Writable is everything from a descriptor's address to the end of its packet
+// buffer, and nil for one that names nothing in the region or lies past the end
+// of a buffer, in the gap before the next frame.
 func (r *region) Writable(d packetio.Desc) []byte {
 	b := r.d.region.Bytes
 	if d.Addr >= uint64(len(b)) {
 		return nil
 	}
-	end := r.d.layout.FrameOf(d.Addr) + uint64(r.d.layout.FrameSize)
-	if end > uint64(len(b)) {
-		end = uint64(len(b))
+	end := r.d.spacing.Base(d.Addr) + uint64(r.d.layout.FrameSize)
+	if d.Addr >= end {
+		return nil
 	}
 	return b[d.Addr:end:end]
 }

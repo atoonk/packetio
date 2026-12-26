@@ -25,7 +25,7 @@ func TestAllocReservesTheHeadroom(t *testing.T) {
 		t.Fatalf("Alloc(4) returned %d", len(descs))
 	}
 	for i, d := range descs {
-		frame := d.Addr &^ uint64(r.l.FrameSize-1)
+		frame := r.frameOf(d.Addr)
 		if got, want := d.Addr-frame, uint64(r.l.DataStart()); got != want {
 			t.Errorf("descriptor %d starts %d into its frame, want %d", i, got, want)
 		}
@@ -55,6 +55,9 @@ func TestTransmitRefusesDescriptorsOutsideThePacketArea(t *testing.T) {
 	q := r.tx(t, poolA, 0, 64, 32)
 	frameSize := uint64(r.l.FrameSize)
 	good := q.Alloc(1)[0]
+	frame := r.frameOf(good.Addr)
+	end := frame + frameSize // of the buffer; the next frame may be further on
+	next := frame + uint64(r.l.Stride)
 	q.Free([]packetio.Desc{good})
 
 	for _, c := range []struct {
@@ -65,10 +68,14 @@ func TestTransmitRefusesDescriptorsOutsideThePacketArea(t *testing.T) {
 		{"address wraps", packetio.Desc{Addr: ^uint64(0), Len: 64}},
 		{"past its own frame", packetio.Desc{Addr: good.Addr, Len: uint32(frameSize)}},
 		{"one byte past its frame", packetio.Desc{Addr: good.Addr,
-			Len: uint32(frameSize-(good.Addr%frameSize)) + 1}},
+			Len: uint32(end-good.Addr) + 1}},
+		{"the last byte and one more", packetio.Desc{Addr: end - 1, Len: 2}},
+		{"behind the buffer", packetio.Desc{Addr: end, Len: 1}},
+		{"just before the next frame", packetio.Desc{Addr: next - 1, Len: 2}},
+		{"at the next frame", packetio.Desc{Addr: next, Len: 64}},
 		{"zero length", packetio.Desc{Addr: good.Addr, Len: 0}},
 		{"into the mbuf", packetio.Desc{Addr: good.Addr - uint64(r.l.Headroom) - 8, Len: 64}},
-		{"at the frame start", packetio.Desc{Addr: good.Addr &^ (frameSize - 1), Len: 64}},
+		{"at the frame start", packetio.Desc{Addr: frame, Len: 64}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			before := q.NumFreeFrames()
@@ -89,7 +96,7 @@ func TestTransmitRefusesDescriptorsOutsideThePacketArea(t *testing.T) {
 
 	// The exact last byte of the frame is legal, and is the boundary the
 	// two-comparison check exists to get right.
-	last := packetio.Desc{Addr: good.Addr, Len: uint32(frameSize - (good.Addr % frameSize))}
+	last := packetio.Desc{Addr: good.Addr, Len: uint32(end - good.Addr)}
 	if n := q.Transmit([]packetio.Desc{last}); n != 1 {
 		t.Errorf("Transmit refused a descriptor ending exactly at the frame end")
 	}
@@ -552,6 +559,7 @@ func TestConfigIsChecked(t *testing.T) {
 		{"no returned ring", func(c *Config) { c.Returned = nil }},
 		{"no driver", func(c *Config) { c.PMD = nil }},
 		{"a frame size that is not a power of two", func(c *Config) { c.Layout.FrameSize = 1000 }},
+		{"frames closer than their size", func(c *Config) { c.Layout.Stride = 1984 }},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			cfg := good
@@ -753,6 +761,9 @@ func TestAChainThatDoesNotAddUp(t *testing.T) {
 		}, 1},
 		{"outside the region", func(r rigged) { link(r, 2, r.a, testRegionVA-64) }, 1},
 		{"not aligned", func(r rigged) { link(r, 2, r.a, r.b+8) }, 1},
+		{"behind another buffer", func(r rigged) {
+			link(r, 2, r.a, r.b-uint64(r.l.ObjHeader)-64)
+		}, 1},
 		{"not aligned, with the pool's name where it would be", func(r rigged) {
 			link(r, 2, r.a, r.b+8)
 			mbuf.SetPool(r.region, int(r.b+8-r.regionVA), poolA)
@@ -778,7 +789,7 @@ func TestAChainThatDoesNotAddUp(t *testing.T) {
 			for _, va := range h[:3] {
 				mbuf.PrepareTx(r.region, int(va-r.regionVA), poolA, uint16(r.l.Headroom), 60)
 			}
-			c.chain(rigged{r, h[0], h[1], h[2], r.regionVA + uint64(r.l.MbufOffset(9*r.l.FrameSize))})
+			c.chain(rigged{r, h[0], h[1], h[2], r.regionVA + uint64(r.l.MbufOffset(9*r.l.Stride))})
 			q.cfg.PMD = &oneShotPMD{va: h[0]}
 			if got := q.Receive(4); len(got) != 0 {
 				t.Errorf("delivered as %d descriptors", len(got))

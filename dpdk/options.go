@@ -180,6 +180,9 @@ func WithFrames(n int) Option {
 // A frame holds more than the packet: the mempool's object header, the mbuf and
 // the headroom come first, which is 320 bytes on every platform this runs on.
 // [Device.Capabilities] reports what is left as MaxFrameSize.
+//
+// Frames are a cache line further apart than this where the device allows it,
+// and [packetio.Region] reports that distance as its FrameSize. See [Info].
 func WithFrameSize(n int) Option { return func(c *config) { c.frameSize = n } }
 
 // WithMTU sets the MTU the device is configured for. It must fit in a frame

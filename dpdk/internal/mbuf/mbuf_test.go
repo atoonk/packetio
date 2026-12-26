@@ -9,7 +9,7 @@ import (
 // 2048-byte frames, a 64-byte mempool object header, a 128-byte mbuf with no
 // private area, and DPDK's 128 bytes of headroom.
 func testLayout() Layout {
-	return Layout{FrameSize: 2048, ObjHeader: 64, MbufSize: Size, Headroom: 128}
+	return Layout{FrameSize: 2048, Stride: 2048, ObjHeader: 64, MbufSize: Size, Headroom: 128}
 }
 
 func TestLayoutArithmetic(t *testing.T) {
@@ -39,23 +39,23 @@ func TestLayoutArithmetic(t *testing.T) {
 	}
 }
 
-// Finding the frame from an address inside it is what every Free and Recycle
-// does, so it has to be right at both ends of a frame and cost a mask.
-func TestFrameOf(t *testing.T) {
-	l := testLayout()
-	for _, c := range []struct{ off, want uint64 }{
-		{0, 0},
-		{319, 0},
-		{320, 0},
-		{2047, 0},
-		{2048, 2048},
-		{2048 + 320, 2048},
-		{4095, 2048},
-		{10 * 2048, 10 * 2048},
-		{10*2048 + 1999, 10 * 2048},
-	} {
-		if got := l.FrameOf(c.off); got != c.want {
-			t.Errorf("FrameOf(%d) = %d, want %d", c.off, got, c.want)
+// The line between frames is nobody's: neither the packet nor the buffer the NIC
+// is told of grows with the stride.
+func TestStrideAddsNoRoom(t *testing.T) {
+	for _, size := range []int{512, 1024, 2048, 4096, 8192, 16384, 65536} {
+		plain := Layout{FrameSize: size, Stride: size, ObjHeader: 64, MbufSize: Size, Headroom: Headroom}
+		spread := plain
+		spread.Stride += 64
+		if err := spread.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		if spread.MaxPacket() != plain.MaxPacket() || spread.BufferLen() != plain.BufferLen() ||
+			spread.DataStart() != plain.DataStart() {
+			t.Errorf("%d bytes: %+v and %+v differ in more than the stride", size, plain, spread)
+		}
+		// data_off, data_len and buf_len are sixteen bits.
+		if n := spread.BufferLen(); n > 1<<16-1 {
+			t.Errorf("%d bytes: a buffer of %d does not fit an mbuf", size, n)
 		}
 	}
 }
@@ -65,10 +65,13 @@ func TestLayoutRefusesTheImpossible(t *testing.T) {
 		name string
 		l    Layout
 	}{
-		{"frame size is not a power of two", Layout{FrameSize: 1500, ObjHeader: 64, MbufSize: Size, Headroom: 128}},
+		{"frame size is not a power of two", Layout{FrameSize: 1500, Stride: 1536, ObjHeader: 64, MbufSize: Size, Headroom: 128}},
 		{"no frame at all", Layout{FrameSize: 0, ObjHeader: 64, MbufSize: Size, Headroom: 128}},
-		{"an mbuf smaller than rte_mbuf", Layout{FrameSize: 2048, ObjHeader: 64, MbufSize: 64, Headroom: 128}},
-		{"no room for a packet", Layout{FrameSize: 256, ObjHeader: 64, MbufSize: Size, Headroom: 128}},
+		{"an mbuf smaller than rte_mbuf", Layout{FrameSize: 2048, Stride: 2048, ObjHeader: 64, MbufSize: 64, Headroom: 128}},
+		{"no room for a packet", Layout{FrameSize: 256, Stride: 256, ObjHeader: 64, MbufSize: Size, Headroom: 128}},
+		{"no stride", Layout{FrameSize: 2048, ObjHeader: 64, MbufSize: Size, Headroom: 128}},
+		{"frames that overlap", Layout{FrameSize: 2048, Stride: 1984, ObjHeader: 64, MbufSize: Size, Headroom: 128}},
+		{"a stride off the cache lines", Layout{FrameSize: 2048, Stride: 2100, ObjHeader: 64, MbufSize: Size, Headroom: 128}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if err := c.l.Validate(); err == nil {

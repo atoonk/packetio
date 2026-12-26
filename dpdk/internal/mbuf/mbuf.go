@@ -92,12 +92,19 @@ const PortInvalid = 0xffff
 // Every number here is decided at Open, when the mempool is built, and checked
 // against what the mempool library actually did rather than assumed: DPDK will
 // insert padding between objects unless it is told not to, and one object that
-// is not exactly one frame breaks every address calculation in this backend.
+// is not exactly one stride breaks every address calculation in this backend.
 type Layout struct {
-	// FrameSize is one packetio frame, and also one mempool object. It must be
-	// a power of two so that finding a frame from an address inside it is a
-	// mask rather than a divide -- the same reason internal/pool insists on it.
+	// FrameSize is the part of a frame that may be used: the object header, the
+	// mbuf, the headroom and the packet. It is a power of two, as the caller
+	// asked for it.
 	FrameSize int
+
+	// Stride is the distance from one frame to the next, and one mempool
+	// object. It is FrameSize, or a cache line more: with a power of two
+	// between them every mbuf falls on the same few cache sets, and so does
+	// every packet header, and a vector of them evicts itself. The line is
+	// never part of a buffer; nothing may read or write it.
+	Stride int
 
 	// ObjHeader is what the mempool puts in front of each object, and MbufSize
 	// the rte_mbuf plus its private area. The packet's data buffer starts
@@ -116,6 +123,8 @@ func (l Layout) Validate() error {
 	switch {
 	case l.FrameSize <= 0 || bits.OnesCount64(uint64(l.FrameSize)) != 1:
 		return fmt.Errorf("dpdk: a frame size of %d, which must be a power of two", l.FrameSize)
+	case l.Stride < l.FrameSize || l.Stride >= 2*l.FrameSize || l.Stride%64 != 0:
+		return fmt.Errorf("dpdk: frames of %d bytes, %d bytes apart", l.FrameSize, l.Stride)
 	case l.ObjHeader < 0 || l.MbufSize < Size || l.Headroom < 0:
 		return fmt.Errorf("dpdk: an object header of %d, mbuf of %d and headroom of %d",
 			l.ObjHeader, l.MbufSize, l.Headroom)
@@ -140,15 +149,11 @@ func (l Layout) DataStart() int { return l.ObjHeader + l.MbufSize + l.Headroom }
 
 // BufferLen is how many bytes of a frame the NIC may fill: everything after the
 // header and the mbuf, headroom included, since the PMD is given buf_addr and
-// counts from there.
+// counts from there. What Stride adds is not part of it.
 func (l Layout) BufferLen() int { return l.FrameSize - l.ObjHeader - l.MbufSize }
 
 // MaxPacket is the longest packet that fits behind the headroom.
 func (l Layout) MaxPacket() int { return l.FrameSize - l.DataStart() }
-
-// FrameOf rounds an offset anywhere inside a frame down to that frame's start.
-// A mask, because FrameSize is a power of two, and this runs once per packet.
-func (l Layout) FrameOf(off uint64) uint64 { return off &^ uint64(l.FrameSize-1) }
 
 // The accessors below all take the region and an offset to an mbuf within it.
 // Every field is host-order: this is a C struct in memory shared with a library

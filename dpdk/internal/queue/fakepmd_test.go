@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"flag"
+	"fmt"
+	"os"
 	"testing"
 
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
@@ -229,14 +232,29 @@ type rig struct {
 
 const testRegionVA = 0x7f0000000000
 
+// testStride is the distance between the frames of a rig.
+var testStride int
+
+// Every test here runs twice: with frames end to end, as a device has them that
+// cannot do better, and with frames a cache line further apart.
+func TestMain(m *testing.M) {
+	flag.Parse()
+	for _, testStride = range []int{2048, 2048 + 64} {
+		fmt.Printf("frames of 2048 bytes, %d apart\n", testStride)
+		if code := m.Run(); code != 0 {
+			os.Exit(code)
+		}
+	}
+}
+
 func newRig(t *testing.T, frames int) *rig {
 	t.Helper()
-	l := mbuf.Layout{FrameSize: 2048, ObjHeader: 64, MbufSize: mbuf.Size, Headroom: 128}
+	l := mbuf.Layout{FrameSize: 2048, Stride: testStride, ObjHeader: 64, MbufSize: mbuf.Size, Headroom: 128}
 	if err := l.Validate(); err != nil {
 		t.Fatal(err)
 	}
 	r := &rig{
-		region:   make([]byte, frames*l.FrameSize),
+		region:   make([]byte, frames*l.Stride),
 		regionVA: testRegionVA,
 		l:        l,
 	}
@@ -244,7 +262,7 @@ func newRig(t *testing.T, frames int) *rig {
 	// The mempool's initialiser writes each mbuf's buffer once at open; the
 	// backend relies on it having happened.
 	for i := 0; i < frames; i++ {
-		frame := i * l.FrameSize
+		frame := i * l.Stride
 		m := l.MbufOffset(frame)
 		mbuf.SetBuffer(r.region, m,
 			r.regionVA+uint64(l.BufferOffset(frame)),
@@ -253,6 +271,9 @@ func newRig(t *testing.T, frames int) *rig {
 	}
 	return r
 }
+
+// frameOf is where the frame an offset is in starts, by division.
+func (r *rig) frameOf(off uint64) uint64 { return off - off%uint64(r.l.Stride) }
 
 // tx builds a transmit queue owning frames [first, first+n).
 func (r *rig) tx(t *testing.T, poolVA uint64, first, n, depth int) *Tx {

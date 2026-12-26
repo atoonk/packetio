@@ -21,6 +21,11 @@
 //     descriptor reaching back past the headroom -- into the object header or
 //     the mbuf, the first 192 bytes -- is refused.
 //
+//   - Frames are not a power of two apart where the device allows it, but a
+//     cache line more, which spreads their headers over the processor's cache.
+//     Region.FrameSize is that distance. Use Region.Writable for the room a
+//     packet has. See Info.Stride.
+//
 //   - Frames come back late. A driver reads its transmit completions inside a
 //     burst and nowhere else, and not until enough packets have gone since the
 //     last time -- 32 on mlx5. So a queue that stops sending mid-batch keeps

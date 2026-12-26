@@ -539,7 +539,7 @@ func TestMbufIOVAMatchesMode(t *testing.T) {
 	const objHeader, mbufSize = 64, 128
 	checked := 0
 	for f := 0; f < info.Frames; f++ {
-		m := f*info.FrameSize + objHeader
+		m := f*info.Stride + objHeader
 		buf := info.RegionVA + uint64(m+mbufSize)
 		if got := mbuf.BufAddr(region, m); got != buf {
 			t.Fatalf("frame %d: buf_addr %#x, want %#x", f, got, buf)

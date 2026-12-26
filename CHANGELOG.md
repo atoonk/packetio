@@ -2,6 +2,38 @@
 
 ## v0.2.0
 
+**dpdk: frames are one cache line further apart.** A frame of 4096 bytes used to
+start 4096 bytes after the one before it, so every mbuf fell on the same few
+sets of the processor's cache, every packet header on a few others, and a batch
+of packets pushed itself out. Frames are now 4160 bytes apart, or in general
+`WithFrameSize` plus 64. There is nothing to set.
+
+**`Region.FrameSize()` therefore no longer returns a power of two on this
+backend.** Code copied from older examples that uses a shift to find the end of
+a frame can panic on packets longer than 64 bytes. Use `Region.Writable(d)`
+instead. The entry on `FrameSize` under v0.1.17 shows how. Such code may also
+run for a while and fail later, because a device that had to fall back, see
+below, still has the old distance.
+
+Nothing else changes for a caller: `WithFrameSize` still takes a power of two,
+and `MaxFrameSize`, `Writable` and `SendFunc` give a packet the same room as
+before.
+
+The cost is memory: 1.6% more with 4096-byte frames, 3.1% with 2048, 12.5% with
+512. Hugepages reserved to fit exactly may now be too few. Each port decides for
+itself, so of several ports the first take the new distance and the last may
+find too little left and fail to open: reserve that much more.
+
+Devices using physical I/O addresses (IOVA PA) and `net_af_xdp` keep the old
+distance, and so do Mellanox cards and arm64 until it has been tried there.
+`Open` also falls back to it where the new one fails: when the memory or a
+queue's mempool cannot be had, when the check of the finished mempools finds a
+buffer out of place, or when the driver refuses to set up a queue. A port that
+cannot be configured or started is an error, as before. `Info().Stride` reports
+the distance and `Info().StrideReason` why it is the old one;
+`examples/dpdk/info` prints both. `Open` now checks every mbuf of every queue,
+and does so before it sets up the first queue, where it used to check a sample.
+
 **dpdk: a busy ixgbe transmit queue can take more batches of 32 whole.** The
 driver frees transmitted buffers only inside a burst, 32 at a time, and only
 once fewer than `tx_free_thresh` descriptors are left. At its default of 32 that

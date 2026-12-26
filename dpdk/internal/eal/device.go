@@ -17,6 +17,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
 )
 
@@ -483,6 +484,12 @@ type Mempool struct {
 	lastDrops uint64
 	lastEmpty uint64
 
+	// What the pool was built over, for Check.
+	region *Region
+	layout mbuf.Layout
+	first  int
+	frames int
+
 	// Supply and Returned are the same rings the driver uses, seen from Go.
 	Supply   *queue.Ring
 	Returned *queue.Ring
@@ -492,8 +499,9 @@ type Mempool struct {
 	VA uint64
 }
 
-// NewMempool builds one queue's mempool over its slice of the region.
-func NewMempool(name string, r *Region, firstFrame, frames, frameSize, ringSize, socket int) (*Mempool, error) {
+// NewMempool builds one queue's mempool over its slice of the region, laid out
+// as l, and checks it.
+func NewMempool(name string, r *Region, l mbuf.Layout, firstFrame, frames, ringSize, socket int) (*Mempool, error) {
 	var (
 		mp     unsafe.Pointer
 		pool   *C.struct_pio_pool
@@ -503,18 +511,22 @@ func NewMempool(name string, r *Region, firstFrame, frames, frameSize, ringSize,
 	c := C.CString(name)
 	defer C.free(unsafe.Pointer(c))
 
-	off := firstFrame * frameSize
-	addr := unsafe.Pointer(&r.Bytes[off])
+	addr := unsafe.Pointer(&r.Bytes[firstFrame*l.Stride])
 	onEAL(func() {
 		rc = C.pio_mempool_new(c, addr, C.uint64_t(r.PageSize),
-			C.uint32_t(frames), C.uint32_t(frameSize), C.uint32_t(ringSize),
-			C.int(socket), &mp, &pool, &errbuf[0], errLen)
+			C.uint32_t(frames), C.uint32_t(l.Stride), C.uint32_t(l.BufferLen()),
+			C.uint32_t(ringSize), C.int(socket), &mp, &pool, &errbuf[0], errLen)
 	})
 	if rc != 0 {
 		return nil, fmt.Errorf("%w%s", cerr(&errbuf[0], "the mempool for %s", name), logHint())
 	}
 
-	m := &Mempool{mp: mp, pool: pool, VA: uint64(uintptr(mp))}
+	m := &Mempool{mp: mp, pool: pool, VA: uint64(uintptr(mp)),
+		region: r, layout: l, first: firstFrame, frames: frames}
+	if err := m.Check(); err != nil {
+		m.Free()
+		return nil, err
+	}
 	var err error
 	if m.Supply, err = ringOver(&pool.supply, ringSize); err != nil {
 		m.Free()
@@ -525,6 +537,31 @@ func NewMempool(name string, r *Region, firstFrame, frames, frameSize, ringSize,
 		return nil, err
 	}
 	return m, nil
+}
+
+// Check compares every mbuf of the pool with the layout the pool was built for.
+// It is only for a pool no driver has seen yet.
+func (m *Mempool) Check() error {
+	var (
+		errbuf [errLen]C.char
+		rc     C.int
+	)
+	header, elt, trailer := m.Layout()
+	if header != m.layout.ObjHeader || header+elt+trailer != m.layout.Stride {
+		return fmt.Errorf("dpdk: this DPDK lays out a mempool object as %d + %d + %d bytes, "+
+			"and this backend's frame arithmetic needs %d + %d + 0 = %d",
+			header, elt, trailer, m.layout.ObjHeader, m.layout.Stride-m.layout.ObjHeader,
+			m.layout.Stride)
+	}
+	addr := unsafe.Pointer(&m.region.Bytes[m.first*m.layout.Stride])
+	onEAL(func() {
+		rc = C.pio_mempool_check(m.mp, addr, C.uint64_t(m.region.PageSize), C.uint32_t(m.frames),
+			C.uint32_t(m.layout.Stride), C.uint32_t(m.layout.BufferLen()), &errbuf[0], errLen)
+	})
+	if rc != 0 {
+		return cerr(&errbuf[0], "checking a mempool")
+	}
+	return nil
 }
 
 // ringOver views one of the C rings from Go. The array and both indices are C
