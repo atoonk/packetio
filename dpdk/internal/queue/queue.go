@@ -11,7 +11,8 @@ import (
 )
 
 // PMD is the driver, as this package needs it: three calls, each a single cgo
-// crossing in production and none of them per packet.
+// crossing in production and none of them per packet. The two bursts are for
+// the work done in Go; a DescSender and a DescReceiver make their own.
 //
 // Measured on a ConnectX-6 Dx, a crossing costs about 36 ns. Over a batch of 64
 // that is under a nanosecond a packet, which is why the whole design is built
@@ -35,6 +36,28 @@ type PMD interface {
 	// implemented at all and rte_eth_tx_descriptor_status is what runs the
 	// completion handler; either way it is one call, on the idle path only.
 	Poke()
+}
+
+// DescSender does the whole of an ordinary transmit in one call into C: check
+// each descriptor, write its mbuf, and offer them to the driver in one burst.
+//
+// It stops at the first descriptor transmit would refuse, and valid is how many
+// came before that one. sent is how many of those the driver took, and bytes
+// what is in them. scratch has room for as many addresses as there are
+// descriptors. Neither slice is kept.
+type DescSender interface {
+	SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, bytes uint64)
+}
+
+// DescReceiver does the whole of an ordinary receive in one call into C: one
+// burst, and a descriptor for each packet in it.
+//
+// n is how many descriptors it wrote, and bytes what is in them. The mbufs of
+// packets Receive must refuse, or whose address is not in the region, it only
+// lists: they are the first refused entries of scratch, and the queue deals
+// with them. scratch is as long as out. Neither slice is kept.
+type DescReceiver interface {
+	RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, bytes uint64)
 }
 
 // Config describes one queue's share of a device.
@@ -77,6 +100,15 @@ type Config struct {
 	TSO       bool
 
 	PMD PMD
+
+	// Sender, where there is one, sends the batches that ask nothing of the
+	// NIC. Without it, and for every batch with an offload in it, the same
+	// work is done here in Go.
+	Sender DescSender
+
+	// Receiver, where there is one, receives. Without it the same work is done
+	// here in Go.
+	Receiver DescReceiver
 }
 
 func (c Config) validate() error {
@@ -172,6 +204,9 @@ func initBase(b *base, cfg Config) error {
 
 // descOK reports whether a descriptor names at least one byte inside the packet
 // area of one frame.
+//
+// pio_tx_send in burst.c makes the same check for the batches C sends. Change
+// both: TestSendInCMatchesGo compares them.
 //
 // It is the check BACKENDS.md requires of every backend, with one thing to say
 // beyond the mlx5 version it is modelled on: a frame here begins with the
@@ -288,7 +323,8 @@ type Tx struct {
 	// inFlight is how many frames the driver took and reclaim has not seen
 	// come back.
 	inFlight atomic.Int64
-	joined   []*Tx // with this one, or nil; see Join
+	batch    []packetio.Desc // for the Sender
+	joined   []*Tx           // with this one, or nil; see Join
 
 	// own is what AllocOwn returns. It is not descs, because the caller may
 	// still be using what Alloc returned.
@@ -312,6 +348,9 @@ func NewTx(cfg Config) (*Tx, error) {
 	}
 	t.held = fifo.New[uint64](cfg.Depth + 1)
 	t.own = make([]packetio.Desc, 0, cap(t.descs))
+	if cfg.Sender != nil {
+		t.batch = make([]packetio.Desc, cfg.Depth)
+	}
 	return t, nil
 }
 
@@ -481,6 +520,18 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload) (int, erro
 		n = len(t.mbufs)
 	}
 
+	if offs == nil && !t.cfg.Checksums && t.cfg.Sender != nil {
+		// A copy, because what goes into C has to be on the heap: without it
+		// every caller with a batch on its stack would allocate.
+		copy(t.batch, descs[:n])
+		valid, sent, bytes := t.cfg.Sender.SendDescs(t.batch[:n], t.mbufs[:n])
+		var refused error
+		if valid < n {
+			refused = t.badDesc(valid, descs[valid])
+		}
+		return t.recordBurst(valid, sent, bytes, refused)
+	}
+
 	built, bytes := 0, uint64(0)
 	var refused error
 	for i := 0; i < n; i++ {
@@ -488,9 +539,7 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload) (int, erro
 		if !t.descOK(d) {
 			// Refuse the first bad descriptor and send the prefix before it,
 			// so a short return with a free ring points at the offender.
-			t.Stats.BadDesc.Add(1)
-			refused = fmt.Errorf("%w: descriptor %d names %d bytes at offset %d, which is "+
-				"not inside one frame's packet area", packetio.ErrBadLength, i, d.Len, d.Addr)
+			refused = t.badDesc(i, d)
 			break
 		}
 		frame := t.frameOf(d.Addr)
@@ -528,6 +577,22 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload) (int, erro
 	}
 	for i := sent; i < built; i++ {
 		bytes -= uint64(descs[i].Len)
+	}
+	return t.recordBurst(built, sent, bytes, refused)
+}
+
+// badDesc counts a descriptor that names no packet and says which it was.
+func (t *Tx) badDesc(i int, d packetio.Desc) error {
+	t.Stats.BadDesc.Add(1)
+	return fmt.Errorf("%w: descriptor %d names %d bytes at offset %d, which is "+
+		"not inside one frame's packet area", packetio.ErrBadLength, i, d.Len, d.Addr)
+}
+
+// recordBurst counts a burst that offered the driver built packets, of which it took
+// sent, and is what transmit returns.
+func (t *Tx) recordBurst(built, sent int, bytes uint64, refused error) (int, error) {
+	if built == 0 {
+		return 0, refused
 	}
 	if sent == 0 {
 		t.Stats.RingFull.Add(1)
@@ -867,59 +932,31 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 	if max > len(q.burst) {
 		max = len(q.burst)
 	}
-	got := q.cfg.PMD.RxBurst(q.burst[:max])
-	if got <= 0 || got > max {
-		return nil
-	}
-
-	q.descs = q.descs[:0]
+	// What is left for the loop below: every mbuf, or with a Receiver those that
+	// C would not describe.
+	var left []uint64
 	bytes, taken := uint64(0), 0
-	for _, va := range q.burst[:got] {
-		off, ok := q.offsetOfVA(va)
-		if !ok {
-			// A received buffer from outside the region: a frame this queue
-			// gave the driver has been displaced and cannot be recovered, so
-			// ownership is no longer provable. See reclaim.
-			q.Stats.Foreign.Add(1)
-			q.fail(fmt.Errorf("%w: the driver delivered address %#x, which is not in this queue's region",
-				packetio.ErrQueueFailed, va))
-			continue
+	q.descs = q.descs[:0]
+	if q.cfg.Receiver != nil {
+		n, refused, b := q.cfg.Receiver.RecvDescs(q.descs[:max], q.burst[:max])
+		q.descs, taken, bytes, left = q.descs[:n], n, b, q.burst[:refused]
+		if n == 0 && refused == 0 {
+			return nil
 		}
-		frame := q.frameOf(uint64(off))
-		m := int(frame) + q.l.ObjHeader
-		dataOff, nbSegs, dataLen, flags := mbuf.RxRead(q.region, m)
-		if nbSegs != 1 {
-			q.Stats.Chained.Add(1)
-			taken += q.giveBackChain(va)
-			continue
+	} else {
+		got := q.cfg.PMD.RxBurst(q.burst[:max])
+		if got <= 0 || got > max {
+			return nil
 		}
-		taken++
-		d := packetio.Desc{
-			Addr: frame + q.bufStart + uint64(dataOff),
-			Len:  uint32(dataLen),
+		left = q.burst[:got]
+	}
+	for _, va := range left {
+		d, frames, ok := q.describe(va)
+		taken += frames
+		if ok {
+			q.descs = append(q.descs, d)
+			bytes += uint64(d.Len)
 		}
-		// A length the driver reports that does not fit the frame means the
-		// queue and this code disagree about the buffer size. Believing it
-		// would hand the caller a descriptor running past its frame, and on a
-		// forwarding path straight back to a transmit queue as an instruction
-		// to put the neighbouring frames on the wire.
-		//
-		// Measured in the buffer the driver delivered, not in whichever frame
-		// the address is in: an offset wild enough to reach another frame's
-		// buffer names a packet somebody else owns.
-		if within := uint64(dataOff); within >= q.bufLen || uint64(dataLen)-1 >= q.bufLen-within {
-			q.Stats.BadLen.Add(1)
-			q.pool.Push(frame)
-			continue
-		}
-		if flags&mbuf.RxIPChecksumMask == mbuf.RxIPChecksumGood {
-			d.Options |= packetio.OptL3ChecksumOK
-			if flags&mbuf.RxL4ChecksumMask == mbuf.RxL4ChecksumGood {
-				d.Options |= packetio.OptChecksumOK
-			}
-		}
-		q.descs = append(q.descs, d)
-		bytes += uint64(d.Len)
 	}
 	if taken > 0 {
 		q.outstanding.Add(-int64(taken))
@@ -936,6 +973,58 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 		q.Stats.Batches.Add(1)
 	}
 	return q.descs
+}
+
+// describe is the descriptor of a received packet, or false when the packet is
+// refused, in which case its frames have gone back to the free list. frames is
+// how many buffers the packet took from the driver.
+//
+// pio_rx_recv in burst.c does the same for a good packet and leaves the others
+// to this. So in production only packets that C did not take come here. Change
+// both: TestReceiveInCMatchesGo compares them.
+func (q *Rx) describe(va uint64) (d packetio.Desc, frames int, ok bool) {
+	off, ok := q.offsetOfVA(va)
+	if !ok {
+		// A received buffer from outside the region: a frame this queue
+		// gave the driver has been displaced and cannot be recovered, so
+		// ownership is no longer provable. See reclaim.
+		q.Stats.Foreign.Add(1)
+		q.fail(fmt.Errorf("%w: the driver delivered address %#x, which is not in this queue's region",
+			packetio.ErrQueueFailed, va))
+		return d, 0, false
+	}
+	frame := q.frameOf(uint64(off))
+	m := int(frame) + q.l.ObjHeader
+	dataOff, nbSegs, dataLen, flags := mbuf.RxRead(q.region, m)
+	if nbSegs != 1 {
+		q.Stats.Chained.Add(1)
+		return d, q.giveBackChain(va), false
+	}
+	d = packetio.Desc{
+		Addr: frame + q.bufStart + uint64(dataOff),
+		Len:  uint32(dataLen),
+	}
+	// A length the driver reports that does not fit the frame means the
+	// queue and this code disagree about the buffer size. Believing it
+	// would hand the caller a descriptor running past its frame, and on a
+	// forwarding path straight back to a transmit queue as an instruction
+	// to put the neighbouring frames on the wire.
+	//
+	// Measured in the buffer the driver delivered, not in whichever frame
+	// the address is in: an offset wild enough to reach another frame's
+	// buffer names a packet somebody else owns.
+	if within := uint64(dataOff); within >= q.bufLen || uint64(dataLen)-1 >= q.bufLen-within {
+		q.Stats.BadLen.Add(1)
+		q.pool.Push(frame)
+		return d, 1, false
+	}
+	if flags&mbuf.RxIPChecksumMask == mbuf.RxIPChecksumGood {
+		d.Options |= packetio.OptL3ChecksumOK
+		if flags&mbuf.RxL4ChecksumMask == mbuf.RxL4ChecksumGood {
+			d.Options |= packetio.OptChecksumOK
+		}
+	}
+	return d, 1, true
 }
 
 // giveBackChain returns every frame of a chained packet to the free list and
@@ -1006,7 +1095,7 @@ func (q *Rx) DrainReturned() int {
 	for _, va := range q.addrs {
 		off, ok := q.offsetOfVA(va)
 		if !ok {
-			// See Receive: an address from outside the region means a frame
+			// See describe: an address from outside the region means a frame
 			// is unaccounted for, and the queue cannot be trusted again.
 			q.Stats.Foreign.Add(1)
 			q.fail(fmt.Errorf("%w: the driver returned address %#x, which is not in this queue's region",

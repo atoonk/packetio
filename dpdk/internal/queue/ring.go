@@ -7,11 +7,12 @@
 // a frame in two places at once is invisible in every counter -- so it is the
 // part written against a fake driver and tested without hardware.
 //
-// The driver appears as the PMD interface. In production it is one cgo call per
-// batch; in the tests it is a Go type that behaves like a real poll-mode driver,
-// including the awkward parts: taking a prefix of a burst rather than all of it,
-// freeing transmitted buffers only when it feels like it, and pulling receive
-// buffers out of a pool in all-or-nothing bulks.
+// The driver appears as the PMD interface, and in production as a DescSender and
+// a DescReceiver too, which do the work around a burst in C as well. Each call is
+// one cgo call per batch. In the tests the driver is a Go type that behaves like
+// a real poll-mode driver, including the awkward parts: taking a prefix of a
+// burst rather than all of it, freeing transmitted buffers only when it feels
+// like it, and pulling receive buffers out of a pool in all-or-nothing bulks.
 package queue
 
 import "fmt"

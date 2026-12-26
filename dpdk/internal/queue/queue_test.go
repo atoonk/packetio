@@ -377,7 +377,10 @@ func TestFillReturnsWhatTheSupplyRefused(t *testing.T) {
 // Receive must report the packet the driver delivered, and turn what the NIC
 // said about its checksums into packetio's own flags.
 func TestReceiveReportsLengthAndChecksums(t *testing.T) {
-	r := newRig(t, 64)
+	testLengthAndChecksums(t, newRig(t, 64))
+}
+
+func testLengthAndChecksums(t *testing.T, r *rig) {
 	q := r.rx(t, poolA, 0, 64, 64)
 	q.Fill(32)
 

@@ -3,11 +3,13 @@
 package dpdk
 
 import (
+	"reflect"
 	"runtime"
 	"testing"
 
 	"github.com/atoonk/packetio/dpdk/internal/eal"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
+	"github.com/atoonk/packetio/dpdk/internal/queue"
 )
 
 // FailAt has Open ask fail before each step that has to do with the layout, and
@@ -58,6 +60,24 @@ func Divide(frames, txQueues, rings, rxQueues int) (names []string, runs [][2]in
 		runs = append(runs, [2]int{s.first, s.frames})
 	}
 	return names, runs
+}
+
+// HardwareQueues is what is behind each logical queue, in the order of the
+// hardware's queue numbers.
+func HardwareQueues(d *Device) (tx []*queue.Tx, rx []*queue.Rx) {
+	for _, q := range d.tx {
+		tx = append(tx, q.qs...)
+	}
+	for _, q := range d.rx {
+		rx = append(rx, q.q)
+	}
+	return tx, rx
+}
+
+// HasC reports whether a queue.Tx was given a Sender, or a queue.Rx a Receiver.
+func HasC(q any) bool {
+	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
+	return !cfg.FieldByName("Sender").IsNil() || !cfg.FieldByName("Receiver").IsNil()
 }
 
 // BreakRx has the driver give back a buffer that is not from this device, after

@@ -641,7 +641,8 @@ func (m *Mempool) Free() {
 // ---------------------------------------------------------------- fast path
 
 // Queue is one port queue, and the PMD implementation the queue package drives.
-// Its three methods are the only cgo on the packet path.
+// Its three methods are the cgo of what the packet path does in Go. Receiving,
+// and sending ordinary batches, is in the burst package.
 type Queue struct {
 	Port  Port
 	Index uint16

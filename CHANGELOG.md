@@ -2,6 +2,23 @@
 
 ## v0.2.0
 
+**dpdk: a batch is received, and an ordinary one sent, in one call into C.**
+`Receive` and `Transmit` crossed into C for the burst and did the rest in Go: a
+check and an mbuf for each descriptor sent, a read of the mbuf and a descriptor
+for each packet received. Those loops now run on the C side of the same
+crossing. What they do is unchanged: the same checks, a stop at the first bad
+descriptor with the ones before it sent, the same counters and errors, and what
+the driver does not take stays the caller's. A received packet that must be
+refused is left to the Go code. So are batches with an `Offload`, and every
+batch sent on a device opened with checksum offload. Measured on one core of an
+AMD EPYC 4244P against a driver that does nothing, per packet in batches of 32:
+sending 9.6 to 5.2 ns, receiving 6.7 to 3.7. Single packets gain nothing worth
+the name. On an X550 forwarding 64-byte packets it saved about 40 cycles a
+packet on top of the new distance between frames. No allocations, and nothing to
+set. Tests: random batches and random mbufs, good and bad, go through both and
+are compared, for sending down to the memory left behind, and the randomised
+ownership test runs over both.
+
 **dpdk: frames are one cache line further apart.** A frame of 4096 bytes used to
 start 4096 bytes after the one before it, so every mbuf fell on the same few
 sets of the processor's cache, every packet header on a few others, and a batch

@@ -19,13 +19,19 @@ import (
 // the caller has and how each frame was sent, and after every call looks where
 // each frame really is.
 func TestMixedUseKeepsEveryFrame(t *testing.T) {
+	for name, build := range rigs {
+		t.Run(name, func(t *testing.T) { testMixed(t, build) })
+	}
+}
+
+func testMixed(t *testing.T, build func(testing.TB, int) *rig) {
 	var total mixedTally
 	for seed := int64(1); seed <= int64(*ownershipSeeds); seed++ {
 		if *ownershipSeed != 0 {
 			seed = *ownershipSeed
 		}
 		for _, rings := range []int{1, 4} {
-			if !t.Run(fmt.Sprintf("%d/%d", rings, seed), func(t *testing.T) { runMixed(t, seed, rings, &total) }) {
+			if !t.Run(fmt.Sprintf("%d/%d", rings, seed), func(t *testing.T) { runMixed(t, seed, rings, &total, build) }) {
 				t.Fatalf("run again with -ownership.seed=%d", seed)
 			}
 		}
@@ -95,12 +101,12 @@ func (q *logical) turn() *Tx {
 	return t
 }
 
-func runMixed(t *testing.T, seed int64, rings int, n *mixedTally) {
+func runMixed(t *testing.T, seed int64, rings int, n *mixedTally, build func(testing.TB, int) *rig) {
 	rnd := rand.New(rand.NewSource(seed))
 	pick := func(v ...int) int { return v[rnd.Intn(len(v))] }
 	const rxFrames = 96
 	txFrames, depth := pick(8, 40), pick(8, 32)
-	r := newRig(t, 2*rxFrames+2*rings*txFrames)
+	r := build(t, 2*rxFrames+2*rings*txFrames)
 	w := newMixedWorld(t, rnd, r, rings, rxFrames, txFrames, depth, n, func() (ring txRing) {
 		if kind := rnd.Intn(4); kind > 0 {
 			ring = txRing{depth, freeing(kind - 1)}

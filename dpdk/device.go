@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/burst"
 	"github.com/atoonk/packetio/dpdk/internal/eal"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
@@ -433,12 +434,17 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 		if err != nil {
 			return nil, d.setupError(err)
 		}
+		// The one place that says which hardware queue this is: Go sends on
+		// it for some batches and C for the others.
+		pmd := eal.Queue{Port: d.port, Index: uint16(pmdIdx), TxCleanup: eal.TxCleanupWorks(d.info.Driver),
+			TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver)}
 		q, err := queue.NewTx(queue.Config{
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,
-			Returned: s.pool.Returned, PMD: eal.Queue{Port: d.port, Index: uint16(pmdIdx),
-				TxCleanup: eal.TxCleanupWorks(d.info.Driver), TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver)},
+			Returned: s.pool.Returned, PMD: pmd,
 			Checksums: d.txChecksums, TSO: d.tso,
+			Sender: burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
+				len(d.region.Bytes), d.layout, s.pool.VA),
 		})
 		if err != nil {
 			return nil, err
@@ -458,11 +464,14 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 	if err != nil {
 		return nil, d.setupError(err)
 	}
+	pmd := eal.Queue{Port: d.port, Index: uint16(index)} // see newTxQueue
 	q, err := queue.NewRx(queue.Config{
 		Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 		PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.rxDepth,
 		Supply: s.pool.Supply, Returned: s.pool.Returned,
-		PMD: eal.Queue{Port: d.port, Index: uint16(index)},
+		PMD: pmd,
+		Receiver: burst.NewRx(uint16(pmd.Port), pmd.Index, d.region.VA,
+			len(d.region.Bytes), d.layout),
 	})
 	if err != nil {
 		return nil, err
