@@ -228,6 +228,11 @@ type rig struct {
 	regionVA uint64
 	l        mbuf.Layout
 	pmd      *fakePMD
+
+	// sender, when set, is what the transmit queues send plain batches with.
+	sender func(r *rig, poolVA uint64) DescSender
+	// receiver, when set, is what receive queues receive with.
+	receiver func(r *rig) DescReceiver
 }
 
 const testRegionVA = 0x7f0000000000
@@ -247,17 +252,20 @@ func TestMain(m *testing.M) {
 	}
 }
 
-func newRig(t *testing.T, frames int) *rig {
+func newRig(t testing.TB, frames int) *rig {
+	t.Helper()
+	return newRigAt(t, frames, func([]byte) uint64 { return testRegionVA })
+}
+
+// newRigAt is newRig with the region at an address of the caller's choosing.
+func newRigAt(t testing.TB, frames int, at func(region []byte) uint64) *rig {
 	t.Helper()
 	l := mbuf.Layout{FrameSize: 2048, Stride: testStride, ObjHeader: 64, MbufSize: mbuf.Size, Headroom: 128}
 	if err := l.Validate(); err != nil {
 		t.Fatal(err)
 	}
-	r := &rig{
-		region:   make([]byte, frames*l.Stride),
-		regionVA: testRegionVA,
-		l:        l,
-	}
+	region := make([]byte, frames*l.Stride)
+	r := &rig{region: region, regionVA: at(region), l: l}
 	r.pmd = newFakePMD(r.region, r.regionVA, l)
 	// The mempool's initialiser writes each mbuf's buffer once at open; the
 	// backend relies on it having happened.
@@ -276,25 +284,29 @@ func newRig(t *testing.T, frames int) *rig {
 func (r *rig) frameOf(off uint64) uint64 { return off - off%uint64(r.l.Stride) }
 
 // tx builds a transmit queue owning frames [first, first+n).
-func (r *rig) tx(t *testing.T, poolVA uint64, first, n, depth int) *Tx {
+func (r *rig) tx(t testing.TB, poolVA uint64, first, n, depth int) *Tx {
 	t.Helper()
 	return r.txOffload(t, poolVA, first, n, depth, false, false)
 }
 
 // txOffload is tx with the device's offloads declared, for the cases that turn
 // on what the device took rather than what was asked for.
-func (r *rig) txOffload(t *testing.T, poolVA uint64, first, n, depth int, csum, tso bool) *Tx {
+func (r *rig) txOffload(t testing.TB, poolVA uint64, first, n, depth int, csum, tso bool) *Tx {
 	t.Helper()
 	ret, err := NewRing(1024)
 	if err != nil {
 		t.Fatal(err)
 	}
 	r.pmd.returned[poolVA] = ret
+	var sender DescSender
+	if r.sender != nil {
+		sender = r.sender(r, poolVA)
+	}
 	q, err := NewTx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,
 		Returned: ret, PMD: r.pmd,
-		Checksums: csum, TSO: tso,
+		Checksums: csum, TSO: tso, Sender: sender,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -303,13 +315,13 @@ func (r *rig) txOffload(t *testing.T, poolVA uint64, first, n, depth int, csum, 
 }
 
 // rx builds a receive queue owning frames [first, first+n).
-func (r *rig) rx(t *testing.T, poolVA uint64, first, n, depth int) *Rx {
+func (r *rig) rx(t testing.TB, poolVA uint64, first, n, depth int) *Rx {
 	return r.rxSupply(t, poolVA, first, n, depth, 1024)
 }
 
 // rxSupply is rx with a supply ring of a chosen size, for the cases where the
 // supply is the thing that runs short.
-func (r *rig) rxSupply(t *testing.T, poolVA uint64, first, n, depth, supply int) *Rx {
+func (r *rig) rxSupply(t testing.TB, poolVA uint64, first, n, depth, supply int) *Rx {
 	t.Helper()
 	sup, err := NewRing(supply)
 	if err != nil {
@@ -321,10 +333,14 @@ func (r *rig) rxSupply(t *testing.T, poolVA uint64, first, n, depth, supply int)
 	}
 	r.pmd.returned[poolVA] = ret
 	r.pmd.supply = sup
+	var receiver DescReceiver
+	if r.receiver != nil {
+		receiver = r.receiver(r)
+	}
 	q, err := NewRx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,
-		Supply: sup, Returned: ret, PMD: r.pmd,
+		Supply: sup, Returned: ret, PMD: r.pmd, Receiver: receiver,
 	})
 	if err != nil {
 		t.Fatal(err)

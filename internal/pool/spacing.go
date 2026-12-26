@@ -29,8 +29,17 @@ func NewSpacing(size int) Spacing {
 		s.shift = uint(bits.TrailingZeros64(s.size))
 		return s
 	}
-	s.inv = ^uint64(0)/s.size + 1
+	s.inv = Reciprocal(size)
 	return s
+}
+
+// Reciprocal is what an offset is multiplied by to find its frame, for the C
+// that does the same. It is zero for a power of two, which needs none.
+func Reciprocal(size int) uint64 {
+	if size&(size-1) == 0 {
+		return 0
+	}
+	return ^uint64(0)/uint64(size) + 1
 }
 
 // Size is the distance itself.

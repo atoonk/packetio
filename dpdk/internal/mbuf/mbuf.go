@@ -235,8 +235,11 @@ func ResetRx(b []byte, m int, headroom uint16, pool uint64) {
 // PrepareTx makes an mbuf describe one packet of length bytes starting dataOff
 // into its buffer, owned by pool.
 //
-// Four stores, all in the mbuf's first cache line, which is the line the PMD
-// reads. Nothing here touches the packet itself.
+// pio_tx_send in burst.c makes the same stores for the batches C sends. Change
+// both: TestSendInCMatchesGo compares the memory they leave.
+//
+// All of them but next are in the mbuf's first cache line, which is the line the
+// PMD reads. Nothing here touches the packet itself.
 func PrepareTx(b []byte, m int, pool uint64, dataOff uint16, length uint32) {
 	binary.NativeEndian.PutUint64(b[m+offRearm:], rearm(dataOff, 1, 1, PortInvalid))
 	binary.NativeEndian.PutUint64(b[m+offOlFlags:], 0)

@@ -1,0 +1,112 @@
+//go:build linux && cgo && dpdk && (amd64 || arm64)
+
+// Package burst is the part of the packet path that runs in C.
+//
+// The rest is Go, in the queue package, which also has a Go version of
+// everything here: the two are held to the same behaviour by its tests.
+package burst
+
+/*
+#cgo CFLAGS: -I/usr/include/dpdk -Wall
+#cgo amd64 CFLAGS: -I/usr/include/x86_64-linux-gnu/dpdk
+#cgo arm64 CFLAGS: -I/usr/include/aarch64-linux-gnu/dpdk
+#cgo LDFLAGS: -lrte_ethdev -lrte_mbuf -lrte_mempool -lrte_eal
+#include "burst.h"
+*/
+import "C"
+
+import (
+	"unsafe"
+
+	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/mbuf"
+	"github.com/atoonk/packetio/internal/pool"
+)
+
+// C reads and writes packetio.Desc directly, so the two have to agree. If they
+// do not, one of these constants is negative and the package does not compile.
+const (
+	_ = -uint(unsafe.Sizeof(packetio.Desc{}) ^ C.sizeof_struct_pio_desc)
+	_ = -uint(unsafe.Offsetof(packetio.Desc{}.Addr) ^ unsafe.Offsetof(C.struct_pio_desc{}.addr))
+	_ = -uint(unsafe.Offsetof(packetio.Desc{}.Len) ^ unsafe.Offsetof(C.struct_pio_desc{}.len))
+	_ = -uint(unsafe.Offsetof(packetio.Desc{}.Options) ^ unsafe.Offsetof(C.struct_pio_desc{}.options))
+	_ = -uint(packetio.OptChecksumOK ^ C.PIO_OPT_CHECKSUM_OK)
+	_ = -uint(packetio.OptL3ChecksumOK ^ C.PIO_OPT_L3_CHECKSUM_OK)
+)
+
+// queueSize is what a Tx or an Rx takes in memory. C writes its results into
+// them on every call, and a device allocates those of all its queues one after
+// another, so without the padding one queue's results share a cache line with
+// the next queue's and two processors keep taking it from each other. Two lines
+// rather than one, because processors fetch lines in pairs.
+const queueSize = 128
+
+// A struct that no longer fits makes the length of its padding negative, which
+// does not compile, and neither does any other size than queueSize.
+const (
+	_ = -uint(unsafe.Sizeof(Tx{}) ^ queueSize)
+	_ = -uint(unsafe.Sizeof(Rx{}) ^ queueSize)
+)
+
+// framesOf is the size bytes of frames at region, laid out as l.
+func framesOf(region uint64, size int, l mbuf.Layout) C.struct_pio_frames {
+	return C.struct_pio_frames{
+		region: C.uint64_t(region), region_len: C.uint64_t(size),
+		stride:   C.uint64_t(l.Stride),
+		inv:      C.uint64_t(pool.Reciprocal(l.Stride)),
+		mbuf_off: C.uint32_t(l.MbufOffset(0)),
+		buf_off:  C.uint32_t(l.BufferOffset(0)),
+		buf_len:  C.uint32_t(l.BufferLen()),
+	}
+}
+
+// Tx sends descriptors on one hardware queue. It is used by one goroutine at a
+// time, like the queue it belongs to.
+type Tx struct {
+	c C.struct_pio_tx
+	_ [queueSize - C.sizeof_struct_pio_tx]byte
+}
+
+// NewTx describes a hardware queue whose frames are in the size bytes at
+// region, laid out as l, and are freed into the mempool at poolVA.
+func NewTx(port, index uint16, region uint64, size int, l mbuf.Layout, poolVA uint64) *Tx {
+	return &Tx{c: C.struct_pio_tx{
+		f: framesOf(region, size, l), pool: C.uint64_t(poolVA),
+		port: C.uint16_t(port), queue: C.uint16_t(index),
+	}}
+}
+
+// SendDescs implements queue.DescSender.
+func (t *Tx) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, bytes uint64) {
+	if len(descs) == 0 || len(scratch) < len(descs) {
+		return 0, 0, 0
+	}
+	C.pio_tx_send(&t.c, (*C.struct_pio_desc)(unsafe.Pointer(&descs[0])),
+		C.uint32_t(len(descs)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
+	return int(t.c.valid), int(t.c.sent), uint64(t.c.bytes)
+}
+
+// Rx receives descriptors on one hardware queue, for one goroutine at a time.
+type Rx struct {
+	c C.struct_pio_rx
+	_ [queueSize - C.sizeof_struct_pio_rx]byte
+}
+
+// NewRx describes a hardware queue whose frames are in the size bytes at
+// region, laid out as l.
+func NewRx(port, index uint16, region uint64, size int, l mbuf.Layout) *Rx {
+	return &Rx{c: C.struct_pio_rx{
+		f:    framesOf(region, size, l),
+		port: C.uint16_t(port), queue: C.uint16_t(index),
+	}}
+}
+
+// RecvDescs implements queue.DescReceiver.
+func (r *Rx) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, bytes uint64) {
+	if len(out) == 0 || len(scratch) < len(out) {
+		return 0, 0, 0
+	}
+	C.pio_rx_recv(&r.c, (*C.struct_pio_desc)(unsafe.Pointer(&out[0])),
+		C.uint32_t(len(out)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
+	return int(r.c.n), int(r.c.refused), uint64(r.c.bytes)
+}
