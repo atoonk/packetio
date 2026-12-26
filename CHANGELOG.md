@@ -2,6 +2,11 @@
 
 ## v0.1.17
 
+**dpdk: a queue depth of 65536 or more is refused.** DPDK counts descriptors in
+sixteen bits, so 65536 reached the driver as zero: the device opened, and then
+sent nothing and reported nothing. `Open` now refuses such a depth and says that
+32768 is the most.
+
 **Do not assume that `Region.FrameSize()` is a power of two.** It never was a
 promise, but the examples `l3fwd`, `dpdk/l3fwd` and `sweep` turned it into a
 shift to find the end of a frame. They now call `Region.Writable`, and the
