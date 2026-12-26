@@ -60,7 +60,7 @@ func TestRestOfABatchComesBackToItsOwnQueue(t *testing.T) {
 func TestJoinedQueuesHoldAStrangersFrame(t *testing.T) {
 	r, qs := joinedRig(t, 2, 8, 8)
 	r.pmd.compThresh = 0
-	sent := packetio.Desc{Addr: uint64(16*r.l.FrameSize) + qs[1].dataStart, Len: 60}
+	sent := packetio.Desc{Addr: uint64(16*r.l.Stride) + qs[1].dataStart, Len: 60}
 	qs[1].Transmit([]packetio.Desc{sent})
 	r.pmd.completions()
 	if n := qs[1].Complete(8); n != 1 {

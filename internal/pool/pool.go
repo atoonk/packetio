@@ -2,7 +2,6 @@
 package pool
 
 import (
-	"math/bits"
 	"sync/atomic"
 
 	"github.com/atoonk/packetio"
@@ -21,12 +20,12 @@ import (
 // A LIFO rather than a FIFO because the most recently freed frame is the one
 // most likely to still be in cache.
 type Frames struct {
-	free       []uint64
-	frameSize  int
-	frameMask  uint64 // frameSize-1; frame sizes are powers of two
-	frameShift uint   // log2(frameSize), so an index is a shift and not a divide
-	base       uint64
-	end        uint64
+	free      []uint64
+	startMask uint64  // the bits no frame start has set
+	spacing   Spacing // for index and the checked build
+	base      uint64
+	end       uint64
+	first     uint64 // the index of the frame at base
 	// rejected is atomic only so that a monitoring goroutine may read it
 	// through Stats while the queue's goroutine writes it. It is written on the
 	// refusal path alone, which a healthy queue never takes, so this costs
@@ -45,16 +44,17 @@ type Frames struct {
 	in []uint64
 }
 
-// New builds a pool holding count frames of frameSize bytes each, starting at
+// New builds a pool holding count frames, frameSize bytes apart, starting at
 // frame index base. The frames cover
 // [base*frameSize, (base+count)*frameSize) of the region.
 func New(base, count, frameSize int) *Frames {
 	p := &Frames{
-		free:       make([]uint64, count),
-		frameSize:  frameSize,
-		frameMask:  uint64(frameSize - 1),
-		frameShift: uint(bits.TrailingZeros64(uint64(frameSize))),
-		base:       uint64(base) * uint64(frameSize),
+		free: make([]uint64, count),
+		// The lowest set bit of the distance divides every multiple of it.
+		startMask: uint64(frameSize&-frameSize) - 1,
+		spacing:   NewSpacing(frameSize),
+		base:      uint64(base) * uint64(frameSize),
+		first:     uint64(base),
 	}
 	p.end = p.base + uint64(count)*uint64(frameSize)
 	p.initChecks(count)
@@ -69,8 +69,8 @@ func New(base, count, frameSize int) *Frames {
 // Len is how many frames are free.
 func (p *Frames) Len() int { return len(p.free) }
 
-// FrameSize is the size of one frame.
-func (p *Frames) FrameSize() int { return p.frameSize }
+// FrameSize is the distance from one frame to the next.
+func (p *Frames) FrameSize() int { return int(p.spacing.size) }
 
 // Owns reports whether addr falls inside a frame of this pool.
 func (p *Frames) Owns(addr uint64) bool { return addr >= p.base && addr < p.end }
@@ -162,35 +162,41 @@ func (p *Frames) takeBack(addr uint64) {
 
 // index is which frame of this pool addr is, counted from the pool's base.
 //
-// A shift, not a divide. Frame sizes are powers of two and this is called once
-// per frame on the way in and once on the way out, which is once per packet on
-// a forwarding path -- exactly where Base says a sixty-four-bit divide is
-// twenty cycles that buy nothing. Written as a divide first, it cost 13% of
-// the transmit path, more than the check it exists to serve.
+// Never a divide: this is called once per frame on the way in and once on the
+// way out, which is once per packet on a forwarding path. Written as a divide
+// first, it cost 13% of the transmit path, more than the check it exists to
+// serve. See Spacing.
 func (p *Frames) index(addr uint64) uint64 {
-	return (addr - p.base) >> p.frameShift
+	return p.spacing.Index(addr) - p.first
 }
 
 // Push returns one frame. addr must be the start of a frame of this pool:
 // callers hold a descriptor whose Addr may point past the frame start, so they
-// round down with Base first.
+// round down first, with Base where frames are a power of two apart and with a
+// Spacing of their own where they are not.
 //
 // A push is refused and counted, rather than appended, when the frame is not
-// this pool's, when it is not the start of a frame, when it is already on the
-// free list, or when the pool is already full. Every one of them is a caller
-// returning a frame twice or to the wrong queue, and every one would otherwise
-// hand a frame to two owners -- the corruption that is invisible in every other
-// counter. A shift and a mask; not worth leaving out.
+// this pool's, when its address cannot be the start of one, or when the pool is
+// already full. Every one of them is a caller returning a frame twice or to the
+// wrong queue, and every one would otherwise hand a frame to two owners -- the
+// corruption that is invisible in every other counter. It is a handful of
+// instructions; not worth leaving out.
+//
+// Two things only the checked build refuses; see check_on.go. One is a frame
+// that is already on the free list. The other is an address that is not the
+// start of a frame, where frames are not a power of two apart: this build then
+// only looks for a multiple of the lowest set bit of the distance, which for a
+// distance of 4160 is 64. Callers push what the rounding gave them.
+//
 // For a batch, PushAll, PushDescs and Recycle do the same at a fraction of the
 // cost.
 func (p *Frames) Push(addr uint64) {
-	if !p.Owns(addr) || addr&p.frameMask != 0 || len(p.free) >= cap(p.free) {
-		p.rejected.Add(1)
-		return
-	}
-	if !p.markFree(addr) {
-		// Already on the free list. Appending it would put one frame there
-		// twice, and the next two Allocs would hand it to two owners.
+	// markFree comes last, because in the checked build it records the frame as
+	// free. There it refuses one that is already on the list: appending that
+	// would put it there twice, and the next two Allocs would hand it to two
+	// owners.
+	if addr < p.base || addr >= p.end || addr&p.startMask != 0 ||
+		len(p.free) >= cap(p.free) || !p.markFree(addr) {
 		p.rejected.Add(1)
 		return
 	}
@@ -201,9 +207,9 @@ func (p *Frames) Push(addr uint64) {
 }
 
 // PushAll is Push for a whole batch, where nothing has to be looked at frame by
-// frame but the address: each is origin and the start of a frame. It returns false,
-// and has done nothing, unless all of them are frames of this pool that may simply
-// go back. The caller then takes them one at a time.
+// frame but the address: each is origin and the start of a frame, checked as Push
+// checks it. It returns false, and has done nothing, unless all of them are frames
+// of this pool that may simply go back. The caller then takes them one at a time.
 func (p *Frames) PushAll(addrs []uint64, origin uint64) bool {
 	n := len(p.free)
 	if Checked() || p.lentN != 0 || len(addrs) > cap(p.free)-n {
@@ -211,7 +217,7 @@ func (p *Frames) PushAll(addrs []uint64, origin uint64) bool {
 	}
 	free := p.free[n : n+len(addrs)]
 	origin += p.base
-	size, mask := p.end-p.base, p.frameMask
+	size, mask := p.end-p.base, p.startMask
 	for i, addr := range addrs {
 		at := addr - origin
 		if at >= size || at&mask != 0 {
@@ -230,9 +236,9 @@ func (p *Frames) PushDescs(descs []packetio.Desc) bool {
 		return false
 	}
 	free := p.free[n : n+len(descs)]
-	base, size := p.base, p.end-p.base
+	base, size, spacing := p.base, p.end-p.base, p.spacing
 	for i := range descs {
-		at := p.Base(descs[i].Addr)
+		at := spacing.Base(descs[i].Addr)
 		if at-base >= size {
 			return false
 		}
@@ -249,18 +255,20 @@ func (p *Frames) Recycle(descs []packetio.Desc) {
 		return
 	}
 	for _, d := range descs {
-		p.Push(p.Base(d.Addr))
+		p.Push(p.spacing.Base(d.Addr))
 	}
 }
 
-// Rejected is how many pushes were refused: foreign, unaligned, already free,
-// or surplus. Anything but zero is a bug in the code above the pool.
+// Rejected is how many pushes were refused: foreign, unaligned, surplus, or, in
+// the checked build, already free. Anything but zero is a bug in the code above
+// the pool.
 func (p *Frames) Rejected() uint64 { return p.rejected.Load() }
 
 // Base rounds a descriptor address down to the start of its frame. Frames are
-// laid out at fixed multiples of frameSize from the start of the region, so
+// laid out at fixed multiples of the frame size from the start of the region, so
 // this recovers the frame a descriptor belongs to whatever headroom it used.
 //
-// The frame size is a power of two, so this is a mask. It is called once per
-// packet on the way back to the free list, where a divide would be pure waste.
-func (p *Frames) Base(addr uint64) uint64 { return addr &^ p.frameMask }
+// Only for frames a power of two apart, because it is a mask: at any other
+// distance it returns a wrong address. A backend with such frames keeps a
+// Spacing and calls its Base.
+func (p *Frames) Base(addr uint64) uint64 { return addr &^ p.startMask }

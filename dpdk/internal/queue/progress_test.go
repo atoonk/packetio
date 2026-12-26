@@ -78,7 +78,7 @@ func TestOneMoreThanTheDepth(t *testing.T) {
 	r, q := ringRig(t, onRequest, 2*depth, depth)
 	var strangers []packetio.Desc
 	for i := 0; i < depth+2; i++ {
-		strangers = append(strangers, packetio.Desc{Addr: uint64((2*depth+i)*r.l.FrameSize) + q.dataStart, Len: 60})
+		strangers = append(strangers, packetio.Desc{Addr: uint64((2*depth+i)*r.l.Stride) + q.dataStart, Len: 60})
 	}
 	if n := q.Transmit(strangers[:depth]); n != depth || q.NumFreeSlots() != 1 {
 		t.Fatalf("sent %d, and there is room for %d", n, q.NumFreeSlots())
@@ -161,7 +161,7 @@ func TestADriverThatRefusesIsAskedOnce(t *testing.T) {
 func TestNoOfferWhileFramesWait(t *testing.T) {
 	const depth = 8
 	r, q := ringRig(t, whenShort, 2*depth, depth)
-	stranger := packetio.Desc{Addr: uint64(2*depth*r.l.FrameSize) + q.dataStart, Len: 60}
+	stranger := packetio.Desc{Addr: uint64(2*depth*r.l.Stride) + q.dataStart, Len: 60}
 	q.Transmit([]packetio.Desc{stranger})
 	q.Transmit(lens(q.AllocOwn(depth)))
 	if q.NumInFlight() != depth || q.NumFreeSlots() != 1 {

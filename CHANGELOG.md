@@ -2,6 +2,57 @@
 
 ## v0.2.0
 
+**dpdk: frames are one cache line further apart.** A frame of 4096 bytes used to
+start 4096 bytes after the one before it, so every mbuf fell on the same few
+sets of the processor's cache, every packet header on a few others, and a batch
+of packets pushed itself out. Frames are now 4160 bytes apart, or in general
+`WithFrameSize` plus 64. On an X550 forwarding 64-byte packets it saved about 40
+cycles a packet. There is nothing to set.
+
+**`Region.FrameSize()` therefore no longer returns a power of two on this
+backend**, and it is no longer the number given to `WithFrameSize`, which is what
+`Info().FrameSize` still says. All arithmetic on descriptor addresses has to use
+the distance:
+
+- To find the end of a frame with a shift or a mask is wrong. The slice can come
+  out too short and panic, on packets longer than 64 bytes. Code that makes a
+  packet longer in place, for a VLAN tag say, can drop packets of 61 to 64 bytes
+  instead, and say nothing.
+- To find the number of a frame with a shift or a mask can silently calculate
+  the wrong frame number.
+- To divide by `Info().FrameSize`, by the number given to `WithFrameSize` or by a
+  constant can do so too.
+
+Use `Region.Writable(d)` for the room a packet has; it finds the frame without a
+division. Use `d.Addr / uint64(region.FrameSize())` for the number of a frame.
+The entry on `FrameSize` under v0.1.17 shows how to change the code. A test that
+passes does not show that your code is right: one with 64-byte packets can miss
+the problem, and so does one on a device that keeps the old distance, see below. Look at every
+use of a frame size instead. Several ports in one process may have different
+distances, so ask each port's own region. If you cannot change your code yet, set
+the new option `WithPowerOfTwoFrames()`, which keeps the old distance, or stay on
+v0.1.18. The other improvements still apply then.
+
+`WithFrameSize` still takes a power of two, and `MaxFrameSize`, `Writable` and
+`SendFunc` give a packet the same room as before. `Info` has two new fields,
+`Stride` and `StrideReason`, so a literal of that struct without field names no
+longer compiles.
+
+The cost is memory: 1.6% more with 4096-byte frames, 3.1% with 2048, 12.5% with
+512. Hugepages reserved to fit exactly may now be too few. Each port decides for
+itself, so of several ports the first take the new distance and the last may
+find too little left and fail to open: reserve that much more.
+
+Devices using physical I/O addresses (IOVA PA) and `net_af_xdp` keep the old
+distance, and so do Mellanox cards and arm64 until it has been tried there.
+`Open` also falls back to it where the new one fails: when the memory or a
+queue's mempool cannot be had, when the check of the finished mempools finds a
+buffer out of place, or when the driver refuses to set up a queue. A port that
+cannot be configured or started is an error, as before. `Info().Stride` reports
+the distance and `Info().StrideReason` why it is the old one;
+`examples/dpdk/info` prints both. `Open` now checks every mbuf of every queue,
+and does so before it sets up the first queue, where it used to check a sample.
+
 **dpdk: a busy ixgbe transmit queue can take more batches of 32 whole.** The
 driver frees transmitted buffers only inside a burst, 32 at a time, and only
 once fewer than `tx_free_thresh` descriptors are left. At its default of 32 that
@@ -9,7 +60,9 @@ left room for little more than one batch, so a batch was often cut in two, each
 piece a burst of its own. The threshold is now 64 on queues of 128 descriptors
 or more. On an X550 forwarding 64-byte packets on one core of an AMD EPYC 4244P
 at 3.6 GHz that saved 18 cycles a packet, give or take 7; 128 and 256 did no
-better.
+better. A forwarder that is offered more than it can send also drops less: in one
+such test on the X550, about 86,000 packets for 5 million forwarded, not 680,000. With
+the other changes of this release it was between 6,600 and 14,400.
 
 ## v0.1.18
 

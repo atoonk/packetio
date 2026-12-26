@@ -263,7 +263,7 @@ func (w *world) badDescriptor() {
 	ds := w.check(hs)
 	bad := w.rnd.Intn(len(ds))
 	was := ds[bad]
-	switch w.rnd.Intn(4) {
+	switch w.rnd.Intn(5) {
 	case 0:
 		ds[bad].Len = 0
 	case 1:
@@ -271,7 +271,10 @@ func (w *world) badDescriptor() {
 	case 2:
 		ds[bad].Addr = uint64(len(w.r.region)) + 512
 	case 3:
-		ds[bad].Addr &^= uint64(w.r.l.FrameSize - 1) // the object header
+		ds[bad].Addr = w.r.frameOf(ds[bad].Addr) // the object header
+	case 4: // from the last byte of the buffer to behind it
+		ds[bad].Addr = w.r.frameOf(ds[bad].Addr) + uint64(w.r.l.FrameSize) - 1
+		ds[bad].Len = 2
 	}
 	n := w.own.Transmit(ds)
 	if n > bad {
@@ -288,7 +291,7 @@ func (w *world) census() {
 	w.t.Helper()
 	where := make([]string, w.frames)
 	put := func(place string, off uint64) {
-		f := off / uint64(w.r.l.FrameSize)
+		f := off / uint64(w.r.l.Stride)
 		if f >= uint64(w.frames) {
 			w.t.Fatalf("%s: %s holds offset %#x, which is no frame", w.op, place, off)
 		}

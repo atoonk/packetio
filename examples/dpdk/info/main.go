@@ -103,6 +103,11 @@ func run(iface string, txq, rxq, depth int, csum, tso bool, noHuge int, devargs 
 	fmt.Printf("              a frame holds the mempool header, the mbuf and the headroom\n")
 	fmt.Printf("              before the packet, so a descriptor starts %d bytes in\n",
 		i.FrameSize-c.MaxFrameSize)
+	fmt.Printf("              frames start %d bytes apart", i.Stride)
+	if i.StrideReason != "" {
+		fmt.Printf(" and not a cache line more: %s", i.StrideReason)
+	}
+	fmt.Println()
 	fmt.Printf("queues        %d transmit of %d, %d receive of %d\n",
 		i.TxQueues, i.TxDepth, i.RxQueues, i.RxDepth)
 	fmt.Printf("memory        region at %#x, addressed by %s\n", i.RegionVA, i.IOVAMode)

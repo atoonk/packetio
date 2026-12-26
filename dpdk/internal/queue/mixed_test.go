@@ -163,7 +163,7 @@ func runMixed(t *testing.T, seed int64, rings int, n *mixedTally) {
 // and a book in which every frame is at home.
 func newMixedWorld(t *testing.T, rnd *rand.Rand, r *rig, rings, rxFrames, txFrames, depth int, n *mixedTally,
 	ring func() txRing) *mixedWorld {
-	w := &mixedWorld{t: t, rnd: rnd, l: r.l.FrameSize, region: r.region, va: r.regionVA,
+	w := &mixedWorld{t: t, rnd: rnd, l: r.l.Stride, region: r.region, va: r.regionVA,
 		caller: map[uint64]packetio.Desc{}, lent: map[any]lent{}, n: n}
 	at := 0
 	own := func(b *base) {

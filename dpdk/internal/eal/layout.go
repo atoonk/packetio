@@ -57,6 +57,13 @@ static unsigned long long pio_mask_tso(void)
 */
 import "C"
 
+// What IOVAMode reports where the NIC uses physical addresses, and where it uses
+// this process's own. Zero is neither: DPDK has not decided.
+const (
+	IOVAPhysical = C.RTE_IOVA_PA
+	IOVAVirtual  = C.RTE_IOVA_VA
+)
+
 // HeaderLayout is what the installed headers say, for the layout test.
 type HeaderLayout struct {
 	// MbufSize is sizeof(struct rte_mbuf) and Headroom RTE_PKTMBUF_HEADROOM.

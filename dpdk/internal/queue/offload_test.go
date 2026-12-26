@@ -31,7 +31,7 @@ func write(t *testing.T, r *rig, d *packetio.Desc, p []byte) {
 
 // mbufOf is the mbuf belonging to the frame a descriptor names.
 func mbufOf(r *rig, d packetio.Desc) int {
-	return r.l.MbufOffset(int(r.l.FrameOf(d.Addr)))
+	return r.l.MbufOffset(int(r.frameOf(d.Addr)))
 }
 
 // With checksum offload on, a plain Transmit asks the NIC for the checksums and

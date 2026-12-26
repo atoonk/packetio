@@ -1,0 +1,168 @@
+//go:build linux && cgo && dpdk && (amd64 || arm64)
+
+package dpdk
+
+import (
+	"fmt"
+	"strings"
+
+	"github.com/atoonk/packetio/dpdk/internal/eal"
+	"github.com/atoonk/packetio/dpdk/internal/mbuf"
+	"github.com/atoonk/packetio/internal/pool"
+)
+
+// The frames of a device have one of two layouts. In the plain one the stride,
+// the distance from one frame to the next, is the frame size. In the spread one
+// it is strideGap more. What is in a frame is the same in both.
+
+// strideGap is what the spread layout adds to each frame: one cache line, which
+// makes the distance between frames an odd number of them. VPP does the same
+// with its buffers.
+const strideGap = 64
+
+// layoutReason says why a device keeps its frames a power of two apart, or
+// nothing if they may be spread.
+//
+// Spread frames cross pages, so the NIC has to see the region as one run of
+// addresses. It does where the device uses virtual I/O addresses (IOVA VA). With
+// physical ones (IOVA PA) the pages of the region can be anywhere.
+func layoutReason(arch, driver string, iovaMode int) string {
+	switch {
+	case iovaMode == eal.IOVAPhysical:
+		return "the device uses physical I/O addresses (IOVA PA), and there a frame cannot cross a page"
+	case iovaMode != eal.IOVAVirtual:
+		return "DPDK does not say which I/O addresses the device uses, and with physical ones a frame cannot cross a page"
+	case driver == "net_af_xdp":
+		return "net_af_xdp makes the distance the kernel's chunk size, which is at most a page, and smaller ones are not yet tried"
+	case strings.HasPrefix(driver, "mlx5"), strings.HasPrefix(driver, "net_mlx"):
+		return "not yet tried on a Mellanox card"
+	case arch != "amd64":
+		return "not yet tried on " + arch
+	}
+	return ""
+}
+
+// newLayout is where things sit in a frame of frameSize usable bytes.
+func newLayout(frameSize int, spread bool) mbuf.Layout {
+	l := mbuf.Layout{
+		FrameSize: frameSize,
+		Stride:    frameSize,
+		ObjHeader: mempoolHeader,
+		MbufSize:  mbuf.Size,
+		Headroom:  mbuf.Headroom,
+	}
+	if spread {
+		l.Stride += strideGap
+	}
+	return l
+}
+
+// share is one hardware queue's run of frames, and the mempool over it.
+type share struct {
+	name   string
+	first  int
+	frames int
+	ring   int // places in the ring its frames come back through
+	pool   *eal.Mempool
+}
+
+// divide gives each hardware queue, transmit rings first, a disjoint run of
+// frames, so no two free lists can ever name the same frame. counts is from
+// shareFrames, and leaves no frame without an owner.
+func divide(port eal.Port, counts []int, txRings, ringsPerQueue, txDepth int) []share {
+	shares := make([]share, len(counts))
+	first := 0
+	for i, n := range counts {
+		s := share{first: first, frames: n, ring: ringSize(n)}
+		if i < txRings {
+			s.name = fmt.Sprintf("piotx%d_%d_%d", port, i/ringsPerQueue, i%ringsPerQueue)
+			s.ring = ringSize(max(n, txDepth))
+		} else {
+			s.name = fmt.Sprintf("piorx%d_%d", port, i-txRings)
+		}
+		shares[i] = s
+		first += n
+	}
+	return shares
+}
+
+// buildMemory reserves the region and builds and checks every queue's mempool
+// over it. It needs nothing of the port but its memory node, so all that can go
+// wrong with the layout goes wrong before any queue exists, and nothing has to
+// be undone but memory. That makes a second try with the plain layout cheap.
+func (d *Device) buildMemory() error {
+	reason := d.plainReason
+	if reason == "" {
+		err := d.buildLayout(newLayout(d.cfg.frameSize, true))
+		if err == nil {
+			return nil
+		}
+		reason = eal.Reason(err)
+	}
+	if err := d.buildLayout(newLayout(d.cfg.frameSize, false)); err != nil {
+		return err
+	}
+	d.info.StrideReason = reason
+	return nil
+}
+
+func (d *Device) buildLayout(l mbuf.Layout) (err error) {
+	defer func() {
+		if err != nil {
+			d.freeMemory()
+		}
+	}()
+	if err := l.Validate(); err != nil {
+		return err
+	}
+	if err := failAt("reserve", l.Stride); err != nil {
+		return err
+	}
+	// Aligned to the usable size, a power of two, whatever the stride.
+	d.region, err = eal.ReserveRegion(regionName(d.port), d.cfg.frames*l.Stride, l.FrameSize, d.info.Socket)
+	if err != nil {
+		return err
+	}
+	for i := range d.shares {
+		s := &d.shares[i]
+		if err := failAt(s.name, l.Stride); err != nil {
+			return err
+		}
+		s.pool, err = eal.NewMempool(s.name, d.region, l, s.first, s.frames, s.ring, d.info.Socket)
+		if err != nil {
+			return err
+		}
+	}
+	d.layout = l
+	d.spacing = pool.NewSpacing(l.Stride)
+	d.info.RegionVA = d.region.VA
+	d.info.Stride = l.Stride
+	return nil
+}
+
+// freeMemory gives back the mempools and the region, and is safe to repeat. The
+// region stays where it is, empty: a closed queue may still be asked for it.
+func (d *Device) freeMemory() error {
+	for i := range d.shares {
+		d.shares[i].pool.Free()
+		d.shares[i].pool = nil
+	}
+	return d.region.Free()
+}
+
+// spreadRefused is a queue the driver would not set up over spread frames. The
+// driver may have had another reason, so it is tried once more with plain ones.
+type spreadRefused struct{ error }
+
+func (e spreadRefused) Unwrap() error { return e.error }
+
+// failAt lets a test make one step of Open fail for one layout. Only this
+// package's tests set the hook.
+var failAtHook func(step string, stride int) error
+
+func failAt(step string, stride int) error {
+	if failAtHook == nil {
+		return nil
+	}
+	return failAtHook(step, stride)
+}
