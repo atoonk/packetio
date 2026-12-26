@@ -224,7 +224,7 @@ func run(cfg config) error {
 	// Without this the packet is silently truncated by the copy into it and the
 	// startup line still announces the size that was asked for -- a benchmark
 	// misreporting what it put on the wire, which is worse than refusing.
-	if fs := dev.TxQueue(0).Region().FrameSize(); len(tmpl.Bytes) > fs {
+	if fs := dev.Capabilities().MaxFrameSize; len(tmpl.Bytes) > fs {
 		dev.Close()
 		return fmt.Errorf("a %d-byte frame does not fit this device's %d-byte buffers; "+
 			"lower -size", len(tmpl.Bytes), fs)

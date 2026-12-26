@@ -2,6 +2,28 @@
 
 ## v0.1.17
 
+**Do not assume that `Region.FrameSize()` is a power of two.** It never was a
+promise, but the examples `l3fwd`, `dpdk/l3fwd` and `sweep` turned it into a
+shift to find the end of a frame. They now call `Region.Writable`, and the
+documentation of `Region` says what each method is for: `FrameSize` is the
+distance between frames, `Writable` the room a packet has, and
+`Capabilities.MaxFrameSize` the largest packet. If your code computes
+`TrailingZeros(FrameSize())` or masks an address with `FrameSize()-1`, perhaps
+because it started as one of those examples, change it: from v0.2.0 the
+DPDK backend uses distances that are not powers of two.
+
+    // before
+    shift := bits.TrailingZeros(uint(region.FrameSize()))
+    end := (d.Addr>>shift + 1) << shift
+    buf := region.Bytes()[d.Addr:end:end]
+
+    // after
+    buf := region.Writable(d)
+
+Where you need the number of the frame, for a table with one entry a frame, it is
+`d.Addr / uint64(region.FrameSize())`. The frame starts at that number times
+`FrameSize()`.
+
 **dpdk: a received packet has to lie in its own buffer.** The offset and length
 a driver reports were checked against the frame the resulting address is in. An
 offset far enough off could name a place in another frame, pass, and hand out a

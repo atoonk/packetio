@@ -51,7 +51,8 @@ const (
 //
 // Frames are fixed size and laid out end to end: frame i occupies
 // [i*FrameSize(), (i+1)*FrameSize()). Backends hand out descriptors whose Addr
-// falls inside a frame, not necessarily at its start.
+// falls inside a frame, not necessarily at its start, and a backend may reserve
+// space at either end of a frame.
 type Region interface {
 	// Bytes returns the whole region. The slice aliases the mapping; it is not
 	// a copy, and writing outside a frame the caller owns corrupts traffic.
@@ -60,13 +61,17 @@ type Region interface {
 	// Frame returns the bytes a descriptor names: Bytes()[d.Addr:d.Addr+d.Len].
 	Frame(d Desc) []byte
 
-	// Writable returns the whole of the frame containing d, from d.Addr to the
-	// end of that frame. Use it to build a packet whose final length is not
-	// known yet, then set Desc.Len before transmitting.
+	// Writable returns the usable bytes from d.Addr to the end of the packet
+	// buffer. Use the returned slice to build a packet whose final length is
+	// not known yet, then set Desc.Len before transmitting.
 	Writable(d Desc) []byte
 
-	// FrameSize is the size of one frame in bytes, and so the largest single
-	// frame a packet can occupy.
+	// FrameSize is the distance in bytes between consecutive frames. The frame
+	// d is in is number d.Addr/FrameSize(), and starts at that number times
+	// FrameSize(). It need not be a power of two, so do not turn it into a
+	// shift or a mask, though a divide by it is right with any backend. Use
+	// Writable for the space a packet has, and Capabilities.MaxFrameSize for
+	// the largest packet.
 	FrameSize() int
 
 	// NumFrames is how many frames the region holds.
