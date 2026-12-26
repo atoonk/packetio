@@ -796,3 +796,47 @@ func TestAChainThatDoesNotAddUp(t *testing.T) {
 		})
 	}
 }
+
+// The driver says where in its buffer a packet starts. An offset past the end of
+// the buffer is refused wherever it lands, in the buffer of another frame too:
+// that frame has an owner already, and the one delivered would be lost.
+func TestAPacketOutsideItsBufferIsRefused(t *testing.T) {
+	const frames, length = 40, 60 // an offset reaches 32 frames of 2048 bytes
+	for _, first := range []int{0, 3} {
+		r := newRig(t, frames)
+		q := r.rx(t, poolA, first, frames-first, 8)
+		all := q.pool.Pop(frames, nil) // from now on every frame is the driver's
+		q.outstanding.Store(int64(len(all)))
+		refused := uint64(0)
+		for _, frame := range []uint64{all[0], all[len(all)-1]} {
+			m := r.l.MbufOffset(int(frame))
+			for off := 0; off < 1<<16; off++ {
+				mbuf.PrepareTx(r.region, m, poolA, uint16(off), length)
+				q.cfg.PMD = &oneShotPMD{va: r.regionVA + uint64(m)}
+				got := q.Receive(4)
+				if off+length <= r.l.BufferLen() {
+					if len(got) != 1 || got[0].Addr != uint64(r.l.BufferOffset(int(frame))+off) || got[0].Len != length {
+						t.Fatalf("frame at %d, offset %d: received %+v", frame, off, got)
+					}
+					q.Recycle(got)
+				} else {
+					refused++
+					if len(got) != 0 {
+						t.Fatalf("frame at %d, offset %d: delivered %+v, which is not in its buffer", frame, off, got)
+					}
+				}
+				// Either way that frame is back, and no other.
+				if back := q.pool.Pop(2, nil); len(back) != 1 || back[0] != frame {
+					t.Fatalf("frame at %d, offset %d: %d came back", frame, off, back)
+				}
+				if n := q.outstanding.Add(1); n != int64(len(all)) {
+					t.Fatalf("frame at %d, offset %d: %d frames outstanding, want %d", frame, off, n, len(all))
+				}
+			}
+		}
+		if n := q.Stats.BadLen.Load(); n != refused || q.PoolRejected() != 0 || q.Dead() != nil {
+			t.Errorf("%d packets counted as refused, want %d; the pool refused %d; %v",
+				n, refused, q.PoolRejected(), q.Dead())
+		}
+	}
+}

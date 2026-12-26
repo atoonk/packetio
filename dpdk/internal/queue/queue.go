@@ -722,6 +722,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 	}
 
 	q.descs = q.descs[:0]
+	bufLen := uint64(q.l.BufferLen())
 	bytes, taken := uint64(0), 0
 	for _, va := range q.burst[:got] {
 		off, ok := q.offsetOfVA(va)
@@ -752,7 +753,11 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 		// would hand the caller a descriptor running past its frame, and on a
 		// forwarding path straight back to a transmit queue as an instruction
 		// to put the neighbouring frames on the wire.
-		if !q.descOK(d) {
+		//
+		// Measured in the buffer the driver delivered, not in whichever frame
+		// the address is in: an offset wild enough to reach another frame's
+		// buffer names a packet somebody else owns.
+		if within := uint64(dataOff); within >= bufLen || uint64(dataLen)-1 >= bufLen-within {
 			q.Stats.BadLen.Add(1)
 			q.pool.Push(frame)
 			continue

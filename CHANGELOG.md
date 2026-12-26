@@ -2,6 +2,13 @@
 
 ## v0.1.17
 
+**dpdk: a received packet has to lie in its own buffer.** The offset and length
+a driver reports were checked against the frame the resulting address is in. An
+offset far enough off could name a place in another frame, pass, and hand out a
+frame that belongs to somebody else, while the one delivered was lost. It is now
+measured in the buffer that was delivered, and counted as `bad_len` otherwise.
+No driver is known to do this.
+
 **dpdk: a refused chained packet gives back all of its buffers.** This backend
 refuses a packet that spans several mbufs, which its configuration keeps from
 arriving. Only the first buffer went back to the pool, so a driver that sent
