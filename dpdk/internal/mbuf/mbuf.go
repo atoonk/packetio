@@ -274,6 +274,13 @@ func SetNbSegs(b []byte, m int, n uint16) {
 	binary.NativeEndian.PutUint16(b[m+offNbSegs:], n)
 }
 
+// Refcnt is how many owners DPDK thinks this mbuf has, and Next the next segment
+// of its packet. Both are for tests: a buffer in a pool has one and none.
+func Refcnt(b []byte, m int) uint16 { return binary.NativeEndian.Uint16(b[m+offRefcnt:]) }
+
+// Next is the address of the next segment, or zero.
+func Next(b []byte, m int) uint64 { return binary.NativeEndian.Uint64(b[m+offNext:]) }
+
 // OlFlags is what the NIC reported about this packet, or what it is being asked
 // to do to it.
 func OlFlags(b []byte, m int) uint64 { return binary.NativeEndian.Uint64(b[m+offOlFlags:]) }

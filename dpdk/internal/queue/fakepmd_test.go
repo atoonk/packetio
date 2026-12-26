@@ -1,6 +1,9 @@
 package queue
 
 import (
+	"bytes"
+	"encoding/binary"
+	"errors"
 	"testing"
 
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
@@ -46,25 +49,42 @@ type fakePMD struct {
 	bulk    int      // buffers taken from the supply at a time
 	held    []uint64 // taken from the supply, not yet filled
 	noBuf   int      // bulks the supply could not satisfy
+
+	// for the ownership test
+	refuse      bool            // take nothing, as a full ring does
+	chainEvery  int             // chain every nth packet
+	chainedSeqs map[uint64]bool // the packets that were, by the number in them
+	watch       bool            // check buffers and remember what was sent
+	sentBytes   [][]byte        // the packets in holding, as they were handed over
+	fault       error           // what a real driver would have tripped over
 }
 
 func newFakePMD(region []byte, regionVA uint64, l mbuf.Layout) *fakePMD {
 	return &fakePMD{
 		region: region, regionVA: regionVA, l: l,
-		returned:   map[uint64]*Ring{},
-		compThresh: 32,
-		bulk:       4,
+		returned:    map[uint64]*Ring{},
+		chainedSeqs: map[uint64]bool{},
+		compThresh:  32,
+		bulk:        4,
 	}
 }
 
 func (f *fakePMD) TxBurst(mbufs []uint64) int {
 	f.completions() // a real driver reads completions at the top of a burst
 	n := len(mbufs)
+	if f.refuse {
+		n = 0
+	}
 	if f.accept > 0 && n > f.accept {
 		n = f.accept
 	}
 	f.holding = append(f.holding, mbufs[:n]...)
 	f.sent += n
+	if f.watch {
+		for _, va := range mbufs[:n] {
+			f.sentBytes = append(f.sentBytes, bytes.Clone(f.packet(va)))
+		}
+	}
 	return n
 }
 
@@ -76,10 +96,40 @@ func (f *fakePMD) completions() {
 	if len(f.holding) < f.compThresh {
 		return
 	}
-	for _, va := range f.holding {
+	f.release()
+}
+
+func (f *fakePMD) release() {
+	for i, va := range f.holding {
+		if f.watch && !bytes.Equal(f.packet(va), f.sentBytes[i]) {
+			f.fault = errors.New("a packet changed while the driver was sending it")
+		}
 		f.free(va)
 	}
-	f.holding = f.holding[:0]
+	f.holding, f.sentBytes = f.holding[:0], f.sentBytes[:0]
+}
+
+// packet is what an mbuf handed over for sending describes.
+func (f *fakePMD) packet(va uint64) []byte {
+	m := int(va - f.regionVA)
+	at := m + f.l.MbufSize + int(mbuf.DataOff(f.region, m))
+	return f.region[at : at+int(mbuf.PktLen(f.region, m))]
+}
+
+// stop is the port being stopped: every buffer the driver has goes back.
+func (f *fakePMD) stop() {
+	f.release()
+	f.unuse()
+}
+
+// unuse gives back the receive buffers nothing arrived in.
+func (f *fakePMD) unuse() int {
+	n := len(f.held)
+	for _, va := range f.held {
+		f.free(va)
+	}
+	f.held = f.held[:0]
+	return n
 }
 
 // free returns one mbuf to the pool it names, exactly as rte_mempool_put does.
@@ -117,6 +167,9 @@ func (f *fakePMD) RxBurst(out []uint64) int {
 		if !ok {
 			break
 		}
+		if f.watch && f.fault == nil {
+			f.fault = checkMbuf(f.region, int(va-f.regionVA), poolA)
+		}
 		pkt := f.pending[0]
 		f.pending = f.pending[1:]
 
@@ -126,7 +179,14 @@ func (f *fakePMD) RxBurst(out []uint64) int {
 		copy(f.region[at:], pkt)
 		mbuf.PrepareTx(f.region, m, mbuf.Pool(f.region, m), uint16(f.l.Headroom), uint32(len(pkt)))
 		mbuf.SetOlFlags(f.region, m, f.rxOlFlags)
-		if f.chained {
+		chained := f.chained
+		if f.chainEvery > 0 {
+			if seq := binary.LittleEndian.Uint64(pkt); seq%uint64(f.chainEvery) == 0 {
+				chained = true
+				f.chainedSeqs[seq] = true
+			}
+		}
+		if chained {
 			// A packet spanning several mbufs, which this backend refuses.
 			// Only nb_segs is needed to say so; the rest of the chain is not
 			// walked, because the refusal happens before anything reads it.
