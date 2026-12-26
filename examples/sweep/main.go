@@ -370,7 +370,11 @@ func rxLoop(d packetio.Device, idx int, c config, packets *atomic.Uint64, stop <
 				// here (Capabilities.BlockingPoll); on the polling backends
 				// this is a spin with extra steps, which is why it is off by
 				// default and the cross-backend ladder does not use it.
-				q.Poll(100 * time.Millisecond)
+				if _, err := q.Poll(100 * time.Millisecond); err != nil {
+					// Permanent: this queue will not receive again.
+					fmt.Fprintf(os.Stderr, "receive queue %d: %v\n", idx, err)
+					return
+				}
 			}
 			continue
 		}

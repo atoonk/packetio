@@ -3,10 +3,13 @@
 package dpdk_test
 
 import (
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk"
 )
 
 // A receiver that waits with Poll gets its packets through the stash: Poll
@@ -150,5 +153,49 @@ func TestPollThenReceiveDoesNotAllocate(t *testing.T) {
 	}
 	if a != 0 {
 		t.Fatalf("a Poll, Receive, Recycle round allocates %.1f times, want 0 (%d rounds, %d packets)", a, rounds, packets)
+	}
+}
+
+// Poll on a queue that is out of service says so. It used to report a quiet
+// link, and with a negative timeout it never came back.
+func TestPollReportsAFailedQueue(t *testing.T) {
+	needRoot(t)
+	d, err := open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	rx := d.Rx(0)
+	if n, err := rx.Poll(2 * time.Second); err != nil || n == 0 {
+		t.Skipf("nothing to receive on this device: %d, %v", n, err)
+	}
+	dpdk.BreakRx(rx)
+	rx.Fill(1)
+	if !errors.Is(rx.Err(), packetio.ErrQueueFailed) {
+		t.Fatalf("the queue did not fail: %v", rx.Err())
+	}
+	// What arrived before is still good, and still comes first.
+	n, err := rx.Poll(-1)
+	if n == 0 || err != nil {
+		t.Errorf("Poll found %d packets that had already arrived, %v", n, err)
+	}
+	rx.Recycle(rx.Receive(n))
+	for _, timeout := range []time.Duration{0, time.Millisecond, -1} {
+		done := make(chan error, 1)
+		go func() {
+			n, err := rx.Poll(timeout)
+			if n != 0 {
+				err = fmt.Errorf("found %d packets", n)
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if !errors.Is(err, packetio.ErrQueueFailed) {
+				t.Errorf("Poll(%v) returned %v, want ErrQueueFailed", timeout, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Errorf("Poll(%v) is still waiting", timeout)
+		}
 	}
 }

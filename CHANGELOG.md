@@ -2,6 +2,11 @@
 
 ## v0.1.17
 
+**dpdk: `Poll` reports a receive queue that has failed.** It reported no packets,
+as on a quiet link, and with a negative timeout it waited for ever. It now
+returns the error `Err` has, once the packets received before the failure are
+handed over.
+
 **dpdk: a queue depth of 65536 or more is refused.** DPDK counts descriptors in
 sixteen bits, so 65536 reached the driver as zero: the device opened, and then
 sent nothing and reported nothing. `Open` now refuses such a depth and says that
