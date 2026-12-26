@@ -53,7 +53,7 @@ type fakePMD struct {
 	// for the ownership test
 	refuse      bool            // take nothing, as a full ring does
 	chainEvery  int             // chain every nth packet
-	chainedSeqs map[uint64]bool // the packets that were, by the number in them
+	chainedSeqs map[uint64]bool // the packets that did span several, by the number in them
 	watch       bool            // check buffers and remember what was sent
 	sentBytes   [][]byte        // the packets in holding, as they were handed over
 	fault       error           // what a real driver would have tripped over
@@ -183,14 +183,31 @@ func (f *fakePMD) RxBurst(out []uint64) int {
 		if f.chainEvery > 0 {
 			if seq := binary.LittleEndian.Uint64(pkt); seq%uint64(f.chainEvery) == 0 {
 				chained = true
-				f.chainedSeqs[seq] = true
 			}
 		}
 		if chained {
-			// A packet spanning several mbufs, which this backend refuses.
-			// Only nb_segs is needed to say so; the rest of the chain is not
-			// walked, because the refusal happens before anything reads it.
-			mbuf.SetNbSegs(f.region, m, 2)
+			// A packet spanning several mbufs, which this backend refuses:
+			// two or three, or fewer when the supply runs dry. With no second
+			// buffer at all it is an ordinary packet.
+			segs, last := uint16(1), m
+			for more := 1 + n%2; more > 0; more-- {
+				next, ok := f.take()
+				if !ok {
+					break
+				}
+				if f.watch && f.fault == nil {
+					f.fault = checkMbuf(f.region, int(next-f.regionVA), poolA)
+				}
+				mbuf.SetNext(f.region, last, next)
+				last = int(next - f.regionVA)
+				segs++
+			}
+			if segs > 1 {
+				mbuf.SetNbSegs(f.region, m, segs)
+				if f.chainEvery > 0 {
+					f.chainedSeqs[binary.LittleEndian.Uint64(pkt)] = true
+				}
+			}
 		}
 		out[n] = va
 		n++

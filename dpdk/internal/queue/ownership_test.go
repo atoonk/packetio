@@ -21,7 +21,9 @@ import (
 // It drives a receive queue and two transmit queues with random calls against
 // a driver that misbehaves in every way a real one may: it takes part of a
 // burst or none of it, keeps what it sent, chains packets, and hands frames
-// back late. One transmit queue sends frames of its own (Complete), the other
+// back late. Its chains are well formed; TestAChainThatDoesNotAddUp has the ones
+// that are not. The calls come one after another, as a queue's owner makes them,
+// so this says nothing about calls that race. One transmit queue sends frames of its own (Complete), the other
 // forwards received ones (Reclaim). After every call all frames are counted.
 
 var (

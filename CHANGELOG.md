@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.17
+
+**dpdk: a refused chained packet gives back all of its buffers.** This backend
+refuses a packet that spans several mbufs, which its configuration keeps from
+arriving. Only the first buffer went back to the pool, so a driver that sent
+such packets anyway would have drained the receive queue a buffer or two at a
+time, with nothing but the `chained` counter to show for it. Found by the
+randomised ownership test once its driver sent real chains; not seen on a NIC. A
+chain that does not add up, such as one that loops or names another queue's
+buffer, gives nothing back and fails the queue with `ErrQueueFailed`.
+
 ## v0.1.11 to v0.1.14
 
 **afpacket: `WithLowLatency`, a receive ring that wakes its reader for every
