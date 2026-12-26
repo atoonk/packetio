@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.2.0
+
+**dpdk: a busy ixgbe transmit queue can take more batches of 32 whole.** The
+driver frees transmitted buffers only inside a burst, 32 at a time, and only
+once fewer than `tx_free_thresh` descriptors are left. At its default of 32 that
+left room for little more than one batch, so a batch was often cut in two, each
+piece a burst of its own. The threshold is now 64 on queues of 128 descriptors
+or more. On an X550 forwarding 64-byte packets on one core of an AMD EPYC 4244P
+at 3.6 GHz that saved 18 cycles a packet, give or take 7; 128 and 256 did no
+better.
+
 ## v0.1.17
 
 **dpdk: `Poll` reports a receive queue that has failed.** It reported no packets,
