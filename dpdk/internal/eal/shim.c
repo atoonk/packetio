@@ -577,6 +577,19 @@ int pio_tx_queue_setup(uint16_t port, uint16_t q, uint16_t desc, int socket,
 	if (rte_eth_dev_info_get(port, &info) == 0 && info.driver_name &&
 	    strncmp(info.driver_name, "net_virtio", 10) == 0 && desc >= 128)
 		desc -= 64;
+	/* ixgbe too frees transmitted buffers only inside a burst, 32 at a time
+	 * and only once fewer than tx_free_thresh descriptors are left. At its
+	 * default of 32 a busy queue has room for little more than one batch of
+	 * 32, so batches were cut in two (26+6, 30+2), each piece a burst of its
+	 * own. Freeing one step earlier leaves room for the whole batch.
+	 */
+	if (cp == NULL && rte_eth_dev_info_get(port, &info) == 0 &&
+	    info.driver_name && strcmp(info.driver_name, "net_ixgbe") == 0 &&
+	    desc >= 128 && info.default_txconf.tx_free_thresh < 64) {
+		conf = info.default_txconf;
+		conf.tx_free_thresh = 64;
+		cp = &conf;
+	}
 	int rc = rte_eth_tx_queue_setup(port, q, desc, socket, cp);
 	if (rc != 0)
 		return failf(err, errlen, "transmit queue %u of %u descriptors: %d (%s)",
