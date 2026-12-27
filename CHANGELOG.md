@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.18
+
+**dpdk: a frame sent through another ring comes back to its own.** With several
+rings behind one `TxQueue`, a batch goes to the next ring whatever ring its
+frames are from. So frames went out by a ring they did not belong to when a
+caller sent the rest of a batch again after a short `Transmit`, sent one
+allocation in two parts, or called `Alloc` twice before `Transmit`. `Complete`
+then offered them to the wrong free list, which refused them: they were lost,
+and in time the queue had none left. The counters showed it only as refused
+frames. It needs more than one ring: `WithRingsPerQueue`, or a Mellanox card
+opened with two or more transmit queues and no receive queue, which gets four.
+`SendFunc` was never affected. `Free` already found the right ring, and now
+`Complete` does as well.
+
 ## v0.1.17
 
 **dpdk: `Poll` reports a receive queue that has failed.** It reported no packets,

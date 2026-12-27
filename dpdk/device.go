@@ -461,6 +461,7 @@ func (d *Device) newTxQueue(index int, starts, counts []int) (*TxQueue, error) {
 		tq.qs = append(tq.qs, q)
 		tq.pools = append(tq.pools, mp)
 	}
+	queue.Join(tq.qs)
 	return tq, nil
 }
 

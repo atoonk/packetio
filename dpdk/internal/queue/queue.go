@@ -278,6 +278,7 @@ type TxStats struct {
 type Tx struct {
 	base
 	inFlight atomic.Int64
+	joined   []*Tx // with this one, or nil; see Join
 	Stats    TxStats
 }
 
@@ -526,12 +527,40 @@ func (t *Tx) NumInFlight() int { return int(t.inFlight.Load()) }
 // without asking the driver for more.
 func (t *Tx) NumCompleted() int { return t.cfg.Returned.Len() }
 
-// Complete returns up to max finished frames to this queue's free list and
-// reports how many.
+// Join tells queues that one TxQueue drives about each other. A batch is dealt
+// to one of them after the other, so a frame may be sent by a queue it does not
+// come from: when the caller sends again what was not taken, or allocates twice
+// before sending. Complete then returns it to the queue it came from. They must
+// all have the same owner.
+func Join(qs []*Tx) {
+	if len(qs) < 2 {
+		return
+	}
+	for _, t := range qs {
+		t.joined = qs
+	}
+}
+
+// home is the queue a frame came from. One that belongs to none of the joined
+// queues is this queue's to refuse, and to count.
+func (t *Tx) home(frame uint64) *Tx {
+	if t.joined == nil || t.Owns(frame) {
+		return t
+	}
+	for _, q := range t.joined {
+		if q.Owns(frame) {
+			return q
+		}
+	}
+	return t
+}
+
+// Complete returns up to max finished frames to the free list they came from,
+// which is this queue's unless it is joined to others, and reports how many.
 func (t *Tx) Complete(max int) int {
 	n := 0
 	t.reclaim(max, func(frame uint64) {
-		t.pool.Push(frame)
+		t.home(frame).pool.Push(frame)
 		n++
 	})
 	return n
