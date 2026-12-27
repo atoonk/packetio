@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.2.1
+
+**dpdk: `SendFunc` writes and sends its frames in one pass, and `Fill` no longer
+touches the mbufs.** `SendFunc` made a descriptor for each of its own frames, which
+`Transmit` then checked and read back. Now the lengths go straight to C, which
+writes the mbufs, sends them and counts them. `Fill` only hands over addresses, and
+an mbuf is made ready when the driver takes it. On an X550 forwarding 64-byte
+packets this saved about 36 cycles a packet. A program that receives, copies and
+sends needs about 150 instructions a packet less than with v0.2.0, counted with
+DPDK's null driver.
+
+A device with transmit checksum offload enabled sends as before. On the others,
+`Stats` now counts the right number of bytes when the callback of `SendFunc` sends
+on the same queue itself. Nothing else changes for the caller.
+
 ## v0.2.0
 
 **dpdk: a batch is received, and an ordinary one sent, in one call into C.**
