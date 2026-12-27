@@ -160,7 +160,7 @@ func initBase(b *base, cfg Config) error {
 	b.bufStart = uint64(l.ObjHeader + l.MbufSize)
 	b.mbufVA = cfg.RegionVA + uint64(l.ObjHeader)
 	n := cfg.Depth
-	b.addrs = make([]uint64, 0, n)
+	b.addrs = make([]uint64, 0, n+1) // one more than the depth: see NumFreeSlots
 	b.descs = make([]packetio.Desc, 0, n)
 	b.mbufs = make([]uint64, n)
 	b.burst = make([]uint64, n)
@@ -290,7 +290,7 @@ type Tx struct {
 	own []packetio.Desc
 
 	// held is frames of other queues that Complete found finished, until
-	// Reclaim hands them over. It never outgrows the depth it was made with,
+	// Reclaim hands them over. It never outgrows the depth and one more,
 	// because these frames count against the depth too: see NumFreeSlots.
 	// heldN is its length, for Stats.
 	held  fifo.Queue[uint64]
@@ -305,7 +305,7 @@ func NewTx(cfg Config) (*Tx, error) {
 	if err := initBase(&t.base, cfg); err != nil {
 		return nil, err
 	}
-	t.held = fifo.New[uint64](cfg.Depth)
+	t.held = fifo.New[uint64](cfg.Depth + 1)
 	t.own = make([]packetio.Desc, 0, cap(t.descs))
 	return t, nil
 }
@@ -524,6 +524,10 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload) (int, erro
 	for i := sent; i < built; i++ {
 		bytes -= uint64(descs[i].Len)
 	}
+	if sent == 0 {
+		t.Stats.RingFull.Add(1)
+		return 0, nil
+	}
 	t.inFlight.Add(int64(sent))
 	t.Stats.Packets.Add(uint64(sent))
 	t.Stats.Bytes.Add(bytes)
@@ -536,17 +540,27 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload) (int, erro
 	return sent, nil
 }
 
-// NumFreeSlots is how many more frames Transmit will take.
+// NumFreeSlots is how many more frames Transmit will offer to the driver.
 //
 // Frames held for Reclaim count as well as those the driver has. The ring may
 // have room, but a caller who never asks for the frames back would otherwise
 // send until every other queue had none left.
+//
+// There is room for one when the driver has as many as the ring is deep. Some
+// drivers free what is finished only when they are given a packet and need the
+// room, so a queue that offered nothing would never send again. The driver takes
+// the packet or refuses it. Once it has taken it there is one frame more than
+// the depth to account for, and no room for another until some come back.
 func (t *Tx) NumFreeSlots() int {
 	if t.closed.Load() {
 		return 0
 	}
-	if n := t.cfg.Depth - int(t.inFlight.Load()) - t.held.Len(); n > 0 {
+	n := t.cfg.Depth - int(t.inFlight.Load()) - t.held.Len()
+	if n > 0 {
 		return n
+	}
+	if n == 0 && t.held.Len() == 0 && t.cfg.Returned.Len() == 0 && t.dead.Load() == nil {
+		return 1
 	}
 	return 0
 }

@@ -136,8 +136,9 @@ type TxQueue interface {
 	// those the NIC has, and those kept for Reclaim.
 	NumInFlight() int
 
-	// NumFreeSlots is how many more frames Transmit can accept. A frame kept for
-	// Reclaim takes up a slot like one that the NIC has.
+	// NumFreeSlots is how many frames Transmit can offer to the NIC or its
+	// driver now, which may take fewer. A frame kept for Reclaim takes up a
+	// slot like one that the NIC has.
 	NumFreeSlots() int
 
 	// NumFreeFrames is how many frames are in the free pool.

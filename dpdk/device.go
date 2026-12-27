@@ -424,7 +424,7 @@ func (d *Device) newTxQueue(index int, starts, counts []int) (*TxQueue, error) {
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 			PoolVA: mp.VA, FirstFrame: starts[r], Frames: counts[r], Depth: d.cfg.txDepth,
 			Returned: mp.Returned, PMD: eal.Queue{Port: d.port, Index: uint16(pmdIdx),
-				TxCleanup: eal.TxCleanupWorks(d.info.Driver)},
+				TxCleanup: eal.TxCleanupWorks(d.info.Driver), TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver)},
 			Checksums: d.txChecksums, TSO: d.tso,
 		})
 		if err != nil {

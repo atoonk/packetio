@@ -567,6 +567,16 @@ int pio_tx_queue_setup(uint16_t port, uint16_t q, uint16_t desc, int socket,
 		conf.tx_free_thresh = desc / 2;
 		cp = &conf;
 	}
+	/* virtio frees transmitted buffers inside a burst too, and mostly just as
+	 * many as that burst has no room for. A queue offers no more packets than
+	 * fit its depth, so with a ring of that depth the burst always has room
+	 * and frees nothing, until one last packet frees one buffer: a full queue
+	 * went on one packet at a time. With a ring 64 smaller than the depth
+	 * there is a batch left to offer, and it frees a batch.
+	 */
+	if (rte_eth_dev_info_get(port, &info) == 0 && info.driver_name &&
+	    strncmp(info.driver_name, "net_virtio", 10) == 0 && desc >= 128)
+		desc -= 64;
 	int rc = rte_eth_tx_queue_setup(port, q, desc, socket, cp);
 	if (rc != 0)
 		return failf(err, errlen, "transmit queue %u of %u descriptors: %d (%s)",
@@ -677,9 +687,13 @@ uint16_t pio_tx_burst(uint16_t port, uint16_t q, uint64_t *mbufs, uint16_t n)
 	return rte_eth_tx_burst(port, q, (struct rte_mbuf **)mbufs, n);
 }
 
-void pio_tx_poke(uint16_t port, uint16_t q, int cleanup)
+void pio_tx_poke(uint16_t port, uint16_t q, int how)
 {
-	if (!cleanup || rte_eth_tx_done_cleanup(port, q, 0) == -ENOTSUP)
+	if (how == PIO_POKE_BURST) {
+		rte_eth_tx_burst(port, q, NULL, 0);
+		return;
+	}
+	if (how != PIO_POKE_CLEANUP || rte_eth_tx_done_cleanup(port, q, 0) == -ENOTSUP)
 		rte_eth_tx_descriptor_status(port, q, 0);
 }
 

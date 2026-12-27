@@ -219,7 +219,9 @@ func (q *TxQueue) NumInFlight() int {
 	return n
 }
 
-// NumFreeSlots is how many more frames the next Transmit will accept. That is
+// NumFreeSlots is how many frames the next Transmit can offer to the driver,
+// which may take fewer. For a ring the driver has filled that is one, because
+// some drivers give finished frames back only when they are offered a packet. It is
 // one ring's room, not the sum over every ring: a batch goes to one ring, so
 // the sum would promise space no single call can use.
 func (q *TxQueue) NumFreeSlots() int {

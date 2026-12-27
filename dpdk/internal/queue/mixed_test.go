@@ -38,7 +38,7 @@ func TestMixedUseKeepsEveryFrame(t *testing.T) {
 		"allocated frames sent": total.allocated, "short sends": total.short,
 		"frames held": total.held, "sends with only held frames in the way": total.pressed,
 		"SendFunc frames Reclaim kept": total.kept, "frames that went out by another ring": total.crossed,
-		"frames that waited": total.waited,
+		"frames that waited": total.waited, "full rings": total.asked, "frames beyond the depth": total.extra,
 	} {
 		if n == 0 {
 			t.Errorf("the runs reached no %s", what)
@@ -47,7 +47,7 @@ func TestMixedUseKeepsEveryFrame(t *testing.T) {
 }
 
 type mixedTally struct {
-	forwarded, generated, allocated, short, held, pressed, kept, crossed, waited int
+	forwarded, generated, allocated, short, held, pressed, kept, crossed, waited, asked, extra int
 }
 
 // How a frame that is out was sent.
@@ -124,7 +124,11 @@ func runMixed(t *testing.T, seed int64, rings int, n *mixedTally) {
 	for i := 0; i < 2; i++ {
 		l := &logical{}
 		for j := 0; j < rings; j++ {
-			l.pmds = append(l.pmds, driver())
+			p := driver()
+			if kind := rnd.Intn(4); kind > 0 {
+				p.ring = txRing{depth, freeing(kind - 1)}
+			}
+			l.pmds = append(l.pmds, p)
 			q := r.tx(t, poolB+uint64(at)<<16, at, txFrames, depth)
 			l.qs = append(l.qs, q)
 			own(&q.base)
@@ -144,6 +148,7 @@ func runMixed(t *testing.T, seed int64, rings int, n *mixedTally) {
 		{"Reclaim", w.reclaim}, {"give back", w.giveBack},
 		{"driver", func(q *logical) {
 			p := q.pmds[rnd.Intn(rings)]
+			p.finish(rnd.Intn(2 * depth))
 			p.accept, p.compThresh, p.refuse = pick(0, 0, 1, 5), pick(0, 0, 1, 8, 32), rnd.Intn(8) == 0
 		}},
 	}
@@ -396,7 +401,7 @@ func (w *mixedWorld) wait(q *logical, asked int, before map[int]bool) {
 		if !before[f] {
 			continue
 		}
-		if w.waited[f]++; w.waited[f] > len(q.qs)*q.qs[0].cfg.Depth {
+		if w.waited[f]++; w.waited[f] > len(q.qs)*(q.qs[0].cfg.Depth+1) {
 			w.t.Fatalf("%s: frame %d has waited for %d calls of Reclaim", w.op, f, w.waited[f])
 		}
 		w.n.waited = max(w.n.waited, w.waited[f])
@@ -488,8 +493,16 @@ func (w *mixedWorld) look() {
 				return true
 			})
 			out := len(l.pmds[j].holding) + q.cfg.Returned.Len()
+			room := max(q.cfg.Depth-out-q.held.Len(), 0)
+			if len(l.pmds[j].holding) == q.cfg.Depth && out == q.cfg.Depth && q.held.Len() == 0 {
+				room = 1 // the driver may have to be offered a packet
+				w.n.asked++
+			}
+			if out+q.held.Len() > q.cfg.Depth {
+				w.n.extra++
+			}
 			if q.NumInFlight() != out+q.held.Len() || q.NumHeld() != q.held.Len() ||
-				q.NumFreeSlots() != q.cfg.Depth-out-q.held.Len() || q.held.Cap() != q.cfg.Depth {
+				q.NumFreeSlots() != room || out+q.held.Len() > q.cfg.Depth+1 {
 				w.t.Fatalf("%s: %s counts %d in flight, %d held and %d free slots, and has %d out and %d held",
 					w.op, name, q.NumInFlight(), q.NumHeld(), q.NumFreeSlots(), out, q.held.Len())
 			}

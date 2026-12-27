@@ -40,6 +40,9 @@ type fakePMD struct {
 	compThresh int // packets that must accumulate before completions are read
 	holding    []uint64
 	sent       int
+	ring       txRing // when set, how the driver frees instead of compThresh
+	wire       int    // with ring: how many of holding, the oldest, are finished
+	offers     []int  // with ring: the size of every burst it was offered
 
 	// receive
 	rxOlFlags uint64
@@ -49,6 +52,9 @@ type fakePMD struct {
 	bulk    int      // buffers taken from the supply at a time
 	held    []uint64 // taken from the supply, not yet filled
 	noBuf   int      // bulks the supply could not satisfy
+	depth   int      // when set, the receive ring; see post
+	ahead   bool     // with depth: keep the ring full, from a store of bulk buffers
+	store   []uint64
 
 	// for the ownership test
 	refuse      bool            // take nothing, as a full ring does
@@ -69,7 +75,81 @@ func newFakePMD(region []byte, regionVA uint64, l mbuf.Layout) *fakePMD {
 	}
 }
 
+// txRing is a transmit ring that frees nothing by itself. The kinds are those of
+// DPDK 23.11. wire says what the hardware has finished, and only that is freed.
+type txRing struct {
+	size int
+	kind freeing
+}
+
+type freeing int
+
+const (
+	// onRequest frees what is finished in a burst, or when asked: igb, ena,
+	// mlx5, and ixgbe, i40e and ice without a vector path.
+	onRequest freeing = iota
+	// whenLow frees up to 32 in a burst with a packet, when fewer than 32
+	// descriptors are left, and can never fill the last: vector ixgbe, i40e,
+	// ice, and iavf.
+	whenLow
+	// whenShort frees in a burst with a packet as many as it has no room for:
+	// virtio.
+	whenShort
+)
+
+func (f *fakePMD) finish(n int) { f.wire = min(f.wire+n, len(f.holding)) }
+
+// drop frees up to n finished buffers, the oldest first.
+func (f *fakePMD) drop(n int) {
+	n = min(n, f.wire)
+	for i, va := range f.holding[:n] {
+		if f.watch && !bytes.Equal(f.packet(va), f.sentBytes[i]) {
+			f.fault = errors.New("a packet changed while the driver was sending it")
+		}
+		f.free(va)
+	}
+	f.wire -= n
+	f.holding = append(f.holding[:0], f.holding[n:]...)
+	if f.watch {
+		f.sentBytes = append(f.sentBytes[:0], f.sentBytes[n:]...)
+	}
+}
+
+// burst makes room as this kind of driver does, and says how many of n packets
+// there is room for then.
+func (f *fakePMD) burst(n int) int {
+	f.offers = append(f.offers, n)
+	size := f.ring.size
+	switch f.ring.kind {
+	case onRequest:
+		f.drop(f.wire)
+	case whenLow:
+		size--
+		if n > 0 && size-len(f.holding) < 32 && f.wire >= min(32, size) {
+			f.drop(32)
+		}
+	case whenShort:
+		f.drop(max(0, n-(size-len(f.holding))))
+	}
+	return min(n, size-len(f.holding))
+}
+
 func (f *fakePMD) TxBurst(mbufs []uint64) int {
+	if f.ring.size > 0 {
+		n := f.burst(len(mbufs))
+		if f.refuse {
+			n = 0
+		}
+		mbufs = mbufs[:n]
+		f.holding = append(f.holding, mbufs...)
+		f.sent += n
+		if f.watch {
+			for _, va := range mbufs {
+				f.sentBytes = append(f.sentBytes, bytes.Clone(f.packet(va)))
+			}
+		}
+		return n
+	}
 	f.completions() // a real driver reads completions at the top of a burst
 	n := len(mbufs)
 	if f.refuse {
@@ -88,7 +168,15 @@ func (f *fakePMD) TxBurst(mbufs []uint64) int {
 	return n
 }
 
-func (f *fakePMD) Poke() { f.completions() }
+func (f *fakePMD) Poke() {
+	if f.ring.size > 0 {
+		if f.ring.kind == onRequest {
+			f.drop(f.wire)
+		}
+		return
+	}
+	f.completions()
+}
 
 // completions hands back everything the driver holds, but only once enough has
 // accumulated. Below the threshold it does nothing at all, which is the trap.
@@ -106,7 +194,7 @@ func (f *fakePMD) release() {
 		}
 		f.free(va)
 	}
-	f.holding, f.sentBytes = f.holding[:0], f.sentBytes[:0]
+	f.holding, f.sentBytes, f.wire = f.holding[:0], f.sentBytes[:0], 0
 }
 
 // packet is what an mbuf handed over for sending describes.
@@ -160,7 +248,55 @@ func (f *fakePMD) take() (uint64, bool) {
 	return va, true
 }
 
+// post keeps the receive ring full, and reports whether the driver would hand out
+// a packet now. It wants the new buffers first: bulk of them once that many are
+// missing, or with bulk 0 all that are missing at once, as virtio does.
+func (f *fakePMD) post() bool {
+	if f.ahead && len(f.held) == f.depth {
+		if len(f.store) == 0 {
+			buf := make([]uint64, f.bulk)
+			if !f.supply.PopBulk(buf, f.bulk) {
+				f.noBuf++
+				return false
+			}
+			f.store = buf
+		}
+		f.held = append(f.held, f.store[0])
+		f.store = f.store[1:]
+		return true
+	}
+	for {
+		missing := f.depth - len(f.held)
+		n := f.bulk
+		if n == 0 {
+			n = missing
+		}
+		if missing == 0 || missing < f.bulk {
+			return true
+		}
+		buf := make([]uint64, n)
+		if !f.supply.PopBulk(buf, n) {
+			f.noBuf++
+			return f.bulk == 0 && len(f.held) > 0 // virtio hands out what it has
+		}
+		f.held = append(f.held, buf...)
+	}
+}
+
 func (f *fakePMD) RxBurst(out []uint64) int {
+	if f.depth > 0 {
+		n := 0
+		for n < len(out) && len(f.pending) > 0 && f.post() && len(f.held) > 0 {
+			va := f.held[0]
+			f.held = f.held[1:]
+			m := int(va - f.regionVA)
+			mbuf.PrepareTx(f.region, m, mbuf.Pool(f.region, m), uint16(f.l.Headroom), uint32(len(f.pending[0])))
+			f.pending = f.pending[1:]
+			out[n] = va
+			n++
+		}
+		return n
+	}
 	n := 0
 	for n < len(out) && len(f.pending) > 0 {
 		va, ok := f.take()
