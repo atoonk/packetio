@@ -130,6 +130,11 @@ Specific to this backend:
 
 ## Gotchas
 
+**Do not rely on checksum offload for sending yet.** With `WithChecksumOffload()`
+or `WithTSO()`, packets can go out with a wrong UDP or TCP checksum: drivers expect
+part of it to be in the packet already, and this backend neither writes nor checks
+that. Leave the options out, and send packets whose checksums are complete.
+
 **A frame is not all packet.** DPDK describes every buffer with an `rte_mbuf`,
 and here they live inside the frame region: each frame holds the mempool object
 header, the mbuf, headroom, then the packet 320 bytes in. `Capabilities()

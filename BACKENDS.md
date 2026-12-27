@@ -44,19 +44,39 @@ That rule holds even for a backend whose transmit is synchronous. afpacket's
 accepted frames on a pending list until asked, because the forwarding cycle
 below depends on it.
 
-**Complete returns frames to this queue's pool. Reclaim hands them to the
-caller.** They are not interchangeable:
+**Every frame that was sent comes back to its owner, whoever asks.** One queue may
+be sending three kinds of frames at a time, and has to tell them apart:
 
-```go
-descs := rx.Receive(n)        // frames from the receive pool
-sent := tx.Transmit(descs)    // the NIC owns them
-back = tx.Reclaim(max, back[:0])
-rx.Recycle(back)              // home again
-```
+| the frame is | `Complete`, and the clean-up in `SendFunc` | `Reclaim` |
+| --- | --- | --- |
+| this queue's, from `Alloc` | back to the pool | to the caller |
+| this queue's, sent by `SendFunc` | back to the pool | back to the pool |
+| another queue's | keep it for `Reclaim` | to the caller |
 
-`Complete` here would put receive frames on the *transmit* pool, where the
-receive queue can never find them: the receive side starves and the transmit
-pool fills with frames it does not own.
+`internal/pool` tells the first two apart: take frames with `Pop` for `Alloc` and
+with `PopOwn` for `SendFunc`, and ask `Lent`. Do not use a bit in
+`Desc.Options` for it, because a caller may set any of those.
+
+Never put another queue's frame on this queue's pool. The pool refuses it, and it
+is lost: that is how a forwarder which also used `SendFunc` ran out of frames.
+Never touch the other queue's pool either, because another goroutine may be
+driving it.
+
+A frame kept for `Reclaim` takes up room as if the NIC still had it: it counts in
+`NumInFlight`, not in `NumCompleted`, and `NumFreeSlots` and `Transmit` leave a
+slot for it. Otherwise a caller that never reclaims drains every receive queue.
+`Stats().Backend["held"]` says how many there are, so that such a caller can see
+why nothing is sent. `max` bounds the frames dealt with, also those that go to
+the pool.
+
+Give kept frames back oldest first, and before those that have only just
+finished. If one queue drives several rings, start the next call at another ring
+when a call has used up its `max`. Otherwise a busy receive queue can keep the
+frames of another from ever coming back, although the caller reclaims all the
+time.
+
+Frames of another device, or of a queue with a region of its own, are not
+supported. A backend can not always tell them from its own.
 
 A backend whose `Reclaim` returns nothing breaks that forwarder silently, so
 `Reclaim` must work wherever it can. Where it genuinely cannot - AF_XDP drains
@@ -95,7 +115,9 @@ work against another.
 method on a closed queue returns zero, or `ErrClosed`, but never touches
 unmapped memory. `Close` may be called twice. It may *not* be called while
 another goroutine is inside `Receive` or `Transmit` - but a goroutine blocked
-in `Poll` must be woken, or a program can never shut down.
+in `Poll` must be woken, or a program can never shut down. A transmit queue that
+is closed while its device is open may hold frames of other queues, so `Reclaim`
+and `Complete` keep working on it until the device is closed.
 
 **Errors are the package sentinels.** `ErrClosed`, `ErrBadLength`,
 `ErrUnsupported`, `ErrQueueFailed`, wrapped with `%w`. `errors.Is` has to mean
@@ -119,7 +141,7 @@ must return:
 | method | when trivial | must return |
 | --- | --- | --- |
 | `Fill` | the kernel owns the receive buffer (afpacket) | how many frames are free to receive into |
-| `Complete` | transmit is synchronous | the number actually returned to the pool |
+| `Complete` | transmit is synchronous | how many sent frames it dealt with |
 | `NumInFlight` | transmit is synchronous | frames sent but not yet handed back - **not** zero, unless they really are all back |
 | `NumFreeSlots` | there is no ring | how many more frames `Transmit` will take before it refuses |
 | `Poll` | there is nothing to sleep on (mlx5) | spin up to the timeout; set `Capabilities.BlockingPoll` false |

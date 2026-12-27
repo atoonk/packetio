@@ -13,25 +13,34 @@ import "time"
 //	        descs[i].Len = uint32(build(b))
 //	}
 //	sent := q.Transmit(descs)       // hand them to the NIC
+//	q.Free(descs[sent:])            // and take back what it did not accept
 //
-// Alloc never returns more frames than the following Transmit can accept, so a
-// caller that transmits exactly what it allocated can never leak a frame.
+// Transmit may accept fewer frames than Alloc returned. The rest are still the
+// caller's, to send later or to Free, and are lost if it does neither.
 //
-// A forwarder sends frames it received rather than frames it allocated. Every
-// queue of a Device shares one Region, so that needs no copy, but the frames
-// belong to the receive queue's pool and must find their way back there:
+// A forwarder sends frames it received rather than frames it allocated. Where the
+// queues of a Device share one Region, which Capabilities.SharedRegion says, that
+// needs no copy, but the frames belong to the receive queue's pool and must find
+// their way back there:
 //
 //	descs := rx.Receive(n)          // frames from the receive pool
 //	... rewrite them in place, set Len ...
 //	sent := tx.Transmit(descs)      // the NIC owns them now
+//	rx.Recycle(descs[sent:])        // but not these
 //	back = tx.Reclaim(max, back[:0])
 //	rx.Recycle(back)                // home again
 //	rx.Fill(rx.NumFreeFillSlots())
 //
-// Complete would put them on the transmit pool instead, where the receive
-// queue can never find them again. A receive queue and every transmit queue
-// that carries its frames must be driven by the same goroutine, because the
-// pools are not synchronised.
+// The queue keeps frames of another queue until Reclaim is called, and they take
+// up room in its ring: a forwarder that never calls it can soon send nothing. It
+// may use SendFunc on the same queue, for packets of its own; Reclaim does not
+// return those.
+//
+// A descriptor does not say which queue its frame is from. A program that
+// forwards from several receive queues on one transmit queue has to remember
+// that itself, to Recycle each frame to the right one; see the example of
+// Reclaim. A receive queue and every transmit queue that carries its frames must
+// be driven by the same goroutine, because the pools are not synchronised.
 type TxQueue interface {
 	// Region is the frame memory this queue draws from.
 	//
@@ -60,8 +69,9 @@ type TxQueue interface {
 	// interpret. Frames in the accepted prefix now belong to
 	// the NIC and must not be touched until Complete or Reclaim returns them.
 	// Frames in the unaccepted suffix still belong to the caller, who must
-	// transmit them later or return them with Free. No backend returns an
-	// accepted frame to its pool on its own.
+	// transmit them later or return them: with Free if Alloc handed them out, to
+	// their receive queue with Recycle if they were received. No backend returns
+	// an accepted frame to its pool on its own.
 	//
 	// Every descriptor must name at least one byte inside one frame of the
 	// Region. A backend that checks refuses the first descriptor that does
@@ -86,8 +96,10 @@ type TxQueue interface {
 	// zeroes. Close it and open a new device; nothing revives a failed queue.
 	Err() error
 
-	// Complete reclaims frames whose transmission has finished, returning them
-	// to the pool, and reports how many it reclaimed.
+	// Complete deals with frames whose transmission has finished, and reports
+	// how many there were. This queue's own go back to its pool, however they
+	// were sent. Those of another queue of the device it keeps for Reclaim. SendFunc
+	// does the same before it sends.
 	//
 	// max bounds the work rather than the result: a backend stops looking once
 	// it has that many, but it will not split what one completion covers, and
@@ -96,25 +108,36 @@ type TxQueue interface {
 	// treat the result as the answer.
 	Complete(max int) int
 
-	// Reclaim is Complete for frames that belong somewhere else: it takes up
-	// to max frames whose transmission has finished and appends them to out
-	// instead of returning them to this queue's pool. The caller owns them
-	// and must Recycle them to the receive queue they came from, or Free them
-	// here. max bounds the work the same way it does for Complete.
+	// Reclaim is Complete for frames that belong somewhere else: it appends
+	// frames whose transmission has finished to out, those Complete has kept
+	// first. The caller owns them again. It must Recycle each to the receive
+	// queue it came from, or Free it here if Alloc handed it out.
+	//
+	// What SendFunc sent the caller never had, so it goes back to the pool and
+	// not to out. It counts towards max, which bounds the work the same way it
+	// does for Complete: so fewer frames than max, or none, does not mean that
+	// there are no more. NumInFlight says whether there are.
+	//
+	// After Close it still returns what the queue has, until the device is
+	// closed. Where Capabilities.HandsBackFrames is false it returns nothing.
 	Reclaim(max int, out []Desc) []Desc
 
-	// Free returns frames to the pool without transmitting them. It is for
-	// descriptors Alloc handed out that will not be sent, and for the suffix
-	// Transmit did not accept.
+	// Free returns frames of this queue to its pool without transmitting them.
+	// It is for descriptors Alloc handed out that will not be sent, also when
+	// Transmit did not accept them. A received frame goes to its receive queue
+	// with Recycle; here it is refused, and lost.
 	Free(descs []Desc)
 
-	// NumCompleted is how many frames Complete would reclaim right now.
+	// NumCompleted is how many frames Complete would deal with right now. Those
+	// it already keeps for Reclaim are not among them.
 	NumCompleted() int
 
-	// NumInFlight is how many frames the NIC currently owns.
+	// NumInFlight is how many frames were sent and have not been handed back:
+	// those the NIC has, and those kept for Reclaim.
 	NumInFlight() int
 
-	// NumFreeSlots is how many more frames the transmit ring can accept.
+	// NumFreeSlots is how many more frames Transmit can accept. A frame kept for
+	// Reclaim takes up a slot like one that the NIC has.
 	NumFreeSlots() int
 
 	// NumFreeFrames is how many frames are in the free pool.
@@ -135,8 +158,8 @@ type TxQueue interface {
 	// that is what it is for, and every example does it.
 	Stats() (TxStats, error)
 
-	// Close releases the queue. It is not safe to call while another goroutine
-	// is inside any other method of this queue.
+	// Close stops the queue: it sends nothing more. It is not safe to call while
+	// another goroutine is inside any other method of this queue.
 	Close() error
 }
 

@@ -83,6 +83,7 @@ func Run(t *testing.T, open OpenFunc) {
 	t.Run("TransmitRefusesADescriptorOutsideAFrame", func(t *testing.T) { transmitBadDesc(t, open) })
 	t.Run("TransmitTakesAPrefix", func(t *testing.T) { transmitPrefix(t, open) })
 	t.Run("ReclaimHandsFramesBack", func(t *testing.T) { reclaimWorks(t, open) })
+	t.Run("ForwardedFramesAndSendFunc", func(t *testing.T) { mixedUse(t, open) })
 	t.Run("CloseTwice", func(t *testing.T) { closeTwice(t, open) })
 	t.Run("MethodsAfterCloseAreSafe", func(t *testing.T) { afterClose(t, open) })
 	t.Run("CapabilitiesAreSelfConsistent", func(t *testing.T) { capabilities(t, open) })
@@ -397,6 +398,78 @@ func reclaimWorks(t *testing.T, open OpenFunc) {
 	}
 	// They are ours now, so they go back by hand.
 	q.Free(back)
+}
+
+// mixedUse checks that received frames sent on a queue come back through
+// Reclaim when the queue is also used with SendFunc, whose clean-up sees them
+// first, and that the caller gets no frame of SendFunc's.
+func mixedUse(t *testing.T, open OpenFunc) {
+	d := device(t, open)
+	if caps := d.Capabilities(); !caps.SharedRegion || !caps.HandsBackFrames {
+		t.Skip("this backend cannot forward without a copy")
+	}
+	if d.NumRxQueues() == 0 {
+		t.Skip("device has no receive queue")
+	}
+	tx, rx := d.TxQueue(0), d.RxQueue(0)
+	size := uint64(tx.Region().FrameSize())
+	rx.Fill(rx.NumFreeFillSlots())
+	build := func(_ int, b []byte) int {
+		for i := range b[:64] {
+			b[i] = 0xff
+		}
+		return 64
+	}
+
+	// Packets have to come from somewhere; on a loopback these do.
+	var got []packetio.Desc
+	for i := 0; i < 50 && len(got) == 0; i++ {
+		tx.SendFunc(16, build)
+		rx.Poll(10 * time.Millisecond)
+		got = append(got, rx.Receive(16)...)
+	}
+	if len(got) == 0 {
+		t.Skip("no packets arrive here")
+	}
+	free := tx.NumFreeFrames() + tx.NumInFlight()
+
+	frames := map[uint64]bool{}
+	for i := range got {
+		got[i].Len = 64
+	}
+	n := tx.Transmit(got)
+	rx.Recycle(got[n:])
+	for _, dd := range got[:n] {
+		frames[dd.Addr/size] = true
+	}
+	var back []packetio.Desc
+	for i := 0; i < 200 && tx.NumInFlight() > 0; i++ {
+		if i < 20 {
+			tx.SendFunc(16, build)
+			tx.Complete(4)
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+		if i%3 == 2 {
+			back = tx.Reclaim(1+i, back)
+		}
+	}
+	if tx.NumInFlight() > 0 && len(back) < n {
+		t.Skip("the driver still has the frames, which some do until more are sent")
+	}
+	if len(back) != n {
+		t.Errorf("%d of %d received frames came back", len(back), n)
+	}
+	for _, dd := range back {
+		if !frames[dd.Addr/size] {
+			t.Errorf("%#x came back, and the caller did not send it", dd.Addr)
+		}
+		delete(frames, dd.Addr/size)
+	}
+	rx.Recycle(back)
+	if now := tx.NumFreeFrames() + tx.NumInFlight(); now != free {
+		t.Errorf("the transmit queue has %d frames, and had %d", now, free)
+	}
 }
 
 // closeWakesPoller checks that Close can be called while another goroutine is

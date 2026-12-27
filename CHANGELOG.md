@@ -2,6 +2,32 @@
 
 ## v0.1.18
 
+**dpdk, afpacket, mlx5: a transmit queue gives back every frame it was lent.** A
+program that forwards sends a receive queue's frames on a transmit queue and gets
+them back with `Reclaim`. If it also called `Complete` or `SendFunc` on that
+transmit queue, those frames were lost: they were offered to the wrong free list,
+which refused them, and in time the receive queue had none left. The other way
+round, `Reclaim` handed out frames that `SendFunc` had sent, and a program that
+recycled them to its receive queue lost those too. Now both ways of sending work
+on one queue:
+
+- `Complete` and `SendFunc` keep the frames of other queues until you call
+  `Reclaim`.
+- `Reclaim` returns the frames you sent, and never those of `SendFunc`. They
+  count towards `max`, so it can return fewer than `max`, or none, while there are
+  more. `NumInFlight` says whether there are.
+- Frames come back oldest first, and from every ring in turn, so a busy receive
+  queue does not keep those of another waiting.
+- Kept frames take up room in the ring, and count in `NumInFlight` but not in
+  `NumCompleted`. **A program that forwards and never calls `Reclaim` now stops
+  sending**, where it used to lose its frames. `Stats().Backend["held"]` is the
+  number of kept frames.
+- After `Close` on one transmit queue, `Reclaim` and `Complete` still return what
+  it has, until the device is closed.
+
+A program that only forwards with `Reclaim`, or only sends its own packets, was
+not affected. AF_XDP does not support forwarding this way, and has not changed.
+
 **dpdk: a frame sent through another ring comes back to its own.** With several
 rings behind one `TxQueue`, a batch goes to the next ring whatever ring its
 frames are from. So frames went out by a ring they did not belong to when a
@@ -36,8 +62,25 @@ queues of one depth nothing changes.
 `WithFrames` sets the total, so there every queue first gets what it cannot work
 without. For a receive queue that is now 64 frames more than its depth, because
 some drivers want a new buffer before they hand out a full one. **`Open`
-therefore refuses a count it used to take if it is exactly the sum of the
-depths**, and says how many are needed.
+therefore refuses some counts it used to take**, and says how many are needed:
+
+    transmit queues x rings per queue x transmit depth
+      + receive queues x (receive depth + the smaller of receive depth and 64)
+
+That is a minimum, not a number at which no packet is ever dropped: a program
+that keeps received frames for a while needs more.
+
+**dpdk: each queue knows whether its driver is iavf.** Asking that driver for an
+idle queue's last frames corrupts its ring, so it is not asked. The answer was
+kept by port number, also after the device was closed, so a port number used
+again for a different driver could get the wrong one.
+
+**Known problem: checksum offload for sending, in the dpdk backend.** With
+`WithChecksumOffload` or `WithTSO`, packets can go out with a wrong UDP or TCP
+checksum. Drivers expect part of it to be in the packet already, which this
+backend neither writes nor checks, and fragments get a checksum they must not
+have. It has always been so. Until it is fixed, leave these options out and send
+packets whose checksums are complete.
 
 ## v0.1.17
 

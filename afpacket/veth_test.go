@@ -1360,3 +1360,58 @@ func TestVethClippedPacketIsCountedOversize(t *testing.T) {
 	st, _ := rxq.Stats()
 	t.Fatalf("oversize is %d after %d clipped packets", st.Backend["oversize"], n)
 }
+
+// Packets that really arrived are sent back out by a queue that sends packets of
+// its own with SendFunc as well. All of them return to the receive queue.
+func TestVethForwardAndSendFuncOnOneQueue(t *testing.T) {
+	needRoot(t)
+	a, b := vethPair(t)
+	src, err := Open(a, WithTxQueues(1), WithRxQueues(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	d, err := Open(b, WithTxQueues(1), WithRxQueues(1), WithPromiscuous())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	tx, rx := d.TxQueue(0), d.RxQueue(0)
+	size := uint64(d.Region().FrameSize())
+	ownFrames, rxFrames := tx.NumFreeFrames(), rx.NumFreeFrames()
+	forwarded := 0
+	for round := 0; round < 50; round++ {
+		src.TxQueue(0).SendFunc(16, func(i int, buf []byte) int { return copy(buf, frame(byte(i), 64)) })
+		rx.Poll(50 * time.Millisecond)
+		got := rx.Receive(16)
+		sent := map[uint64]bool{}
+		for _, dd := range got {
+			sent[dd.Addr/size] = true
+		}
+		n := tx.Transmit(got)
+		if n != len(got) {
+			t.Fatalf("sent %d of %d", n, len(got))
+		}
+		forwarded += n
+		if _, err := tx.SendFunc(4, func(i int, buf []byte) int { return copy(buf, frame(byte(i), 64)) }); err != nil {
+			t.Fatal(err)
+		}
+		back := tx.Reclaim(1<<10, nil)
+		if len(back) != n {
+			t.Fatalf("round %d: %d of %d received frames came back", round, len(back), n)
+		}
+		for _, dd := range back {
+			if !sent[dd.Addr/size] {
+				t.Fatalf("round %d: %#x came back, and was not sent", round, dd.Addr)
+			}
+		}
+		rx.Recycle(back)
+	}
+	if forwarded < 100 {
+		t.Errorf("only %d packets were forwarded", forwarded)
+	}
+	if x, y := tx.NumFreeFrames(), rx.NumFreeFrames(); x != ownFrames || y != rxFrames {
+		t.Errorf("%d and %d frames at the end, %d and %d at the start", x, y, ownFrames, rxFrames)
+	}
+}

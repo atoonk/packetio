@@ -220,6 +220,12 @@ func WithPromiscuous() Option { return func(c *config) { c.promisc = true } }
 // WithChecksumOffload asks the NIC to verify checksums on receive and compute
 // them on transmit, where it can. What it actually took is in
 // [packetio.Capabilities].
+//
+// Do not use it for packets you send yet. Drivers expect part of the UDP or TCP
+// checksum to be in the packet already, which this backend neither writes nor
+// checks, and a fragment gets a checksum it must not have, so packets can go out
+// with a wrong one. Leave the option out, and send packets whose checksums are
+// complete.
 func WithChecksumOffload() Option { return func(c *config) { c.checksums = true } }
 
 // WithTSO asks the NIC to cut super-frames into MTU-sized segments, so one
