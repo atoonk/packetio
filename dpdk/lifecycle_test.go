@@ -130,6 +130,13 @@ func TestCloseWakesAPollerRepeatedly(t *testing.T) {
 // it a refusal is a bare code and the caller has nothing to act on.
 func TestOpenErrorsExplainThemselves(t *testing.T) {
 	needRoot(t)
+	// A device that is there starts the environment. If the first one asked for is
+	// not, starting is what fails, for good and in other words.
+	d, err := open(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
 	for _, c := range []struct{ name, dev, want string }{
 		{"no such interface", "definitely-not-an-interface", "no interface named"},
 		{"no such virtual device", "net_nosuchdriver0", "opening"},
@@ -381,6 +388,11 @@ func TestSendAndReceiveOverVeth(t *testing.T) {
 		descs := rq.Receive(64)
 		for _, d := range descs {
 			b := rq.Region().Frame(d)
+			// Until the driver binds its socket to the interface, the kernel
+			// gives it what arrives on any other.
+			if len(b) < 14 || string(b[:14]) != string(want[:14]) {
+				continue
+			}
 			if len(b) < len(want) {
 				t.Errorf("received %d bytes, want at least %d", len(b), len(want))
 				continue
