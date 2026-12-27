@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"errors"
 	"fmt"
 	"sync/atomic"
 
@@ -66,11 +67,23 @@ type FrameSender interface {
 // burst, and a descriptor for each packet in it.
 //
 // n is how many descriptors it wrote, and bytes what is in them. The mbufs of
-// packets Receive must refuse, or whose address is not in the region, it only
+// packets Receive must refuse, or that are not in this queue's own frames, it only
 // lists: they are the first refused entries of scratch, and the queue deals
 // with them. scratch is as long as out. Neither slice is kept.
 type DescReceiver interface {
 	RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, bytes uint64)
+}
+
+// IntoReceiver does the whole of a receive into the caller's memory in one call into
+// C: bursts of up to 32 until one comes back short, a copy of each packet, and its
+// buffer put back at the end of the supply.
+//
+// It checks all entries first, and Bad is all it says when one is no good. It stops
+// at a packet that is not a good one in a buffer of this queue's own. Those from Seen
+// up to Got are in scratch for the queue to deal with, in order. No more packets are
+// taken than there are entries, or scratch has room for. Nothing is kept.
+type IntoReceiver interface {
+	CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64) count.Into
 }
 
 // Config describes one queue's share of a device.
@@ -131,6 +144,10 @@ type Config struct {
 	// Receiver, where there is one, receives. Without it the same work is done
 	// here in Go.
 	Receiver DescReceiver
+
+	// Into, where there is one, receives into the caller's memory. Without it the
+	// same work is done here in Go. It needs SupplyResets.
+	Into IntoReceiver
 }
 
 func (c Config) validate() error {
@@ -156,6 +173,8 @@ func (c Config) validate() error {
 		return fmt.Errorf("dpdk: a queue with no returned ring")
 	case c.PMD == nil:
 		return fmt.Errorf("dpdk: a queue with no driver")
+	case c.Into != nil && !c.SupplyResets:
+		return fmt.Errorf("dpdk: a queue that receives in C needs a supply that makes buffers ready")
 	}
 	return nil
 }
@@ -274,6 +293,17 @@ func (b *base) offsetOfVA(va uint64) (int, bool) {
 		return 0, false
 	}
 	return int(off), true
+}
+
+// ownFrame is the frame whose mbuf the driver knows at va, or false if that is not
+// exactly the mbuf of one of this queue's own frames. Any other address inside a frame
+// must not be rounded down to it, or the frame would have two owners.
+func (b *base) ownFrame(va uint64) (uint64, bool) {
+	off, ok := b.offsetOfVA(va)
+	if !ok || !b.Owns(uint64(off)) || off != b.mbufOf(uint64(off)) {
+		return 0, false
+	}
+	return b.frameOf(uint64(off)), true
 }
 
 // Region is the frame memory this queue draws on.
@@ -714,7 +744,7 @@ func (t *Tx) Complete(max int) int {
 	}
 	// Mostly they are all this queue's own, and none that Reclaim would give the
 	// caller. Then they go from one list to the other as they are.
-	if vas := t.cfg.Returned.front(n); len(vas) == n && t.pool.PushAll(vas, t.mbufVA) {
+	if vas, more := t.cfg.Returned.front(n); len(more) == 0 && t.pool.PushAll(vas, t.mbufVA) {
 		t.cfg.Returned.drop(n)
 		t.completed(n)
 		return n
@@ -985,7 +1015,8 @@ type RxStats struct {
 	PoolEmpty atomic.Uint64
 	Chained   atomic.Uint64 // packets spanning several mbufs, which this backend refuses
 	BadLen    atomic.Uint64 // lengths the driver reported that do not fit their frame
-	Foreign   atomic.Uint64
+	Foreign   atomic.Uint64 // buffers that are not this queue's, or have other memory attached
+	TooLong   atomic.Uint64 // for the caller's memory, and dropped
 }
 
 // Rx is one receive queue.
@@ -1067,14 +1098,14 @@ func (q *Rx) fillPlain(n int) int {
 	n = min(n, q.cfg.Supply.Room())
 	bias := q.mbufVA
 	frames := q.pool.Top(n)
-	for len(frames) > 0 { // twice where the ring wraps
-		room := q.cfg.Supply.back(len(frames))
-		for i := range room {
-			room[i] = frames[i] + bias
-		}
-		q.cfg.Supply.add(len(room))
-		frames = frames[len(room):]
+	first, second := q.cfg.Supply.back(n) // the second is empty unless the ring wraps
+	for i := range first {
+		first[i] = frames[i] + bias
 	}
+	for i, frame := range frames[len(first):] {
+		second[i] = frame + bias
+	}
+	q.cfg.Supply.add(n)
 	q.pool.Drop(n)
 	q.outstanding.Add(int64(n))
 	q.Stats.Filled.Add(uint64(n))
@@ -1170,19 +1201,22 @@ func (q *Rx) ReceiveApart(max int) []packetio.Desc {
 // to this. So in production only packets that C did not take come here. Change
 // both: TestReceiveInCMatchesGo compares them.
 func (q *Rx) describe(va uint64) (d packetio.Desc, frames int, ok bool) {
-	off, ok := q.offsetOfVA(va)
+	frame, ok := q.ownFrame(va)
 	if !ok {
-		// A received buffer from outside the region: a frame this queue
-		// gave the driver has been displaced and cannot be recovered, so
-		// ownership is no longer provable. See reclaim.
-		q.Stats.Foreign.Add(1)
-		q.fail(fmt.Errorf("%w: the driver delivered address %#x, which is not in this queue's region",
-			packetio.ErrQueueFailed, va))
+		// A frame this queue gave the driver has been displaced and cannot be
+		// recovered, so ownership is no longer provable. See frames.
+		q.notOurs(va)
 		return d, 0, false
 	}
-	frame := q.frameOf(uint64(off))
 	m := int(frame) + q.l.ObjHeader
 	dataOff, nbSegs, dataLen, flags := mbuf.RxRead(q.region, m)
+	if flags&mbuf.Elsewhere != 0 {
+		// The buffer behind the header is ours, but the packet is not in it. Giving
+		// it back would not let go of the other memory, so it stays the driver's.
+		q.Stats.Foreign.Add(1)
+		q.fail(fmt.Errorf("%w: the driver delivered a packet in %w", packetio.ErrQueueFailed, errElsewhere))
+		return d, 0, false
+	}
 	if nbSegs != 1 {
 		q.Stats.Chained.Add(1)
 		return d, q.giveBackChain(va), false
@@ -1214,6 +1248,8 @@ func (q *Rx) describe(va uint64) (d packetio.Desc, frames int, ok bool) {
 	return d, 1, true
 }
 
+var errElsewhere = errors.New("other memory than the buffer it was given (an external or indirect mbuf), which is not supported")
+
 // giveBackChain returns every frame of a chained packet to the free list and
 // reports how many there were. Each segment is a buffer this queue posted, so
 // one that is not returned here is never seen again.
@@ -1237,16 +1273,20 @@ func (q *Rx) giveBackChain(head uint64) int {
 
 // checkChain reports how many segments a chained packet has, or why its frames
 // cannot be returned. Every address must be the mbuf of one of this queue's
-// frames, and the chain must end exactly where its first segment says. A chain
+// frames, with its data in it, and the chain must end exactly where its first segment says. A chain
 // that does end never meets the same frame twice, so that is not looked for.
 func (q *Rx) checkChain(head uint64) (int, error) {
 	segs := 0
 	for va, n := head, 0; ; n++ {
-		off, ok := q.offsetOfVA(va)
-		if !ok || !q.Owns(uint64(off)) || off != q.mbufOf(uint64(off)) ||
-			mbuf.Pool(q.region, off) != q.cfg.PoolVA {
+		frame, ok := q.ownFrame(va)
+		off := int(frame) + q.l.ObjHeader
+		if !ok || mbuf.Pool(q.region, off) != q.cfg.PoolVA {
 			q.Stats.Foreign.Add(1)
 			return 0, fmt.Errorf("with segment %d at address %#x, which is not one of this queue's buffers", n, va)
+		}
+		if mbuf.OlFlags(q.region, off)&mbuf.Elsewhere != 0 {
+			q.Stats.Foreign.Add(1)
+			return 0, fmt.Errorf("with segment %d in %w", n, errElsewhere)
 		}
 		if n == 0 {
 			segs = int(mbuf.NbSegs(q.region, off))
@@ -1280,16 +1320,14 @@ func (q *Rx) DrainReturned() int {
 	q.addrs = q.cfg.Returned.Pop(n, q.addrs[:0])
 	back := 0
 	for _, va := range q.addrs {
-		off, ok := q.offsetOfVA(va)
+		frame, ok := q.ownFrame(va)
 		if !ok {
-			// See describe: an address from outside the region means a frame
-			// is unaccounted for, and the queue cannot be trusted again.
-			q.Stats.Foreign.Add(1)
-			q.fail(fmt.Errorf("%w: the driver returned address %#x, which is not in this queue's region",
-				packetio.ErrQueueFailed, va))
+			// See describe: a frame is unaccounted for, and the queue cannot
+			// be trusted again.
+			q.notOurs(va)
 			continue
 		}
-		q.pool.Push(q.frameOf(uint64(off)))
+		q.pool.Push(frame)
 		back++
 	}
 	q.outstanding.Add(-int64(back))

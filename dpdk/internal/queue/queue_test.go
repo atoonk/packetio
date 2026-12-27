@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 )
 
@@ -589,6 +590,17 @@ func TestConfigIsChecked(t *testing.T) {
 			}
 		})
 	}
+	t.Run("receiving in C with buffers that nobody makes ready", func(t *testing.T) {
+		cfg := good
+		cfg.Supply, cfg.Into = mustRing(t, 16), noReceiver{}
+		if _, err := NewRx(cfg); err == nil {
+			t.Error("accepted")
+		}
+		cfg.SupplyResets = true
+		if _, err := NewRx(cfg); err != nil {
+			t.Error(err)
+		}
+	})
 	t.Run("a receive queue with no supply", func(t *testing.T) {
 		cfg := good
 		if _, err := NewRx(cfg); err == nil {
@@ -596,6 +608,10 @@ func TestConfigIsChecked(t *testing.T) {
 		}
 	})
 }
+
+type noReceiver struct{}
+
+func (noReceiver) CopyBurst([]byte, []packetio.Desc, []uint64) (r count.Into) { return r }
 
 func mustRing(t *testing.T, n int) *Ring {
 	t.Helper()
@@ -825,6 +841,39 @@ func TestAChainThatDoesNotAddUp(t *testing.T) {
 				t.Errorf("Chained = %d and Foreign = %d, want 1 and %d", q.Stats.Chained.Load(), q.Stats.Foreign.Load(), c.foreign)
 			}
 		})
+	}
+}
+
+// A buffer that came with other memory attached stays with the driver, as far as the
+// queue is concerned: whoever got it next would write to that memory.
+func TestABufferWithOtherMemoryIsNotUsedAgain(t *testing.T) {
+	for _, segs := range []int{1, 2} {
+		for bad := range segs {
+			r := newRig(t, 8)
+			q := r.rx(t, poolA, 0, 8, 8)
+			q.Fill(8)
+			r.pmd.take() // takes four
+			h := r.pmd.held
+			for i := range segs {
+				m := int(h[i] - r.regionVA)
+				mbuf.PrepareTx(r.region, m, poolA, uint16(r.l.Headroom), 60)
+				if i == bad {
+					mbuf.SetOlFlags(r.region, m, mbuf.Elsewhere)
+				}
+			}
+			if segs == 2 {
+				mbuf.SetNbSegs(r.region, int(h[0]-r.regionVA), 2)
+				mbuf.SetNext(r.region, int(h[0]-r.regionVA), h[1])
+			}
+			q.cfg.PMD = &oneShotPMD{va: h[0]}
+			if got := q.Receive(4); len(got) != 0 || !errors.Is(q.Dead(), packetio.ErrQueueFailed) {
+				t.Errorf("segment %d of %d: %d packets and %v, want ErrQueueFailed", bad, segs, len(got), q.Dead())
+			}
+			if q.NumFreeFrames() != 0 || q.NumOutstanding() != 8 || q.Stats.Foreign.Load() != 1 {
+				t.Errorf("segment %d of %d: %d frames came back, %d outstanding, %d foreign; want 0, 8 and 1",
+					bad, segs, q.NumFreeFrames(), q.NumOutstanding(), q.Stats.Foreign.Load())
+			}
+		}
 	}
 }
 

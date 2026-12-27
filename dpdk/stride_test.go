@@ -362,6 +362,7 @@ func TestEveryLengthOverVeth(t *testing.T) {
 			// The kernel puts its own header in the ring frame, so what comes
 			// in through this driver stops a little short.
 			crossAll(t, "in", k.TxQueue(0), d.RxQueue(0), most-176, d.Info().Frames)
+			crossAll(t, "into", k.TxQueue(0), d.RxQueue(0), most-176, d.Info().Frames)
 			gaps(func(b []byte) {
 				if n := strings.Count(string(b), "\xa5"); n != len(b) {
 					t.Fatalf("%d bytes between two frames were written", len(b)-n)
@@ -399,21 +400,43 @@ func crossAll(t *testing.T, way string, tx packetio.TxQueue, rx packetio.RxQueue
 	}
 	want := make([]byte, most)
 	got := map[int]bool{}
-	take := func() {
+	var mem []byte
+	if way == "into" {
+		mem = make([]byte, 32*most)
+	}
+	packets := func(visit func(b []byte)) {
+		if mem != nil {
+			into := make([]packetio.Desc, 32)
+			for i := range into {
+				into[i] = packetio.Desc{Addr: uint64(i * most), Len: uint32(most)}
+			}
+			n, _, err := rx.(packetio.BatchReceiver).ReceiveInto(mem, into)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range into[:n] {
+				visit(mem[d.Addr:][:d.Len])
+			}
+			return
+		}
 		rx.Fill(rx.NumFreeFillSlots())
 		descs := rx.Receive(32)
 		for _, d := range descs {
-			b := rx.Region().Frame(d)
+			visit(rx.Region().Frame(d))
+		}
+		rx.Recycle(descs)
+	}
+	take := func() {
+		packets(func(b []byte) {
 			if len(b) < 16 || b[12] != 0x88 || b[13] != 0xb5 {
-				continue
+				return
 			}
 			n := int(b[14])<<8 | int(b[15])
 			if n < 60 || n > most || len(b) != n || string(b) != string(want[:fill(want, n)]) {
 				t.Fatalf("%s: a packet of %d bytes arrived as %d, or changed", way, n, len(b))
 			}
 			got[n] = true
-		}
-		rx.Recycle(descs)
+		})
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for round := 0; round < 4 || len(got) < most-59; round++ {

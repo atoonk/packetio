@@ -177,6 +177,11 @@ or a free that did not fit the returned ring, means the backend can no longer
 prove where every frame is. The queue latches `ErrQueueFailed` and refuses
 further work rather than quietly running short.
 
+**A received packet has to be in the buffer the driver was given.** Driver modes that
+attach other memory instead (`mprq_en=1` on mlx5, `rx_extmbuf_enable=1` on netvsc,
+`ext-buffer=1` on vhost) and `net_ring`, which hands over the sender's buffers, are
+refused by `Open`.
+
 ## Performance
 
 64-byte frames, ConnectX-6 Dx at 100G, whole-machine CPU accounting.

@@ -5,7 +5,22 @@
 **Two optional calls for programs that copy packets anyway.** `ReceiveInto` of
 `BatchReceiver` copies a batch of received packets into the caller's memory, and
 `TransmitFrom` of `BatchTransmitter` sends a batch out of it. The caller owns no
-frames and has nothing to recycle or free.
+frames and has nothing to recycle or free. In this release dpdk queues have them.
+
+**dpdk: `ReceiveInto` copies in C.** One call into C takes the packets from the
+driver, copies them and hands the buffers back. Such a queue does not deliver a
+packet that is outside its own frames; it fails, and `Err` says why.
+
+**dpdk: a driver may use a queue's buffer rings from another thread on arm64 too.**
+virtio-user does so when it reconnects. The Go side of the rings relied on the order
+in which x86 makes stores visible.
+
+**dpdk: a packet that is not in the buffer the driver was given ends the queue.** Some
+drivers can attach other memory to a buffer, and the bytes behind the header are then
+not the packet. `Open` refuses the driver arguments that switch this on: `mprq_en`
+(mlx5), `rx_extmbuf_enable` (netvsc) and `ext-buffer` (vhost). It also refuses
+`net_ring`, which always hands over the sender's buffers. Use `net_memif`, or
+`net_vhost` with `net_virtio_user`, to connect two programs.
 
 ## v0.2.1
 

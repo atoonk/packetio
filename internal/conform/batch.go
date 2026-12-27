@@ -58,6 +58,7 @@ func notInside(size int) []packetio.Desc {
 		{Addr: ^uint64(0), Len: 60}, // the end wraps
 		{Addr: ^uint64(0) - 59, Len: 60},
 		{Addr: 1 << 63, Len: 60},
+		{Addr: 1<<63 - 1, Len: ^uint32(0)}, // m less both is a large number again
 	}
 }
 

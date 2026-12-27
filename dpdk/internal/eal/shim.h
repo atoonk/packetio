@@ -19,11 +19,13 @@
 /* pio_ring is one of the two arrays that stand between the driver and
  * packetio's free list.
  *
- * Go and the mempool ops share it. Each index has exactly one writer: Go moves
- * the supply's tail and the returned ring's head, the driver moves the other
- * two. Both run on the queue's own thread -- the driver only touches a ring
- * from inside a burst call that thread made -- so there is nothing to
- * synchronise and no atomic here.
+ * Go and the mempool ops share it. Each index has exactly one writer: the
+ * queue moves the supply's tail, in Go or in burst.c, and the returned ring's
+ * head, the driver moves the other two. Mostly both run on the queue's own
+ * thread, as the driver touches a ring from inside a burst call that thread made.
+ * But virtio-user refills and empties a queue on another thread when it
+ * reconnects, so an index is stored with release once the entries are dealt
+ * with, and the other side loads it with acquire before it touches any.
  */
 struct pio_ring {
 	uint64_t *buf;   /* mbuf addresses; capacity is mask+1, a power of two */

@@ -176,6 +176,9 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 	if extra != "" {
 		devargs += "," + extra
 	}
+	if err := inOtherMemory(devargs); err != nil {
+		return nil, err
+	}
 
 	// One transmit queue may be backed by several hardware send queues; see
 	// TxQueue. On a Mellanox PMD the ceiling that matters at high rate is per
@@ -466,13 +469,17 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 		return nil, d.setupError(err)
 	}
 	pmd := eal.Queue{Port: d.port, Index: uint16(index)} // see newTxQueue
+	own := s.first * d.layout.Stride
+	supply, head, tail := s.pool.Supply.Raw()
 	q, err := queue.NewRx(queue.Config{
 		Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 		PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.rxDepth,
 		Supply: s.pool.Supply, Returned: s.pool.Returned, SupplyResets: true,
 		PMD: pmd,
 		Receiver: burst.NewRx(uint16(pmd.Port), pmd.Index, d.region.VA,
-			len(d.region.Bytes), d.layout),
+			own, s.frames*d.layout.Stride, d.layout),
+		Into: burst.NewRxInto(uint16(pmd.Port), pmd.Index, d.region.VA+uint64(own),
+			s.frames*d.layout.Stride, d.layout, supply, head, tail),
 	})
 	if err != nil {
 		return nil, err

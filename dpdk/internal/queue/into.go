@@ -1,0 +1,155 @@
+package queue
+
+import (
+	"fmt"
+
+	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/count"
+	"github.com/atoonk/packetio/internal/batch"
+)
+
+// ReceiveInto copies waiting packets into mem, as packetio.BatchReceiver describes,
+// except that it does not know of packets this queue has given out already. If the
+// caller keeps some, as after Poll, those come first, with CopyOut.
+//
+// In an ordinary batch the buffers never come here: C puts them back into the supply,
+// where they still count as the driver's.
+func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err error) {
+	if q.closed.Load() {
+		return 0, 0, packetio.ErrClosed
+	}
+	// In an ordinary batch there are no frames to give the driver, and C checks the entries.
+	// Otherwise they are checked before it gets any: with a bad one nothing happens.
+	if q.pool.Len() != 0 || q.cfg.Returned.Len() != 0 {
+		if err := batch.CheckInto(mem, into); err != nil {
+			return 0, 0, err
+		}
+		q.Refill()
+	}
+	if q.dead.Load() != nil || len(into) == 0 {
+		if err := batch.CheckInto(mem, into); err != nil {
+			return 0, 0, err
+		}
+		return 0, 0, q.Dead()
+	}
+	var r count.Into
+	if q.cfg.Into != nil {
+		r = q.cfg.Into.CopyBurst(mem, into, q.burst)
+	} else {
+		r = q.takeBurst(mem, into)
+	}
+	if r.Bad {
+		return 0, 0, batch.CheckInto(mem, into)
+	}
+	if r.Seen > 0 {
+		q.Stats.Filled.Add(uint64(r.Seen - r.Lost))
+	}
+	if r.Seen < r.Got || r.Lost > 0 {
+		q.copyRest(mem, into, &r)
+	}
+	if got := r.N + r.TooLong; got > 0 {
+		q.Stats.Packets.Add(uint64(got))
+		q.Stats.Bytes.Add(r.Bytes)
+		q.Stats.Batches.Add(1)
+		if r.TooLong > 0 {
+			q.Stats.TooLong.Add(uint64(r.TooLong))
+		}
+	}
+	return r.N, r.TooLong, q.Dead()
+}
+
+// takeBurst is what an IntoReceiver does, for a driver without one. It checks the entries
+// and takes packets from the driver, but copies none: they are left to copyRest.
+func (q *Rx) takeBurst(mem []byte, into []packetio.Desc) (r count.Into) {
+	if batch.CheckInto(mem, into) != nil {
+		return count.Into{Bad: true}
+	}
+	most := min(len(into), len(q.burst))
+	for r.Got < most {
+		want := min(most-r.Got, driverBurst)
+		k := q.cfg.PMD.RxBurst(q.burst[r.Got : r.Got+want])
+		if k < 0 || k > want {
+			break
+		}
+		if r.Got += k; k < want {
+			break
+		}
+	}
+	return r
+}
+
+// driverBurst is PIO_DRIVER_BURST.
+const driverBurst = 32
+
+// copyRest deals with the packets that C did not, in order, and gives their buffers
+// back to the driver.
+func (q *Rx) copyRest(mem []byte, into []packetio.Desc, r *count.Into) {
+	if r.Lost > 0 {
+		q.fail(fmt.Errorf("%w: the driver delivered %d more buffers than it was given",
+			packetio.ErrQueueFailed, r.Lost))
+	}
+	taken := 0
+	for _, va := range q.burst[r.Seen:r.Got] {
+		d, frames, ok := q.describe(va)
+		taken += frames
+		if !ok {
+			continue
+		}
+		r.Bytes += uint64(d.Len)
+		q.copyOne(mem, into, d, &r.N, &r.TooLong)
+		q.pool.Push(q.frameOf(d.Addr))
+	}
+	q.outstanding.Add(-int64(taken))
+	q.Refill()
+}
+
+func (q *Rx) notOurs(va uint64) {
+	q.Stats.Foreign.Add(1)
+	q.fail(fmt.Errorf("%w: the driver gave back address %#x, which is not one of this queue's buffers",
+		packetio.ErrQueueFailed, va))
+}
+
+// copyOne copies a packet to the entry that is next, or drops it.
+func (q *Rx) copyOne(mem []byte, into []packetio.Desc, d packetio.Desc, n, tooLong *int) {
+	to := &into[*n]
+	if d.Len > to.Len {
+		*tooLong++
+		return
+	}
+	copy(mem[to.Addr:][:d.Len], q.region[d.Addr:])
+	to.Len, to.Options = d.Len, d.Options
+	*n++
+}
+
+// CopyOut copies packets that Receive returned earlier into mem, gives their frames
+// back, and refills the supply. There are no more of them than entries, and the
+// entries have been checked. Receive has counted the packets.
+func (q *Rx) CopyOut(mem []byte, into, descs []packetio.Desc) (n, tooLong int) {
+	for _, d := range descs {
+		if !q.Owns(d.Addr) {
+			q.notOurs(q.cfg.RegionVA + d.Addr)
+			continue
+		}
+		q.copyOne(mem, into, d, &n, &tooLong)
+	}
+	if tooLong > 0 {
+		q.Stats.TooLong.Add(uint64(tooLong))
+	}
+	q.Recycle(descs)
+	q.Refill()
+	return n, tooLong
+}
+
+// Refill gives the driver every frame there is: those it returned unused, and the
+// free ones. While only ReceiveInto is used there are none.
+func (q *Rx) Refill() {
+	if q.closed.Load() {
+		return
+	}
+	if q.cfg.Returned.Len() != 0 {
+		q.DrainReturned()
+	}
+	if n := q.pool.Len(); n != 0 {
+		q.Fill(n)
+	}
+}

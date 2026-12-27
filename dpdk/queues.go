@@ -12,6 +12,7 @@ import (
 	"github.com/atoonk/packetio/dpdk/internal/eal"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
 	"github.com/atoonk/packetio/internal/affinity"
+	"github.com/atoonk/packetio/internal/batch"
 	"github.com/atoonk/packetio/internal/pool"
 )
 
@@ -523,6 +524,30 @@ func (q *RxQueue) Receive(max int) []packetio.Desc {
 // however many packets wait.
 const smallestBurst = 8
 
+// ReceiveInto copies waiting packets into the caller's memory, one for each entry
+// of into. It implements [packetio.BatchReceiver].
+func (q *RxQueue) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err error) {
+	if q.closed.Load() {
+		return 0, 0, packetio.ErrClosed
+	}
+	q.autoPin()
+	if len(q.stash) == 0 && len(into) >= smallestBurst {
+		return q.q.ReceiveInto(mem, into)
+	}
+	if err := batch.CheckInto(mem, into); err != nil {
+		return 0, 0, err
+	}
+	// The packets that were taken before come first, and there may be more of them
+	// than the caller wants now. As in Receive.
+	if len(q.stash) == 0 && len(into) > 0 {
+		q.stash = append(q.stash, q.q.ReceiveApart(smallestBurst)...)
+	}
+	k := min(len(into), len(q.stash))
+	n, tooLong = q.q.CopyOut(mem, into, q.stash[:k])
+	q.stash = q.stash[:copy(q.stash, q.stash[k:])]
+	return n, tooLong, q.q.Dead()
+}
+
 // Recycle returns received frames to the pool.
 func (q *RxQueue) Recycle(descs []packetio.Desc) { q.q.Recycle(descs) }
 
@@ -589,7 +614,12 @@ func (q *RxQueue) Stats() (packetio.RxStats, error) {
 			// counter named after only one of them sends the reader to the
 			// wrong place.
 			"bad_len": badLen,
+			// Buffers that are not this queue's, or whose packet is in other memory.
+			// The queue has failed.
 			"foreign": foreign,
+			// Packets ReceiveInto dropped because the caller's entry had no
+			// room for them. They are in Packets and Bytes.
+			"too_long": s.TooLong.Load(),
 			// Bulk gets the driver could not satisfy: the supply ran dry, and
 			// packets were dropped for want of a buffer.
 			"supply_empty":  q.pool.Empty(),
@@ -641,4 +671,5 @@ var (
 	_ packetio.TxQueue            = (*TxQueue)(nil)
 	_ packetio.RxQueue            = (*RxQueue)(nil)
 	_ packetio.OffloadTransmitter = (*TxQueue)(nil)
+	_ packetio.BatchReceiver      = (*RxQueue)(nil)
 )

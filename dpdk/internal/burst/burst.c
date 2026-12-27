@@ -14,6 +14,10 @@
 
 #include <string.h>
 
+#ifdef __x86_64__
+#include <emmintrin.h>
+#endif
+
 /* How far ahead mbufs are fetched. They were last written when the driver
  * freed them, a ring ago. */
 #define PIO_TX_AHEAD 4
@@ -148,6 +152,20 @@ uint32_t pio_tx_frames(const struct pio_tx *t, const uint64_t *frames, const uin
 	return sent;
 }
 
+/* What the NIC says about a received packet's checksums, as packetio's options. */
+static inline uint32_t pio_checksums(uint64_t flags)
+{
+	if ((flags & RTE_MBUF_F_RX_IP_CKSUM_MASK) != RTE_MBUF_F_RX_IP_CKSUM_GOOD)
+		return 0;
+	if ((flags & RTE_MBUF_F_RX_L4_CKSUM_MASK) != RTE_MBUF_F_RX_L4_CKSUM_GOOD)
+		return PIO_OPT_L3_CHECKSUM_OK;
+	return PIO_OPT_L3_CHECKSUM_OK | PIO_OPT_CHECKSUM_OK;
+}
+
+/* Set in an mbuf whose packet is not in the buffer behind it, but in other memory that
+ * the driver attached. mbuf.Elsewhere is the same in Go. */
+#define PIO_ELSEWHERE (RTE_MBUF_F_EXTERNAL | RTE_MBUF_F_INDIRECT)
+
 /* How far ahead a received mbuf is fetched. The driver has just written most of
  * them, so this matters only where it has not. */
 #define PIO_RX_AHEAD 4
@@ -157,8 +175,8 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
 {
 	const uint64_t stride = r->f.stride, inv = r->f.inv;
 	const uint64_t region = r->f.region, region_len = r->f.region_len;
-	const uint64_t mbuf0 = region + r->f.mbuf_off;
-	const uint64_t buf_off = r->f.buf_off, buf_len = r->f.buf_len;
+	const uint64_t mbuf_off = r->f.mbuf_off, buf_len = r->f.buf_len;
+	const uint64_t data = r->first + r->f.buf_off; /* of the first frame */
 	struct pio_desc *d = out;
 	uint32_t i, got, refused = 0;
 	uint64_t bytes = 0;
@@ -170,44 +188,166 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
 		got = 0; /* a driver that lies gets nothing recorded */
 
 	for (i = 0; i < got; i++) {
-		uint64_t off = mbufs[i] - region, frame, addr, within, flags;
-		const struct rte_mbuf *m;
+		uint64_t off = mbufs[i] - region, frame = pio_frame_of(off, stride, inv);
+		const struct rte_mbuf *m = (const struct rte_mbuf *)(uintptr_t)mbufs[i];
+		uint64_t addr, within, flags;
 		uint32_t len;
 
 		if (i + PIO_RX_AHEAD < got)
 			__builtin_prefetch((const void *)(uintptr_t)mbufs[i + PIO_RX_AHEAD]);
 
-		if (unlikely(off >= region_len)) { /* below the region it wraps */
+		/* The mbuf of one of this queue's frames and nothing else. Rounding
+		 * another address down would give that frame a second owner. */
+		if (unlikely(off >= region_len || off != frame + mbuf_off)) {
 			mbufs[refused++] = mbufs[i];
 			continue;
 		}
-		frame = pio_frame_of(off, stride, inv);
-		m = (const struct rte_mbuf *)(uintptr_t)(mbuf0 + frame);
 		within = m->data_off;
-		addr = frame + buf_off + within;
+		addr = data + frame + within;
 		len = m->data_len;
+		flags = m->ol_flags;
 		/* What queue.go's describe refuses, by the same arithmetic. */
-		if (unlikely(m->nb_segs != 1 || within >= buf_len ||
+		if (unlikely(m->nb_segs != 1 || (flags & PIO_ELSEWHERE) || within >= buf_len ||
 			     (uint64_t)len - 1 >= buf_len - within)) {
 			mbufs[refused++] = mbufs[i];
 			continue;
 		}
-		flags = m->ol_flags;
 		d->addr = addr;
 		d->len = len;
-		d->options = 0;
-		if ((flags & RTE_MBUF_F_RX_IP_CKSUM_MASK) == RTE_MBUF_F_RX_IP_CKSUM_GOOD) {
-			d->options = PIO_OPT_L3_CHECKSUM_OK;
-			if ((flags & RTE_MBUF_F_RX_L4_CKSUM_MASK) == RTE_MBUF_F_RX_L4_CKSUM_GOOD)
-				d->options |= PIO_OPT_CHECKSUM_OK;
-		}
+		d->options = pio_checksums(flags);
 		/* The caller reads the headers next. */
-		__builtin_prefetch((const void *)(uintptr_t)(region + addr));
+		__builtin_prefetch((const char *)(m + 1) + within);
 		bytes += len;
 		d++;
 	}
 	r->n = d - out;
 	r->refused = refused;
+	r->bytes = bytes;
+}
+
+/* The most that is asked of the driver at once. Vector receive functions give no
+ * more than this. */
+#define PIO_DRIVER_BURST 32
+
+/* Reads and writes exactly len bytes. Between 32 and 128 the moves overlap in the
+ * middle, which is cheaper than finding out how many are needed. */
+static inline void pio_copy(uint8_t *to, const uint8_t *from, uint32_t len)
+{
+#ifdef __x86_64__
+#define PIO_MOVE16(at) _mm_storeu_si128((__m128i *)(to + (at)), \
+					_mm_loadu_si128((const __m128i *)(from + (at))))
+	if (likely(len >= 32 && len <= 128)) {
+		if (len > 64) {
+			PIO_MOVE16(32);
+			PIO_MOVE16(48);
+			PIO_MOVE16(len - 64);
+			PIO_MOVE16(len - 48);
+		}
+		PIO_MOVE16(0);
+		PIO_MOVE16(16);
+		PIO_MOVE16(len - 32);
+		PIO_MOVE16(len - 16);
+		return;
+	}
+#endif
+	memcpy(to, from, len);
+}
+
+/* Puts buffers at the end of the supply and returns how many had no room. The
+ * driver may take from the other end on another thread, as virtio-user does when
+ * it reconnects, so the addresses have to be there before the index says so. */
+static inline uint32_t pio_supply_put(struct pio_rx_into *r, const uint64_t *mbufs, uint32_t n)
+{
+	uint64_t *buf = (uint64_t *)(uintptr_t)r->supply;
+	uint32_t *tail = (uint32_t *)(uintptr_t)r->tail;
+	const uint32_t size = r->mask + 1, end = *tail, at = end & r->mask;
+	const uint32_t used = end - __atomic_load_n((uint32_t *)(uintptr_t)r->head, __ATOMIC_ACQUIRE);
+	const uint32_t k = RTE_MIN(n, size - used), first = RTE_MIN(k, size - at);
+
+	memcpy(buf + at, mbufs, first * sizeof(*buf));
+	memcpy(buf, mbufs + first, (k - first) * sizeof(*buf));
+	__atomic_store_n(tail, end + k, __ATOMIC_RELEASE);
+	return n - k;
+}
+
+/* Whether any entry has no room or is not inside size bytes of memory. The differences
+ * below go under zero for a bad entry, and that sets the top bit. So they can be joined
+ * with | and tested once for the whole batch, without a branch for each entry. An address
+ * with the top bit set is bad too; without that, two wraps could make a small number. */
+static inline uint64_t pio_entries_bad(const struct pio_desc *d, uint64_t n, uint64_t size)
+{
+	uint64_t bad = 0, i;
+
+	for (i = 0; i < n; i++) {
+		uint64_t left = size - d[i].addr;
+
+		bad |= d[i].addr | left | (left - d[i].len) | ((uint64_t)d[i].len - 1);
+	}
+	return bad >> 63;
+}
+
+void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
+		 struct pio_desc *into, uint64_t entries, uint32_t max, uint64_t *mbufs)
+{
+	const uint64_t stride = r->f.stride, inv = r->f.inv;
+	const uint64_t region = r->f.region, region_len = r->f.region_len;
+	const uint64_t mbuf_off = r->f.mbuf_off, buf_len = r->f.buf_len;
+	struct pio_desc *d = into;
+	uint32_t got = 0, too_long = 0, i;
+	uint64_t bytes = 0;
+
+	r->bad = r->got = r->seen = r->n = r->too_long = r->lost = 0;
+	r->bytes = 0;
+	if (unlikely(pio_entries_bad(into, entries, mem_len))) {
+		r->bad = 1;
+		return;
+	}
+	while (got < max) {
+		uint32_t want = RTE_MIN(max - got, (uint32_t)PIO_DRIVER_BURST);
+		uint32_t k = rte_eth_rx_burst(r->port, r->queue, (struct rte_mbuf **)mbufs + got, want);
+
+		if (unlikely(k > want))
+			k = 0; /* a driver that lies gets nothing recorded */
+		for (i = 0; i < k; i++)
+			__builtin_prefetch((const char *)(uintptr_t)mbufs[got + i] +
+					   sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM);
+		got += k;
+		if (k < want)
+			break;
+	}
+	for (i = 0; i < got; i++) {
+		const struct rte_mbuf *m = (const struct rte_mbuf *)(uintptr_t)mbufs[i];
+		uint64_t off = mbufs[i] - region, rearm, flags;
+		uint32_t within, len;
+
+		/* The mbuf of one of this queue's frames and nothing else, because the
+		 * buffer goes back to the driver without anybody looking again. */
+		if (unlikely(off >= region_len || off != pio_frame_of(off, stride, inv) + mbuf_off))
+			break;
+		memcpy(&rearm, &m->rearm_data, sizeof(rearm)); /* data_off, refcnt, nb_segs, port */
+		within = (uint16_t)rearm;
+		len = m->data_len;
+		flags = m->ol_flags;
+		/* What queue.go's describe refuses. */
+		if (unlikely((uint16_t)(rearm >> 32) != 1 || (flags & PIO_ELSEWHERE) ||
+			     len == 0 || within + len > buf_len))
+			break;
+		bytes += len;
+		if (unlikely(len > d->len)) {
+			too_long++;
+			continue;
+		}
+		pio_copy(mem + d->addr, (const uint8_t *)(m + 1) + within, len);
+		d->len = len;
+		d->options = pio_checksums(flags);
+		d++;
+	}
+	if (i > 0)
+		r->lost = pio_supply_put(r, mbufs, i);
+	r->got = got;
+	r->seen = i;
+	r->n = d - into;
+	r->too_long = too_long;
 	r->bytes = bytes;
 }
 

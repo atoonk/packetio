@@ -29,25 +29,33 @@ static uint16_t fake_tx(void *q, struct rte_mbuf **pkts, uint16_t n)
 }
 
 static uint64_t given[UINT16_MAX];
-static uint32_t n_given;
+static uint32_t n_given, next_given, burst_max = UINT16_MAX, group = 1;
 
 static uint16_t fake_rx(void *q, struct rte_mbuf **pkts, uint16_t n)
 {
 	(void)q;
 	if (lie)
 		return n + 1;
-	if (n > n_given)
-		n = n_given;
-	memcpy(pkts, given, n * sizeof(*pkts));
-	n_given = 0;
+	if (n > burst_max)
+		n = burst_max;
+	if (n > n_given - next_given)
+		n = n_given - next_given;
+	n -= n % group;
+	memcpy(pkts, given + next_given, n * sizeof(*pkts));
+	next_given += n;
 	return n;
 }
 
 uint64_t *pio_fake_give(uint32_t n)
 {
 	n_given = n;
+	next_given = 0;
 	return given;
 }
+
+uint32_t pio_fake_left(void) { return n_given - next_given; }
+void pio_fake_group(uint32_t n) { group = n; }
+void pio_fake_burst_max(uint32_t n) { burst_max = n; }
 
 uint16_t pio_fake_rx_burst(uint64_t *mbufs, uint16_t n)
 {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/atoonk/packetio"
@@ -124,6 +125,36 @@ func safePCIAddr(addr string) bool {
 	}
 	return pciAddr.MatchString(addr)
 }
+
+// inOtherMemory is an error if the driver would deliver packets in other memory than the
+// buffers it was given. net_ring always does: it hands over the buffers of whoever sent.
+// Others attach memory of their own to the mbuf, and only if an argument says so: mprq_en
+// is mlx5's, rx_extmbuf_enable netvsc's and ext-buffer vhost's. A queue that meets such a
+// packet all the same fails.
+func inOtherMemory(devargs string) error {
+	if netRing.MatchString(devargs) {
+		return errors.New("dpdk: the net_ring driver delivers the sender's buffers instead of the ones it " +
+			"was given, which is not supported; net_memif and net_vhost with net_virtio_user connect programs")
+	}
+	for _, arg := range strings.FieldsFunc(devargs, func(r rune) bool { return strings.ContainsRune(",/()", r) }) {
+		key, value, given := strings.Cut(arg, "=")
+		if !given {
+			continue // part of a path
+		}
+		switch key {
+		case "mprq_en", "rx_extmbuf_enable", "ext-buffer":
+			if n, err := strconv.ParseInt(value, 0, 64); err != nil || n != 0 {
+				return fmt.Errorf("dpdk: the driver argument %s makes the driver deliver packets in other memory "+
+					"than the buffers it was given, which is not supported", arg)
+			}
+		}
+	}
+	return nil
+}
+
+// netRing matches the driver by either of its names, as the device or as one inside
+// another (bonding, failsafe), but not in a path.
+var netRing = regexp.MustCompile(`(^|(^|,)(slave=|member=|dev\())(vdev:)?(net|eth)_ring`)
 
 var pciAddr = regexp.MustCompile(`^([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$`)
 

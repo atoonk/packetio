@@ -53,6 +53,7 @@ const queueSize = 128
 const (
 	_ = -uint(unsafe.Sizeof(Tx{}) ^ queueSize)
 	_ = -uint(unsafe.Sizeof(Rx{}) ^ queueSize)
+	_ = -uint(unsafe.Sizeof(RxInto{}) ^ queueSize)
 )
 
 // framesOf is the size bytes of frames at region, laid out as l.
@@ -110,12 +111,14 @@ type Rx struct {
 	_ [queueSize - C.sizeof_struct_pio_rx]byte
 }
 
-// NewRx describes a hardware queue whose frames are in the size bytes at
-// region, laid out as l.
-func NewRx(port, index uint16, region uint64, size int, l mbuf.Layout) *Rx {
+// NewRx describes a hardware queue whose own frames, and nothing else, are the size
+// bytes that begin first bytes into the region, which is at address region. They are laid
+// out as l.
+func NewRx(port, index uint16, region uint64, first, size int, l mbuf.Layout) *Rx {
 	return &Rx{c: C.struct_pio_rx{
-		f:    framesOf(region, size, l),
-		port: C.uint16_t(port), queue: C.uint16_t(index),
+		f:     framesOf(region+uint64(first), size, l),
+		first: C.uint64_t(first),
+		port:  C.uint16_t(port), queue: C.uint16_t(index),
 	}}
 }
 
@@ -127,6 +130,43 @@ func (r *Rx) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, b
 	C.pio_rx_recv(&r.c, (*C.struct_pio_desc)(unsafe.Pointer(&out[0])),
 		C.uint32_t(len(out)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
 	return int(r.c.n), int(r.c.refused), uint64(r.c.bytes)
+}
+
+// RxInto receives into the caller's memory on one hardware queue, for one goroutine
+// at a time.
+type RxInto struct {
+	c C.struct_pio_rx_into
+	_ [queueSize - C.sizeof_struct_pio_rx_into]byte
+}
+
+// NewRxInto describes a hardware queue whose own frames, and nothing else, are in
+// the size bytes at region, laid out as l. The driver takes its buffers from the
+// ring made of supply, head and tail, which the caller keeps for as long as this is
+// used.
+func NewRxInto(port, index uint16, region uint64, size int, l mbuf.Layout, supply []uint64, head, tail *uint32) *RxInto {
+	return &RxInto{c: C.struct_pio_rx_into{
+		f:      framesOf(region, size, l),
+		supply: C.uint64_t(uintptr(unsafe.Pointer(&supply[0]))),
+		head:   C.uint64_t(uintptr(unsafe.Pointer(head))),
+		tail:   C.uint64_t(uintptr(unsafe.Pointer(tail))),
+		mask:   C.uint32_t(len(supply) - 1),
+		port:   C.uint16_t(port), queue: C.uint16_t(index),
+	}}
+}
+
+// CopyBurst implements queue.IntoReceiver.
+func (r *RxInto) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64) count.Into {
+	if len(into) == 0 || len(scratch) == 0 {
+		return count.Into{}
+	}
+	if len(mem) == 0 {
+		return count.Into{Bad: true}
+	}
+	C.pio_rx_copy(&r.c, (*C.uint8_t)(unsafe.Pointer(&mem[0])), C.uint64_t(len(mem)),
+		(*C.struct_pio_desc)(unsafe.Pointer(&into[0])), C.uint64_t(len(into)),
+		C.uint32_t(min(len(into), len(scratch))), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
+	return count.Into{Bad: r.c.bad != 0, Got: int(r.c.got), Seen: int(r.c.seen), N: int(r.c.n),
+		TooLong: int(r.c.too_long), Lost: int(r.c.lost), Bytes: uint64(r.c.bytes)}
 }
 
 // FrameOfDiffers is the first of so many frames, stride apart, whose start the C

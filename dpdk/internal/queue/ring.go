@@ -8,34 +8,38 @@
 // part written against a fake driver and tested without hardware.
 //
 // The driver appears as the PMD interface, and in production as a DescSender, a
-// FrameSender and a DescReceiver too, which do the work around a burst in C as
-// well. Each call is one cgo call per batch. In the tests the driver is a Go type that behaves like
-// a real poll-mode driver, including the awkward parts: taking a prefix of a
-// burst rather than all of it, freeing transmitted buffers only when it feels
-// like it, and pulling receive buffers out of a pool in all-or-nothing bulks.
+// FrameSender, a Copier, a DescReceiver and an IntoReceiver too, which do the work
+// around a burst in C as well. Each call is one cgo call per batch. In the tests the
+// driver is a Go type that behaves like a real poll-mode driver, including the awkward
+// parts: taking a prefix of a burst rather than all of it, freeing transmitted buffers
+// only when it feels like it, and pulling receive buffers out of a pool in
+// all-or-nothing bulks.
 package queue
 
-import "fmt"
+import (
+	"fmt"
+	"sync/atomic"
+)
 
 // Ring is one of the two arrays that stand between the PMD and this backend's
 // free list: the supply, which Go fills and the driver drains, and the
 // returned, which the driver fills and Go drains. Each holds mbuf addresses.
 //
-// It is deliberately not synchronised. In production each ring has exactly one
-// producer and one consumer, and both run on the queue's own goroutine: the
-// driver only ever touches a ring from inside a burst call that this goroutine
-// made, so the two never run at the same time. Atomics here would cost a locked
-// instruction per frame to order accesses that cannot race.
+// Each ring has exactly one producer and one consumer. They mostly take turns on the
+// queue's own thread, because a driver only touches a ring from inside a burst call.
+// But virtio-user refills a queue and frees what it held on another thread when it
+// reconnects, so the two may meet at any time.
 //
-// In the real backend the backing array is C memory the mempool ops write to,
-// viewed from Go as a slice, and so are the indices, which is why they are
-// pointers. Nothing in this type cares which it is.
+// Each index has exactly one writer: the queue moves the supply's tail and the returned
+// ring's head, in Go or in burst.c, and the driver moves the other two. The writer
+// publishes its index with an atomic store, once for a whole batch and after it is done
+// with the entries. The other side loads it, once as well, before it touches any. That
+// is what acquire and release are in shim.c and burst.c. Its own index a side may read
+// as it is.
 //
-// The indices are one word each because in production they live in C memory,
-// beside the array, where the mempool ops read and write them. Each index has
-// exactly one writer -- Go moves the supply's tail and the returned ring's
-// head, the driver moves the other two -- and both sides run on the queue's own
-// thread, so plain loads and stores are enough and no atomic is needed.
+// In the real backend the backing array is C memory the mempool ops write to, viewed
+// from Go as a slice, and so are the indices, which is why they are pointers. Nothing in
+// this type cares which it is.
 type Ring struct {
 	buf  []uint64
 	mask uint32
@@ -69,13 +73,17 @@ func NewRingOver(buf []uint64, head, tail *uint32) (*Ring, error) {
 	return &Ring{buf: buf, mask: uint32(len(buf) - 1), head: head, tail: tail}, nil
 }
 
-// Len is how many addresses are waiting, and Cap how many the ring holds.
-func (r *Ring) Len() int { return int(*r.tail - *r.head) }
+// Raw is the array and the indices, for the C side.
+func (r *Ring) Raw() (buf []uint64, head, tail *uint32) { return r.buf, r.head, r.tail }
+
+// Len is how many addresses are waiting. For the consumer they are there to be read.
+func (r *Ring) Len() int { return int(atomic.LoadUint32(r.tail) - atomic.LoadUint32(r.head)) }
 
 // Cap is how many addresses the ring can hold at once.
 func (r *Ring) Cap() int { return len(r.buf) }
 
-// Room is how many more addresses Push will accept.
+// Room is how many more addresses there is space for. For the producer it is free to be
+// written.
 func (r *Ring) Room() int { return len(r.buf) - r.Len() }
 
 // Push adds addresses and returns how many it took, always a prefix. A short
@@ -83,14 +91,10 @@ func (r *Ring) Room() int { return len(r.buf) - r.Len() }
 // a frame -- so the backend sizes it so that cannot happen and counts it if it
 // does.
 func (r *Ring) Push(addrs []uint64) int {
-	n := len(addrs)
-	if room := r.Room(); n > room {
-		n = room
-	}
-	for i := 0; i < n; i++ {
-		r.buf[*r.tail&r.mask] = addrs[i]
-		*r.tail++
-	}
+	n := min(len(addrs), r.Room())
+	a, b := r.back(n)
+	copy(b, addrs[copy(a, addrs):])
+	r.add(n)
 	return n
 }
 
@@ -100,42 +104,39 @@ func (r *Ring) PushOne(addr uint64) bool {
 		return false
 	}
 	r.buf[*r.tail&r.mask] = addr
-	*r.tail++
+	r.add(1)
 	return true
 }
 
 // Pop removes up to n addresses, appending them to dst, and returns the grown
 // slice. It allocates nothing when dst has the capacity.
 func (r *Ring) Pop(n int, dst []uint64) []uint64 {
-	if have := r.Len(); n > have {
-		n = have
-	}
-	for i := 0; i < n; i++ {
-		dst = append(dst, r.buf[*r.head&r.mask])
-		*r.head++
-	}
+	n = min(n, r.Len())
+	a, b := r.front(n)
+	dst = append(append(dst, a...), b...)
+	r.drop(n)
 	return dst
 }
 
-// front is up to n of the addresses at the front, which stay in the ring until
-// drop. It is fewer than there are where the ring wraps.
-func (r *Ring) front(n int) []uint64 {
-	at := int(*r.head & r.mask)
-	return r.buf[at:min(at+n, len(r.buf))]
+// front is the first n addresses, which are there according to Len and stay in the ring
+// until drop. b is what follows a where the ring wraps, and mostly empty.
+func (r *Ring) front(n int) (a, b []uint64) { return r.pieces(*r.head, n) }
+
+// drop removes the first n addresses, which nobody reads any more.
+func (r *Ring) drop(n int) { atomic.StoreUint32(r.head, *r.head+uint32(n)) }
+
+// back is the space for n more addresses, which is there according to Room, in two
+// pieces like front. They are in the ring from add on.
+func (r *Ring) back(n int) (a, b []uint64) { return r.pieces(*r.tail, n) }
+
+// add makes the n addresses that were written to back part of the ring.
+func (r *Ring) add(n int) { atomic.StoreUint32(r.tail, *r.tail+uint32(n)) }
+
+func (r *Ring) pieces(from uint32, n int) (a, b []uint64) {
+	at := int(from & r.mask)
+	k := min(n, len(r.buf)-at)
+	return r.buf[at : at+k], r.buf[:n-k]
 }
-
-// drop removes n addresses from the front.
-func (r *Ring) drop(n int) { *r.head += uint32(n) }
-
-// back is room for up to n addresses at the end, which count as there from add
-// on. It is fewer than there is room for where the ring wraps.
-func (r *Ring) back(n int) []uint64 {
-	at := int(*r.tail & r.mask)
-	return r.buf[at:min(at+n, len(r.buf))]
-}
-
-// add makes the first n of what back gave part of the ring.
-func (r *Ring) add(n int) { *r.tail += uint32(n) }
 
 // PopBulk removes exactly n addresses into dst, or none at all, and reports
 // whether it did.
@@ -149,9 +150,8 @@ func (r *Ring) PopBulk(dst []uint64, n int) bool {
 	if r.Len() < n {
 		return false
 	}
-	for i := 0; i < n; i++ {
-		dst[i] = r.buf[*r.head&r.mask]
-		*r.head++
-	}
+	a, b := r.front(n)
+	copy(dst[copy(dst, a):], b)
+	r.drop(n)
 	return true
 }

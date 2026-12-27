@@ -49,7 +49,18 @@ func Burst(mbufs []uint64) int {
 	return int(C.pio_fake_burst((*C.uint64_t)(unsafe.Pointer(&mbufs[0])), C.uint16_t(len(mbufs))))
 }
 
-// Give is what the next receive burst returns.
+// Left is how many of the mbufs from Give no burst has taken yet.
+func Left() int { return int(C.pio_fake_left()) }
+
+// BurstMax is the most a receive burst returns, however many are asked for.
+func BurstMax(n int) { C.pio_fake_burst_max(C.uint32_t(n)) }
+
+// Group makes receive bursts give packets in groups of n only, as vector drivers do:
+// nothing to whoever asks for less than a group.
+func Group(n int) { C.pio_fake_group(C.uint32_t(n)) }
+
+// Give is what the next receive bursts return, in this order. What bursts have
+// left of an earlier Give is gone.
 func Give(mbufs []uint64) {
 	p := C.pio_fake_give(C.uint32_t(len(mbufs)))
 	copy(unsafe.Slice((*uint64)(unsafe.Pointer(p)), len(mbufs)), mbufs)

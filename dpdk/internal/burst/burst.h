@@ -61,9 +61,12 @@ struct pio_tx_count {
 uint32_t pio_tx_frames(const struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
 		       uint64_t *mbufs, uint32_t n, struct pio_tx_count *c);
 
-/* pio_rx is one hardware receive queue, and what the last pio_rx_recv did. */
+/* pio_rx is one hardware receive queue, and what the last pio_rx_recv did. f covers the
+ * queue's own frames and no others, which start first bytes into the memory that
+ * descriptors count from. */
 struct pio_rx {
 	struct pio_frames f;
+	uint64_t first;
 	uint16_t port;
 	uint16_t queue;
 
@@ -77,11 +80,39 @@ struct pio_rx {
 #define PIO_OPT_L3_CHECKSUM_OK (1u << 2)
 
 /* pio_rx_recv takes one burst of up to max packets and writes a descriptor for
- * each. A packet that must be refused, or whose mbuf is not in the region, is
- * not touched: its mbuf's address goes to the front of mbufs, which is scratch
+ * each. A packet that must be refused, or that is not in the mbuf of one of the
+ * queue's own frames, is not touched: its mbuf's address goes to the front of mbufs, which is scratch
  * for max addresses. Neither array is kept. */
 void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
 		 uint64_t *mbufs);
+
+/* pio_rx_into is a hardware receive queue whose packets are copied out, and what
+ * the last pio_rx_copy did. f covers the queue's own frames and no others. */
+struct pio_rx_into {
+	struct pio_frames f;
+	uint64_t supply;     /* the ring the driver takes buffers from: the address */
+	uint64_t head;       /* of its array and of its indices */
+	uint64_t tail;
+	uint32_t mask;
+	uint16_t port;
+	uint16_t queue;
+
+	uint32_t bad;        /* an entry was no good, and nothing was done */
+	uint32_t got;        /* mbufs the driver gave, all in the scratch array */
+	uint32_t seen;       /* how many of them were dealt with; the rest is for Go */
+	uint32_t n;          /* packets copied */
+	uint32_t too_long;   /* packets dropped */
+	uint32_t lost;       /* buffers the supply had no room for */
+	uint64_t bytes;      /* in the packets, dropped ones too */
+};
+
+/* pio_rx_copy receives into the caller's memory: it checks all entries, takes up
+ * to max packets, at most one for each, copies them, and puts their buffers back
+ * at the end of the supply. It stops at the first packet that is anything but a
+ * good one in a buffer of this queue's own, and touches none from there on. mbufs
+ * is scratch for max addresses. No pointer is kept. */
+void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
+		 struct pio_desc *into, uint64_t entries, uint32_t max, uint64_t *mbufs);
 
 /* The start of the frame that off is in, as pool.Spacing works it out. With a
  * reciprocal of zero it is a mask. */

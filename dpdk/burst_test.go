@@ -58,6 +58,9 @@ func TestEveryQueueIsItsOwnHardwareQueue(t *testing.T) {
 		if !dpdk.HasC(q) {
 			t.Errorf("receive queue %d has no Receiver", i)
 		}
+		if into, receive, want := dpdk.OwnFrames(d, q); into != want || receive != want {
+			t.Errorf("receive queue %d: C takes buffers from %d and %d, the queue has %d", i, into, receive, want)
+		}
 		q.Fill(256)
 		n := 0
 		for tries := 0; n < 32*(1+i) && tries < 1000; tries++ {
@@ -68,6 +71,17 @@ func TestEveryQueueIsItsOwnHardwareQueue(t *testing.T) {
 		}
 		if n == 0 {
 			t.Errorf("receive queue %d received nothing", i)
+		}
+		mem, into := make([]byte, 64*2048), make([]packetio.Desc, 64)
+		for range 1 + i {
+			for k := range into {
+				into[k] = packetio.Desc{Addr: uint64(k) * 2048, Len: 2048}
+			}
+			got, _, err := q.ReceiveInto(mem, into)
+			if err != nil || got == 0 {
+				t.Errorf("receive queue %d: %d packets into memory, %v", i, got, err)
+			}
+			n += got
 		}
 		want[fmt.Sprintf("rx_q%d_packets", i)] = uint64(n)
 	}

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -36,7 +37,7 @@ func newRigC(t testing.TB, frames int) *rig {
 	}
 	r.resets = true
 	r.receiver = func(r *rig) DescReceiver {
-		return &fakeReceiver{burst.NewRx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l), r.pmd}
+		return &fakeReceiver{burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, len(r.region), r.l), r.pmd}
 	}
 	return r
 }
@@ -401,7 +402,11 @@ func (r *rig) wild(rnd *rand.Rand, frame int) uint64 {
 		off, length = room, 1
 	}
 	mbuf.PrepareTx(r.region, m, poolA, uint16(off), uint32(length))
-	mbuf.SetOlFlags(r.region, m, rnd.Uint64())
+	flags := rnd.Uint64()
+	if rnd.Intn(80) > 0 {
+		flags &^= mbuf.Elsewhere
+	}
+	mbuf.SetOlFlags(r.region, m, flags)
 	// What nobody here reads is anything at all: a check of one of these, made
 	// on one side only, has to show.
 	off16 := mbuf.Offsets()
@@ -418,6 +423,8 @@ func (r *rig) wild(rnd *rand.Rand, frame int) uint64 {
 		return r.regionVA + uint64(len(r.region)) + uint64(rnd.Intn(5000))
 	case 3:
 		return uint64(rnd.Intn(5000)) // reading there is a crash
+	case 4:
+		return va + 1 + uint64(rnd.Intn(r.l.Stride-1)) // inside the frame, or the next one, and no mbuf
 	}
 	return va
 }
@@ -436,7 +443,7 @@ func (p *listPMD) RxBurst(out []uint64) int {
 
 func TestReceiveInCDoesNotBelieveALyingDriver(t *testing.T) {
 	r := newRigC(t, 8)
-	rx := burst.NewRx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l)
+	rx := burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, len(r.region), r.l)
 	fakeport.Lie(true)
 	defer fakeport.Lie(false)
 	if n, refused, b := rx.RecvDescs(make([]packetio.Desc, 4), make([]uint64, 4)); n != 0 || refused != 0 || b != 0 {
@@ -456,7 +463,7 @@ func BenchmarkReceive(b *testing.B) {
 				r.receiver = nil
 				if inC {
 					r.receiver = func(r *rig) DescReceiver {
-						return burst.NewRx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l)
+						return burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, len(r.region), r.l)
 					}
 				}
 				q := r.rx(b, poolA, 0, frames, frames)
@@ -508,7 +515,7 @@ func TestReceiveInCEndsWithTheRegion(t *testing.T) {
 		mbuf.PrepareTx(r.region, r.l.MbufOffset(frame*r.l.Stride), poolA, 0, 60)
 	}
 	end := r.l.MbufOffset(3 * r.l.Stride) // the region stops where this mbuf starts
-	rx := burst.NewRx(fakeport.Port(), 0, r.regionVA, end, r.l)
+	rx := burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, end, r.l)
 	last, behind := r.regionVA+uint64(r.l.MbufOffset(2*r.l.Stride)), r.regionVA+uint64(end)
 	fakeport.Give([]uint64{last, behind})
 	out, scratch := make([]packetio.Desc, 4), make([]uint64, 4)
@@ -527,5 +534,41 @@ func TestFrameOfInC(t *testing.T) {
 				t.Errorf("%d apart: wrong in frame %d", stride, f)
 			}
 		}
+	}
+}
+
+// A driver that delivers more buffers than it was given must not have them written
+// over those that wait in the supply. The queue has failed then.
+func TestReceiveIntoWithAFullSupply(t *testing.T) {
+	r := newRigC(t, 12)
+	supply := make([]uint64, 8)
+	head := uint32(1<<32 - 3)
+	tail := head + 5
+	for i := range supply {
+		supply[i] = uint64(i) // 5, 6, 7, 0 and 1 are in use
+	}
+	rx := burst.NewRxInto(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, supply, &head, &tail)
+	vas := make([]uint64, 6)
+	for i := range vas {
+		m := r.l.MbufOffset(i * r.l.Stride)
+		mbuf.PrepareTx(r.region, m, poolA, 0, 60)
+		vas[i] = r.regionVA + uint64(m)
+	}
+	mem, into := make([]byte, 600), make([]packetio.Desc, 6)
+	for i := range into {
+		into[i] = packetio.Desc{Addr: uint64(i * 100), Len: 100}
+	}
+	fakeport.Give(vas)
+	got := rx.CopyBurst(mem, into, make([]uint64, 6))
+	if want := (count.Into{Got: 6, Seen: 6, N: 6, Lost: 3, Bytes: 360}); got != want {
+		t.Errorf("%+v, want %+v", got, want)
+	}
+	if want := []uint64{0, 1, vas[0], vas[1], vas[2], 5, 6, 7}; !slices.Equal(supply, want) || tail-head != 8 {
+		t.Errorf("the supply is %#x with %d in it, want %#x", supply, tail-head, want)
+	}
+	fakeport.Lie(true)
+	defer fakeport.Lie(false)
+	if got := rx.CopyBurst(mem, into, make([]uint64, 6)); got != (count.Into{}) {
+		t.Errorf("a driver that lies: %+v", got)
 	}
 }

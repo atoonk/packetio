@@ -74,12 +74,31 @@ func HardwareQueues(d *Device) (tx []*queue.Tx, rx []*queue.Rx) {
 	return tx, rx
 }
 
-// HasC reports whether a queue.Tx was given a Sender, or a queue.Rx a Receiver.
+// HasC reports whether a queue.Tx was given a Sender, or a queue.Rx both a Receiver and an
+// IntoReceiver.
 func HasC(q any) bool {
 	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
-	return !cfg.FieldByName("Sender").IsNil() || !cfg.FieldByName("Receiver").IsNil()
+	return !cfg.FieldByName("Sender").IsNil() || !cfg.FieldByName("Receiver").IsNil() && !cfg.FieldByName("Into").IsNil()
 }
 
 // BreakRx has the driver give back a buffer that is not from this device, after
 // which the queue is out of service. It takes effect at the next Fill.
 func BreakRx(q *RxQueue) { q.pool.Returned.PushOne(1) }
+
+// OwnFrames is the memory that the C halves of ReceiveInto and Receive take buffers
+// from, as an offset in the region and a length, and what a queue.Rx has.
+func OwnFrames(d *Device, q *queue.Rx) (into, receive, want [2]uint64) {
+	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
+	in := func(what string) reflect.Value { return cfg.FieldByName(what).Elem().Elem().FieldByName("c") }
+	own := func(c reflect.Value) [2]uint64 {
+		f := c.FieldByName("f")
+		return [2]uint64{f.FieldByName("region").Uint() - d.region.VA, f.FieldByName("region_len").Uint()}
+	}
+	stride := int64(d.layout.Stride)
+	want = [2]uint64{uint64(cfg.FieldByName("FirstFrame").Int() * stride), uint64(cfg.FieldByName("Frames").Int() * stride)}
+	receive = own(in("Receiver"))
+	if in("Receiver").FieldByName("first").Uint() != receive[0] {
+		receive[0] = ^uint64(0)
+	}
+	return own(in("Into")), receive, want
+}
