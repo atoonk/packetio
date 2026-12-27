@@ -38,6 +38,16 @@ struct pio_tx {
 	uint32_t valid;      /* descriptors before the first bad one */
 	uint32_t sent;       /* how many of those the driver took */
 	uint64_t bytes;      /* in the packets it took */
+
+	/* For pio_tx_copy: the ring the driver frees into, as the addresses of its
+	 * array and its indices, and the mbufs of the queue's own frames, of which the
+	 * first is at own and the last less than own_len behind it. */
+	uint64_t returned;
+	uint64_t head;
+	uint64_t tail;
+	uint64_t own;
+	uint64_t own_len;
+	uint32_t mask;
 };
 
 /* pio_tx_send checks each descriptor, writes its mbuf, and offers all of them to
@@ -61,13 +71,18 @@ struct pio_tx_count {
 uint32_t pio_tx_frames(const struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
 		       uint64_t *mbufs, uint32_t n, struct pio_tx_count *c);
 
-/* pio_tx_copy is pio_tx_frames for packets that are in mem: it copies the packet of
- * each entry into the frame of the same number, and stops at the first entry that is
- * not a whole packet inside mem that fits a frame. t->valid is how many there are
- * before that. */
+/* pio_tx_copy is pio_tx_frames for packets that are in mem: it copies each entry's packet
+ * into a frame, and stops at the first entry that is not a whole packet inside mem that
+ * fits a frame. t->valid is how many there are before that.
+ *
+ * For the first reuse packets it takes the frames that the driver has freed out of the
+ * ring, the oldest first. All that are in there must have been sent by this function or
+ * pio_tx_frames. If one of those frames is not the queue's own, nothing is done and
+ * t->valid is UINT32_MAX. For the others the frames are given. All n mbufs are in mbufs
+ * afterwards, for the caller to put away those that were not sent. */
 uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
-		     const struct pio_desc *from, const uint64_t *frames, uint32_t n,
-		     uint64_t *mbufs, struct pio_tx_count *c);
+		     const struct pio_desc *from, uint32_t reuse, const uint64_t *frames,
+		     uint32_t n, uint64_t *mbufs, struct pio_tx_count *c);
 
 /* pio_rx is one hardware receive queue, and what the last pio_rx_recv did. f covers the
  * queue's own frames and no others, which start first bytes into the memory that

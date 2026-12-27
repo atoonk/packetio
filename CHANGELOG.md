@@ -7,13 +7,16 @@
 `TransmitFrom` of `BatchTransmitter` sends a batch out of it. The caller owns no
 frames and has nothing to recycle or free. In this release dpdk queues have them.
 
-**dpdk: `ReceiveInto` copies in C.** One call into C takes the packets from the
-driver, copies them and hands the buffers back. Such a queue does not deliver a
+**dpdk: `ReceiveInto` copies in C.** For 8 entries or more, one call into C takes the
+packets from the driver, copies them and hands the buffers back. Such a queue does not deliver a
 packet that is outside its own frames; it fails, and `Err` says why.
 
-**dpdk: `TransmitFrom` copies and sends in one call into C.** It costs less than
+**dpdk: `TransmitFrom` copies and sends in one call into C.** Only when no frame has
+come back yet is the driver asked for some first, in another. It costs less than
 `SendFunc` at every batch size, because nothing is called for each packet. On a device
 opened with transmit checksum offload it is `SendFunc` underneath, and costs the same.
+As long as a queue is used for nothing but `TransmitFrom` and `SendFunc`, C also
+takes the frames the driver has freed directly.
 
 **dpdk: `SendFunc` offers the driver the whole batch.** It used to cut a batch to
 the room it knew of. Many drivers free finished packets only when they are given
@@ -26,7 +29,8 @@ depth: some of those frames are finished, and have not been taken back yet.
 
 **dpdk: a driver may use a queue's buffer rings from another thread on arm64 too.**
 virtio-user does so when it reconnects. The Go side of the rings relied on the order
-in which x86 makes stores visible.
+in which x86 makes stores visible. This was not run on arm64: a test runs the C side of
+the rings with ThreadSanitizer and the Go side with the race detector, on amd64.
 
 **dpdk: an address from the driver that is not exactly one of the buffers it was given
 ends the queue.** `Err` says which address it was. One inside a buffer used to be

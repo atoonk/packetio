@@ -443,6 +443,9 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 			TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver)}
 		tx := burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
 			len(d.region.Bytes), d.layout, s.pool.VA)
+		returned, head, tail := s.pool.Returned.Raw()
+		tx.Reuse(returned, head, tail, d.region.VA+uint64(d.layout.MbufOffset(s.first*d.layout.Stride)),
+			s.frames*d.layout.Stride)
 		q, err := queue.NewTx(queue.Config{
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,

@@ -495,6 +495,9 @@ func (r *rig) txOffload(t testing.TB, poolVA uint64, first, n, depth int, csum, 
 	}
 	framer, _ := sender.(FrameSender)
 	copier, _ := sender.(Copier)
+	if c, _ := copier.(interface{ reuse(first, frames int) }); c != nil {
+		c.reuse(first, n)
+	}
 	q, err := NewTx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,

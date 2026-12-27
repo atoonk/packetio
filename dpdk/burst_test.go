@@ -100,6 +100,37 @@ func TestEveryQueueIsItsOwnHardwareQueue(t *testing.T) {
 	}
 }
 
+// C knows which frames are each queue's own. If it had that wrong it would refuse them
+// all, and every packet would still go out, only slower.
+func TestEveryQueueUsesItsFreedFramesAgain(t *testing.T) {
+	needRoot(t)
+	d, err := open(t, dpdk.WithTxQueues(2), dpdk.WithRingsPerQueue(2), dpdk.WithRxQueues(3), dpdk.WithFrames(4099))
+	if err != nil {
+		t.Skipf("this device does not open with several queues: %v", err)
+	}
+	defer d.Close()
+	tx, _ := dpdk.HardwareQueues(d)
+	for i, q := range tx {
+		if inC, want := dpdk.OwnMbufs(d, q); inC != want {
+			t.Errorf("transmit queue %d: C takes mbufs from %d, the queue has %d", i, inC, want)
+		}
+		sent := 0
+		for range 1000 {
+			n, err := q.TransmitFrom(make([]byte, 60), []packetio.Desc{{Len: 60}, {Len: 60}, {Len: 60}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent += n
+		}
+		if done := q.Stats.Completed.Load(); sent == 0 || done == 0 || dpdk.Shared(q) {
+			t.Errorf("transmit queue %d sent %d, got %d back, and C refused them: %v", i, sent, done, dpdk.Shared(q))
+		}
+	}
+	if tx[0].Transmit(alloc(t, tx[0].Alloc(1), 1)); !dpdk.Shared(tx[0]) || dpdk.Shared(tx[1]) {
+		t.Error("Transmit has to end this, for its own ring alone")
+	}
+}
+
 // alloc is descs as packets of 60 bytes, and checks that there are n.
 func alloc(t *testing.T, descs []packetio.Desc, n int) []packetio.Desc {
 	t.Helper()

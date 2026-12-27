@@ -286,28 +286,29 @@ static inline uint64_t pio_entries_bad(const struct pio_desc *d, uint64_t n, uin
 	return bad >> 63;
 }
 
-uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
-		     const struct pio_desc *from, const uint64_t *frames, uint32_t n,
-		     uint64_t *mbufs, struct pio_tx_count *c)
+/* Copies packets from entries i to n into the frames of the mbufs with the same number,
+ * writes those mbufs, and adds the lengths to bytes. It returns where it stopped: at n, or
+ * at the first bad entry. reused says that the mbufs have just come back from the driver. */
+static inline uint32_t pio_copy_out(const struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
+				    const struct pio_desc *from, const uint64_t *mbufs,
+				    uint32_t i, uint32_t n, int reused, uint64_t *bytes)
 {
-	const uint64_t mbuf0 = t->f.region + t->f.mbuf_off;
 	const uint64_t room = t->f.buf_len - RTE_PKTMBUF_HEADROOM;
 	struct rte_mempool *pool = (struct rte_mempool *)(uintptr_t)t->pool;
 	const uint16_t word[4] = { RTE_PKTMBUF_HEADROOM, 1, 1, RTE_MBUF_PORT_INVALID };
-	uint64_t rearm, bytes = 0;
-	uint32_t i, sent = 0;
+	uint64_t rearm;
 
 	memcpy(&rearm, word, sizeof(rearm));
-	for (i = 0; i < n; i++) {
-		struct rte_mbuf *m = (struct rte_mbuf *)(uintptr_t)(mbuf0 + frames[i]);
+	for (; i < n; i++) {
+		struct rte_mbuf *m = (struct rte_mbuf *)(uintptr_t)mbufs[i];
 		const uint64_t addr = from[i].addr, len = from[i].len, left = mem_len - addr;
 
 		if (i + PIO_TX_AHEAD < n) {
-			const char *next = (const char *)(uintptr_t)
-				(mbuf0 + frames[i + PIO_TX_AHEAD]);
+			const char *next = (const char *)(uintptr_t)mbufs[i + PIO_TX_AHEAD];
 
 			__builtin_prefetch(next, 1);
-			__builtin_prefetch(next + offsetof(struct rte_mbuf, next), 1);
+			if (!reused)
+				__builtin_prefetch(next + offsetof(struct rte_mbuf, next), 1);
 			__builtin_prefetch(next + sizeof(*m) + RTE_PKTMBUF_HEADROOM, 1);
 		}
 		/* As in pio_entries_bad, and no longer than a frame, and whole. */
@@ -320,11 +321,62 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 		m->ol_flags = 0;
 		m->pkt_len = len;
 		m->data_len = (uint16_t)len;
-		m->next = NULL;
-		m->pool = pool;
-		mbufs[i] = (uint64_t)(uintptr_t)m;
-		bytes += len;
+		/* A driver frees an mbuf with no next one, and into the pool it names,
+		 * so one that has just come back here has both already. */
+		if (!reused) {
+			m->next = NULL;
+			m->pool = pool;
+		}
+		*bytes += len;
 	}
+	return i;
+}
+
+/* Takes the n oldest mbufs out of the returned ring, or none and returns false if they
+ * are not there or not all of this queue's own frames. The driver may add to the other
+ * end on another thread, as virtio-user does when it reconnects. */
+static inline int pio_returned_take(const struct pio_tx *t, uint64_t *mbufs, uint32_t n)
+{
+	const uint64_t *buf = (const uint64_t *)(uintptr_t)t->returned;
+	uint32_t *head = (uint32_t *)(uintptr_t)t->head;
+	const uint32_t start = *head, at = start & t->mask, first = RTE_MIN(n, t->mask + 1 - at);
+	const uint64_t own = t->own, own_len = t->own_len, stride = t->f.stride, inv = t->f.inv;
+	uint64_t bad = 0;
+	uint32_t i;
+
+	if (__atomic_load_n((uint32_t *)(uintptr_t)t->tail, __ATOMIC_ACQUIRE) - start < n)
+		return 0;
+	memcpy(mbufs, buf + at, first * sizeof(*buf));
+	memcpy(mbufs + first, buf, (n - first) * sizeof(*buf));
+	/* The check pool.PushAll makes: exactly an mbuf, however far apart they are. */
+	for (i = 0; i < n; i++) {
+		uint64_t off = mbufs[i] - own;
+
+		bad |= (off >= own_len) | (off ^ pio_frame_of(off, stride, inv));
+	}
+	if (unlikely(bad))
+		return 0;
+	__atomic_store_n(head, start + n, __ATOMIC_RELEASE);
+	return 1;
+}
+
+uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
+		     const struct pio_desc *from, uint32_t reuse, const uint64_t *frames, uint32_t n,
+		     uint64_t *mbufs, struct pio_tx_count *c)
+{
+	const uint64_t mbuf0 = t->f.region + t->f.mbuf_off;
+	uint64_t bytes = 0;
+	uint32_t i, sent = 0;
+
+	if (reuse > 0 && !pio_returned_take(t, mbufs, reuse)) {
+		t->valid = UINT32_MAX;
+		return 0;
+	}
+	for (i = reuse; i < n; i++)
+		mbufs[i] = mbuf0 + frames[i - reuse];
+	i = pio_copy_out(t, mem, mem_len, from, mbufs, 0, reuse, 1, &bytes);
+	if (i == reuse)
+		i = pio_copy_out(t, mem, mem_len, from, mbufs, i, n, 0, &bytes);
 	t->valid = i;
 	if (i > 0)
 		sent = rte_eth_tx_burst(t->port, t->queue, (struct rte_mbuf **)mbufs, i);
@@ -336,7 +388,8 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 	pio_count(&c->packets, sent);
 	pio_count(&c->bytes, bytes);
 	pio_count(&c->batches, sent > 0);
-	pio_count((uint64_t *)&c->in_flight, (uint64_t)sent);
+	pio_count(&c->completed, reuse);
+	pio_count((uint64_t *)&c->in_flight, (uint64_t)sent - reuse);
 	return sent;
 }
 

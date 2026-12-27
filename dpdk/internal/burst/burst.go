@@ -72,8 +72,10 @@ func framesOf(region uint64, size int, l mbuf.Layout) C.struct_pio_frames {
 // Tx sends descriptors on one hardware queue. It is used by one goroutine at a
 // time, like the queue it belongs to.
 type Tx struct {
-	c C.struct_pio_tx
+	// What is left of queueSize. It comes first because Go adds a word to a struct whose
+	// last field is empty, as this one is when nothing is left.
 	_ [queueSize - C.sizeof_struct_pio_tx]byte
+	c C.struct_pio_tx
 }
 
 // NewTx describes a hardware queue whose frames are in the size bytes at
@@ -106,16 +108,37 @@ func (t *Tx) SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *cou
 		(*C.struct_pio_tx_count)(unsafe.Pointer(c))))
 }
 
+// Reuse tells CopyFrames where the driver frees into, and which mbufs are the queue's
+// own: size bytes from first on, as far apart as the frames. The caller keeps the ring for
+// as long as this is used.
+func (t *Tx) Reuse(returned []uint64, head, tail *uint32, first uint64, size int) {
+	t.c.returned = C.uint64_t(uintptr(unsafe.Pointer(&returned[0])))
+	t.c.head = C.uint64_t(uintptr(unsafe.Pointer(head)))
+	t.c.tail = C.uint64_t(uintptr(unsafe.Pointer(tail)))
+	t.c.mask = C.uint32_t(len(returned) - 1)
+	t.c.own, t.c.own_len = C.uint64_t(first), C.uint64_t(size)
+}
+
 // CopyFrames implements queue.Copier.
-func (t *Tx) CopyFrames(mem []byte, from []packetio.Desc, frames, scratch []uint64, c *count.Tx) (valid, sent int) {
-	if len(frames) == 0 || len(from) < len(frames) || len(scratch) < len(frames) || len(mem) == 0 {
-		return 0, 0
+func (t *Tx) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, c *count.Tx) (valid, sent int, ok bool) {
+	n := reuse + len(frames)
+	if n == 0 {
+		return 0, 0, true
 	}
-	n := C.pio_tx_copy(&t.c, (*C.uint8_t)(unsafe.Pointer(&mem[0])), C.uint64_t(len(mem)),
-		(*C.struct_pio_desc)(unsafe.Pointer(&from[0])), (*C.uint64_t)(unsafe.Pointer(&frames[0])),
-		C.uint32_t(len(frames)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])),
-		(*C.struct_pio_tx_count)(unsafe.Pointer(c)))
-	return int(t.c.valid), int(n)
+	if reuse > 0 && t.c.returned == 0 {
+		return 0, 0, false // Reuse was not called
+	}
+	// Whatever is wrong with mem or from, C has to run: the caller looks for all frames
+	// in scratch afterwards. It touches no memory that an entry is not inside of.
+	_, _ = from[n-1], scratch[n-1]
+	sent = int(C.pio_tx_copy(&t.c, (*C.uint8_t)(unsafe.Pointer(unsafe.SliceData(mem))), C.uint64_t(len(mem)),
+		(*C.struct_pio_desc)(unsafe.Pointer(&from[0])), C.uint32_t(reuse),
+		(*C.uint64_t)(unsafe.Pointer(unsafe.SliceData(frames))), C.uint32_t(n),
+		(*C.uint64_t)(unsafe.Pointer(&scratch[0])), (*C.struct_pio_tx_count)(unsafe.Pointer(c))))
+	if t.c.valid == C.UINT32_MAX {
+		return 0, 0, false
+	}
+	return int(t.c.valid), sent, true
 }
 
 // Rx receives descriptors on one hardware queue, for one goroutine at a time.

@@ -74,11 +74,24 @@ func HardwareQueues(d *Device) (tx []*queue.Tx, rx []*queue.Rx) {
 	return tx, rx
 }
 
-// HasC reports whether a queue.Tx was given a Sender and a Copier, or a queue.Rx both a Receiver and an
-// IntoReceiver.
+// HasC reports whether a queue.Tx was given a Sender and a Copier, or a queue.Rx both a
+// Receiver and an IntoReceiver.
 func HasC(q any) bool {
 	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
 	return !cfg.FieldByName("Sender").IsNil() && !cfg.FieldByName("Copier").IsNil() || !cfg.FieldByName("Receiver").IsNil() && !cfg.FieldByName("Into").IsNil()
+}
+
+// Shared reports whether a queue.Tx no longer lets C take the frames the driver frees.
+func Shared(q *queue.Tx) bool { return reflect.ValueOf(q).Elem().FieldByName("shared").Bool() }
+
+// OwnMbufs is where C believes the mbufs of a queue.Tx to be, as an offset in the region
+// and a length, and what the queue has.
+func OwnMbufs(d *Device, q *queue.Tx) (inC, want [2]uint64) {
+	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
+	c := cfg.FieldByName("Copier").Elem().Elem().FieldByName("c")
+	stride := int(d.layout.Stride)
+	return [2]uint64{c.FieldByName("own").Uint() - d.region.VA, c.FieldByName("own_len").Uint()},
+		[2]uint64{uint64(d.layout.MbufOffset(int(cfg.FieldByName("FirstFrame").Int()) * stride)), uint64(int(cfg.FieldByName("Frames").Int()) * stride)}
 }
 
 // BreakRx has the driver give back a buffer that is not from this device, after

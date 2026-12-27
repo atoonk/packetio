@@ -26,7 +26,7 @@ func TestTransmitFromInCMatchesGo(t *testing.T) {
 	rnd.Read(mem)
 	most := newRig(t, 1).l.MaxPacket()
 	seen := map[string]int{}
-	copiedInC = 0
+	copiedInC, reusedInC = 0, 0
 	for round := range 3000 {
 		rigs := []*rig{newRigSeeded(t, newRig, frames, int64(round)), newRigSeeded(t, newRigC, frames, int64(round))}
 		var qs []*Tx
@@ -75,6 +75,9 @@ func TestTransmitFromInCMatchesGo(t *testing.T) {
 				t.Fatalf("round %d, step %d:\nGo %sC  %s", round, step, got[0], got[1])
 			}
 		}
+	}
+	if reusedInC < 100000 {
+		t.Errorf("only %d frames were used again", reusedInC)
 	}
 	for _, what := range []string{"an error", "a short send", "a full batch", "a bad entry on a full ring"} {
 		if seen[what] < 100 || copiedInC < 10000 {
@@ -182,7 +185,7 @@ func TestCopyFramesWritesWhatPrepareTxDoes(t *testing.T) {
 	}
 	var s TxStats
 	s.InFlight.Store(5)
-	if valid, sent := c.CopyFrames(mem, from, starts, make([]uint64, n), &s.Tx); valid != n || sent != n {
+	if valid, sent, _ := c.CopyFrames(mem, from, 0, starts, make([]uint64, n), &s.Tx); valid != n || sent != n {
 		t.Fatalf("%d good, %d sent", valid, sent)
 	}
 	if !bytes.Equal(a.region, b.region) {
@@ -193,7 +196,7 @@ func TestCopyFramesWritesWhatPrepareTxDoes(t *testing.T) {
 	}
 	fakeport.Lie(true)
 	defer fakeport.Lie(false)
-	if valid, sent := c.CopyFrames(mem, from, starts, make([]uint64, n), &s.Tx); valid != n || sent != 0 || s.Packets.Load() != n || s.InFlight.Load() != 5+n {
+	if valid, sent, _ := c.CopyFrames(mem, from, 0, starts, make([]uint64, n), &s.Tx); valid != n || sent != 0 || s.Packets.Load() != n || s.InFlight.Load() != 5+n {
 		t.Errorf("believed a driver that took more than it was given: %d, %d", valid, sent)
 	}
 }
@@ -325,6 +328,16 @@ func TestTransmitFromInsideSendFuncKeepsItsArrays(t *testing.T) {
 	}
 	if allocs[1] > allocs[0]+1 { // its slices grow now and then
 		t.Errorf("%.0f allocations, and %.0f inside SendFunc", allocs[0], allocs[1])
+	}
+}
+
+// Before anything of a batch is touched: Reuse says where the freed frames are.
+func TestCopyFramesWithoutReuse(t *testing.T) {
+	r := newRigC(t, 4)
+	c := burst.NewTx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, poolA)
+	var s TxStats
+	if valid, sent, ok := c.CopyFrames(make([]byte, 60), some(2), 1, []uint64{0}, make([]uint64, 2), &s.Tx); ok || valid != 0 || sent != 0 {
+		t.Errorf("%d, %d, %v; want it refused", valid, sent, ok)
 	}
 }
 
@@ -556,14 +569,18 @@ func TestTransmitFromWithoutFrames(t *testing.T) {
 func TestTransmitFromDoesNotAllocate(t *testing.T) {
 	q, _, _ := benchQueue(t, true, 32)
 	q.cfg.PMD.(goBurst).returned[poolA] = q.cfg.Returned
+	buf, head, tail := q.cfg.Returned.Raw()
+	q.cfg.Copier.(interface {
+		Reuse([]uint64, *uint32, *uint32, uint64, int)
+	}).Reuse(buf, head, tail, q.mbufVA+uint64(q.cfg.FirstFrame*q.l.Stride), q.cfg.Frames*q.l.Stride)
 	mem, from := make([]byte, 60), some(32)
 	if n := testing.AllocsPerRun(1000, func() {
 		if k, _ := q.TransmitFrom(mem, from); k != 32 {
 			t.Fatal(k)
 		}
 		giveBack(q, 32)
-	}); n != 0 {
-		t.Errorf("%v allocations a batch", n)
+	}); n != 0 || q.shared {
+		t.Errorf("%v allocations a batch, and C refused the frames: %v", n, q.shared)
 	}
 }
 

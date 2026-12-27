@@ -36,8 +36,31 @@ func (t *Tx) room() uint64 { return t.bufLen - uint64(t.l.Headroom) }
 
 // copyFrames is TransmitFrom in C. No code of the caller's runs in between, so what is
 // true when the frames are taken still is when they are sent.
+//
+// As long as nobody but SendFunc and TransmitFrom has sent anything here, all that the
+// driver frees is this queue's own, and C may take it from the ring as it is.
 func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
-	t.Complete(t.NumInFlight())
+	freed := 0
+	if t.shared {
+		t.Complete(t.NumInFlight())
+	} else {
+		freed = t.ready(t.NumInFlight()) // counted when it is known whose frames they are
+	}
+	room, free := t.roomToBuild(freed), freed+t.pool.Len()
+	n := min(len(from), room, free)
+	reuse := min(n, freed)
+	t.Complete(freed - reuse)
+	switch {
+	case t.dead.Load() != nil:
+		t.Complete(reuse)
+		return 0
+	case room == 0:
+		t.Stats.RingFull.Add(1)
+		return 0
+	case free == 0:
+		t.Stats.PoolEmpty.Add(1)
+		return 0
+	}
 	work := t.work
 	if work == nil { // inside the callback of SendFunc, whose batch is in it
 		if t.inner == nil {
@@ -45,19 +68,27 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 		}
 		work = t.inner
 	}
-	frames := t.takeFrames(len(from), work.frames[:0])
-	if len(frames) == 0 {
+	frames := work.frames[:0]
+	if reuse < n {
+		frames = t.pool.PopOwn(n-reuse, frames)
+	}
+	valid, sent, ok := t.cfg.Copier.CopyFrames(mem, from, reuse, frames, work.mbufs, &t.Stats.Tx)
+	if !ok {
+		// The driver has freed something else, and Complete ends the queue for that.
+		for _, frame := range frames {
+			t.pool.Push(frame)
+		}
+		t.Complete(reuse)
 		return 0
 	}
-	valid, sent := t.cfg.Copier.CopyFrames(mem, from, frames, work.mbufs, &t.Stats.Tx)
 	if valid > 0 {
 		t.took(sent, valid)
 		if sent == 0 {
 			t.Stats.RingFull.Add(1)
 		}
 	}
-	for _, frame := range frames[sent:] {
-		t.pool.Push(frame)
+	for _, va := range work.mbufs[sent:n] {
+		t.pool.Push(va - t.mbufVA)
 	}
 	return sent
 }

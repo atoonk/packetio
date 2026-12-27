@@ -4,6 +4,7 @@ package queue
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand"
 	"slices"
@@ -34,7 +35,7 @@ func newRigC(t testing.TB, frames int) *rig {
 	t.Helper()
 	r := newRigAt(t, frames, func(b []byte) uint64 { return uint64(uintptr(unsafe.Pointer(&b[0]))) })
 	r.sender = func(r *rig, poolVA uint64) DescSender {
-		return &fakeSender{burst.NewTx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, poolVA), r.pmd}
+		return &fakeSender{burst.NewTx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, poolVA), r.pmd, r.pmd.returned[poolVA]}
 	}
 	r.resets = true
 	r.receiver = func(r *rig) DescReceiver {
@@ -57,8 +58,15 @@ func (s *fakeReceiver) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refu
 
 // fakeSender passes on to the fake driver what reached the pretend port.
 type fakeSender struct {
-	c   *burst.Tx
-	pmd *fakePMD
+	c        *burst.Tx
+	pmd      *fakePMD
+	returned *Ring
+}
+
+func (s *fakeSender) reuse(first, frames int) {
+	buf, head, tail := s.returned.Raw()
+	l := s.pmd.l
+	s.c.Reuse(buf, head, tail, s.pmd.regionVA+uint64(l.MbufOffset(first*l.Stride)), frames*l.Stride)
 }
 
 // Batches C was given, so that a test can tell that it was.
@@ -84,15 +92,30 @@ func (s *fakeSender) SendFrames(frames []uint64, lens []uint32, scratch []uint64
 // Batches of TransmitFrom that C was given.
 var copiedInC int
 
-func (s *fakeSender) CopyFrames(mem []byte, from []packetio.Desc, frames, scratch []uint64, c *count.Tx) (valid, sent int) {
+// Packets of those for which C took a frame from the returned ring.
+var reusedInC int
+
+func (s *fakeSender) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, c *count.Tx) (valid, sent int, ok bool) {
 	copiedInC++
-	good := 0
-	for good < len(frames) && batch.CheckFrom(mem, good, from[good], uint64(s.pmd.l.MaxPacket())) == nil {
+	good, n := 0, reuse+len(frames)
+	for good < n && batch.CheckFrom(mem, good, from[good], uint64(s.pmd.l.MaxPacket())) == nil {
 		good++
 	}
+	front := slices.Clone(s.returned.peek()[:reuse])
+	was := s.returned.Len()
 	s.ready(good)
-	valid, sent = s.c.CopyFrames(mem, from, frames, scratch, c)
+	valid, sent, ok = s.c.CopyFrames(mem, from, reuse, frames, scratch, c)
 	offered, taken := fakeport.Took()
+	if !ok {
+		if s.returned.Len() != was || len(offered) != 0 {
+			s.pmd.fault = errors.New("C refused the returned frames, and has done something")
+		}
+		return valid, sent, ok
+	}
+	reusedInC += reuse
+	if !slices.Equal(front, scratch[:reuse]) || s.returned.Len() != was-reuse {
+		s.pmd.fault = fmt.Errorf("C took %x and left %d; the oldest were %x of %d", scratch[:reuse], s.returned.Len(), front, was)
+	}
 	if len(offered) != good || valid != good {
 		s.pmd.fault = fmt.Errorf("%d entries were good, C found %d, and the driver was offered %d", good, valid, len(offered))
 	}
@@ -101,7 +124,7 @@ func (s *fakeSender) CopyFrames(mem []byte, from []packetio.Desc, frames, scratc
 			s.pmd.fault = fmt.Errorf("the driver took %d, and the queue was told %d", taken, sent)
 		}
 	}
-	return valid, sent
+	return valid, sent, ok
 }
 
 // ready has the pretend port take as many of n packets as the fake driver will.

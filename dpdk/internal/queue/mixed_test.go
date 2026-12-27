@@ -49,7 +49,7 @@ func testMixed(t *testing.T, build func(testing.TB, int) *rig) {
 		"SendFunc frames Reclaim kept": total.kept, "frames that went out by another ring": total.crossed,
 		"frames that waited": total.waited, "frames copied by TransmitFrom": total.copied,
 		"packets copied out of another queue's frames": total.borrowed, "bad entries": total.bad, "bad entries behind a short send": total.badLater,
-		"calls inside a callback": total.nested, "copies sent inside a callback": total.copiedInside, "full rings": total.asked, "frames beyond the depth": total.extra,
+		"calls inside a callback": total.nested, "copies sent inside a callback": total.copiedInside, "full rings": total.asked, "copies by a queue that never transmitted": total.private, "frames beyond the depth": total.extra,
 	} {
 		if n == 0 {
 			t.Errorf("the runs reached no %s", what)
@@ -59,7 +59,7 @@ func testMixed(t *testing.T, build func(testing.TB, int) *rig) {
 
 type mixedTally struct {
 	forwarded, generated, allocated, short, held, pressed, kept, crossed, waited, asked, extra int
-	copied, borrowed, bad, badLater, nested, copiedInside                                      int
+	copied, borrowed, bad, badLater, nested, copiedInside, private                             int
 }
 
 // How a frame that is out was sent.
@@ -87,7 +87,8 @@ type mixedWorld struct {
 	caller  map[uint64]packetio.Desc
 	waited  []int // by frame: calls of Reclaim since it was finished
 	lent    map[any]lent
-	pressed bool // ask Reclaim for little, and often
+	private *logical // nothing goes through Transmit here
+	pressed bool     // ask Reclaim for little, and often
 	op      string
 	n       *mixedTally
 
@@ -130,6 +131,9 @@ func runMixed(t *testing.T, seed int64, rings int, n *mixedTally, build func(tes
 		return ring
 	})
 	w.pressed = seed%2 == 0
+	if seed%3 != 0 {
+		w.private = w.tx[0]
+	}
 
 	ops := []struct {
 		name string
@@ -146,6 +150,9 @@ func runMixed(t *testing.T, seed int64, rings int, n *mixedTally, build func(tes
 		}},
 	}
 	for i := 0; i < 600; i++ {
+		if i == 400 && seed%3 == 1 {
+			w.private = nil // from here on it does
+		}
 		o := ops[rnd.Intn(len(ops))]
 		w.op = fmt.Sprintf("step %d, %s", i, o.name)
 		o.do(w.tx[rnd.Intn(2)])
@@ -269,6 +276,9 @@ func (w *mixedWorld) some() (ds []packetio.Desc) {
 // send transmits what the caller has: received frames, allocated ones, or both.
 // What is not taken stays the caller's, and may go to another ring next.
 func (w *mixedWorld) send(q *logical) {
+	if q == w.private {
+		q = w.tx[1]
+	}
 	ds := w.some()
 	for i := range ds {
 		// An allocated frame may be sent by the queue it is from, a received one
@@ -447,6 +457,9 @@ func (w *mixedWorld) transmitFrom(q *logical) {
 	}
 	q.took(t, n, total)
 	w.n.copied += n
+	if q == w.private {
+		w.n.private += n
+	}
 	if borrowed {
 		w.n.borrowed += n
 	}
