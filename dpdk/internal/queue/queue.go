@@ -856,7 +856,7 @@ func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, erro
 		return t.sendFuncDescs(count, build)
 	}
 	// Counted before build runs, which may ask how much room there is.
-	t.Complete(count + t.NumInFlight())
+	t.Complete(t.NumInFlight())
 
 	// Taken out while build runs, which may use the queue for something else,
 	// or even send with it.
@@ -939,8 +939,12 @@ func (t *Tx) takeFrames(count int, dst []uint64) []uint64 {
 
 // sendFuncDescs is SendFunc by way of descriptors.
 func (t *Tx) sendFuncDescs(count int, build func(i int, frame []byte) int) (int, error) {
-	t.Complete(count + t.NumInFlight())
-	descs := t.AllocOwn(count)
+	t.Complete(t.NumInFlight())
+	// Taken out while build runs, as in SendFunc.
+	own := t.own
+	t.own = nil
+	descs := t.alloc(count, (*pool.Frames).PopOwn, &own)
+	defer func() { t.own = own }()
 	built := 0
 	for i := range descs {
 		end := t.frameOf(descs[i].Addr) + t.bufStart + t.bufLen

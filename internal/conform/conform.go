@@ -14,6 +14,7 @@ package conform
 
 import (
 	"errors"
+	"math"
 	"os"
 	"slices"
 	"testing"
@@ -81,6 +82,7 @@ func Run(t *testing.T, open OpenFunc) {
 	t.Run("SendFuncBadLengthAbandonsTheBatch", func(t *testing.T) { sendFuncBadLength(t, open) })
 	t.Run("SendFuncZeroLengthStops", func(t *testing.T) { sendFuncZero(t, open) })
 	t.Run("SendFuncLeavesAllocsSliceAlone", func(t *testing.T) { sendFuncBesideAlloc(t, open) })
+	t.Run("AnyCountIsAccepted", func(t *testing.T) { anyCount(t, open) })
 	t.Run("ForeignDescriptorIsRefused", func(t *testing.T) { foreignDesc(t, open) })
 	t.Run("TransmitRefusesADescriptorOutsideAFrame", func(t *testing.T) { transmitBadDesc(t, open) })
 	t.Run("TransmitTakesAPrefix", func(t *testing.T) { transmitPrefix(t, open) })
@@ -304,6 +306,67 @@ func settle(q packetio.TxQueue) int {
 		time.Sleep(time.Millisecond)
 	}
 	return q.NumFreeFrames() + q.NumInFlight()
+}
+
+// Every method that takes a number of packets takes any, and means as many as there
+// are by a large one. Above all SendFunc: it goes on sending, call after call.
+func anyCount(t *testing.T, open OpenFunc) {
+	d := device(t, open)
+	q := d.TxQueue(0)
+	before := q.NumFreeFrames()
+	for _, n := range []int{-1, math.MinInt, math.MaxInt} {
+		if got := q.Alloc(n); n < 0 && len(got) != 0 {
+			t.Errorf("Alloc(%d) gave %d frames", n, len(got))
+		} else {
+			q.Free(got)
+		}
+		if n < 0 && (q.Complete(n) != 0 || len(q.Reclaim(n, nil)) != 0) {
+			t.Errorf("Complete or Reclaim of %d did something", n)
+		}
+		if got, err := q.SendFunc(n, func(int, []byte) int { return 0 }); got != 0 || err != nil {
+			t.Errorf("SendFunc(%d) sent %d packets of nothing, %v", n, got, err)
+		}
+	}
+	if d.NumRxQueues() > 0 {
+		rx := d.RxQueue(0)
+		for _, n := range []int{-1, math.MinInt, math.MaxInt} {
+			if got := rx.Fill(n); got < 0 || n < 0 && got != 0 {
+				t.Errorf("Fill(%d) posted %d", n, got)
+			}
+			got := rx.Receive(n)
+			if n < 0 && len(got) != 0 {
+				t.Errorf("Receive(%d) gave %d packets", n, len(got))
+			}
+			rx.Recycle(got)
+		}
+	}
+	build := func(_ int, b []byte) int {
+		clear(b[:60])
+		b[0], b[12], b[13] = 2, 0x88, 0xb5
+		return 60
+	}
+	sent, last := 0, time.Now()
+	for calls := 0; calls < 50; {
+		n, err := q.SendFunc(math.MaxInt, build)
+		if err != nil {
+			t.Fatalf("SendFunc: %v", err)
+		}
+		if sent += n; n > 0 {
+			calls, last = calls+1, time.Now()
+			continue
+		}
+		if time.Since(last) < 500*time.Millisecond {
+			continue
+		}
+		// It may be that nothing leaves this device at all.
+		if q.Complete(math.MaxInt) > 0 {
+			t.Fatalf("SendFunc stopped after %d packets, with finished ones waiting", sent)
+		}
+		break
+	}
+	if got := settle(q); got != before {
+		t.Errorf("frames unaccounted for: %d free plus in flight, want %d", got, before)
+	}
 }
 
 func foreignDesc(t *testing.T, open OpenFunc) {

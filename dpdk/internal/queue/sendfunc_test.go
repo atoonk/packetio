@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"testing"
 
@@ -285,6 +286,64 @@ func TestSendFuncAsksForChecksums(t *testing.T) {
 	n, _ := q.SendFunc(1, func(_ int, b []byte) int { return copy(b, pkt) })
 	if n != 1 || mbuf.OlFlags(r.region, int(r.pmd.holding[0]-r.regionVA)) == 0 {
 		t.Errorf("%d sent without asking for checksums", n)
+	}
+}
+
+// A callback that sends with the same queue, also where the device computes
+// checksums and the packets go by way of descriptors.
+func TestSendFuncInsideSendFunc(t *testing.T) {
+	for _, csum := range []bool{false, true} {
+		r := newRigC(t, 16)
+		r.pmd.watch = true
+		q := r.txOffload(t, poolA, 0, 16, 16, csum, false)
+		send := func(tag byte, also func(i int)) int {
+			n, err := q.SendFunc(4, func(i int, b []byte) int {
+				clear(b[:60])
+				b[0] = tag + byte(i)
+				also(i)
+				return 60
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			return n
+		}
+		inner := 0
+		n := send(0, func(i int) {
+			if i == 1 {
+				inner = send(100, func(int) {})
+			}
+		})
+		var tags []byte
+		for _, p := range r.pmd.sentBytes {
+			tags = append(tags, p[0])
+		}
+		if n != 4 || inner != 4 || !bytes.Equal(tags, []byte{100, 101, 102, 103, 0, 1, 2, 3}) {
+			t.Errorf("checksums %v: sent %d, and %d inside: packets %v", csum, n, inner, tags)
+		}
+		r.pmd.release()
+		q.Complete(16)
+		seen := map[uint64]bool{}
+		for _, a := range q.pool.Pop(16, nil) {
+			seen[a] = true
+		}
+		if len(seen) != 16 || q.PoolRejected() != 0 {
+			t.Errorf("checksums %v: %d of 16 frames are back, %d refused", csum, len(seen), q.PoolRejected())
+		}
+	}
+}
+
+// The largest count means as many as there is room for, on every call.
+func TestSendFuncWithTheLargestCount(t *testing.T) {
+	for _, csum := range []bool{false, true} {
+		r := newRigC(t, 16)
+		q := r.txOffload(t, poolA, 0, 16, 8, csum, false)
+		for i := 0; i < 20; i++ {
+			if n, err := q.SendFunc(math.MaxInt, func(int, []byte) int { return 60 }); n != 8 || err != nil {
+				t.Fatalf("checksums %v: call %d sent %d, %v", csum, i, n, err)
+			}
+			r.pmd.release()
+		}
 	}
 }
 

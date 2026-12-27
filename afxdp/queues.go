@@ -155,7 +155,12 @@ func (q *TxQueue) descOK(d packetio.Desc) bool {
 
 // Complete reclaims up to max frames the kernel has finished with, returning
 // them to the pool, and reports how many.
-func (q *TxQueue) Complete(max int) int { return q.s.Complete(max) }
+func (q *TxQueue) Complete(max int) int {
+	if max < 0 {
+		return 0 // go-afxdp takes the number at its word
+	}
+	return q.s.Complete(max)
+}
 
 // Reclaim is Complete for frames that belong somewhere else.
 //
@@ -171,7 +176,7 @@ func (q *TxQueue) Complete(max int) int { return q.s.Complete(max) }
 // Capabilities.HandsBackFrames is false here, which is how a caller written
 // against the interface finds this out rather than discovering it as a stall.
 func (q *TxQueue) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
-	q.s.Complete(max)
+	q.Complete(max)
 	return out
 }
 
@@ -311,6 +316,9 @@ func (q *RxQueue) Poll(timeout time.Duration) (int, error) {
 // Receive takes up to max received packets. The returned slice is owned by the
 // queue and reused by the next call.
 func (q *RxQueue) Receive(max int) []packetio.Desc {
+	if max < 0 {
+		max = 0 // go-afxdp takes the number at its word
+	}
 	q.descs = toDescs(q.s.Receive(max), q.descs[:0])
 	if len(q.descs) > 0 {
 		q.batches.Add(1)

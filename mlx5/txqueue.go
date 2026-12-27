@@ -371,9 +371,13 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 	}
 	q.autoPin()
 
-	q.Complete(count + q.NumInFlight())
+	q.Complete(q.NumInFlight())
 
-	descs := q.take(count, (*pool.Frames).PopOwn, &q.own)
+	// Taken out while build runs, which may send with this queue itself.
+	own := q.own
+	q.own = nil
+	descs := q.take(count, (*pool.Frames).PopOwn, &own)
+	defer func() { q.own = own }()
 	if len(descs) == 0 {
 		return 0, nil
 	}

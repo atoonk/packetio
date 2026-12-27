@@ -11,9 +11,18 @@ packets this saved about 36 cycles a packet. A program that receives, copies and
 sends needs about 150 instructions a packet less than with v0.2.0, counted with
 DPDK's null driver.
 
-A device with transmit checksum offload enabled sends as before. On the others,
-`Stats` now counts the right number of bytes when the callback of `SendFunc` sends
-on the same queue itself. Nothing else changes for the caller.
+`Complete` also returns finished frames to the pool with one copy less, which helps
+programs that send with `Alloc` and `Transmit` too. A device with transmit
+checksum offload enabled sends as before.
+
+**dpdk, afpacket, mlx5: the callback of `SendFunc` may send with the same queue.**
+Both calls kept their descriptors in one array. The inner call wrote over those of
+the outer one, so one frame went out twice and another was lost.
+
+**dpdk, afpacket, mlx5: a very large count no longer stops `SendFunc`.** The count
+was added to the number of packets on their way, and `math.MaxInt` made that
+negative. Finished frames were then never taken back, and after the first ring full
+nothing was sent. On afpacket, `Receive` with such a number panicked.
 
 ## v0.2.0
 

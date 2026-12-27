@@ -314,3 +314,34 @@ func TestMixedUseDoesNotAllocate(t *testing.T) {
 		t.Errorf("%v allocations a round", n)
 	}
 }
+
+// A callback that sends with the same queue: both batches go out whole, and every
+// frame comes back once.
+func TestSendFuncInsideSendFunc(t *testing.T) {
+	r := testRegion(t, 16, 2048)
+	q, drain := socketTx(t, r, 0, 16, false)
+	if n, err := q.SendFunc(8, func(int, []byte) int { return 60 }); n != 8 || err != nil {
+		t.Fatalf("sent %d, %v", n, err)
+	}
+	drain()
+	q.Complete(16)
+	inner := 0
+	n, err := q.SendFunc(4, func(i int, _ []byte) int {
+		if i == 1 {
+			inner, _ = q.SendFunc(4, func(int, []byte) int { return 60 })
+		}
+		return 60
+	})
+	drain()
+	if n != 4 || inner != 4 || err != nil {
+		t.Fatalf("sent %d, and %d inside, %v", n, inner, err)
+	}
+	q.Complete(16)
+	seen := map[uint64]bool{}
+	for _, a := range q.pool.Pop(16, nil) {
+		seen[a] = true
+	}
+	if len(seen) != 16 || q.pool.Rejected() != 0 {
+		t.Errorf("%d of 16 frames are back, %d refused", len(seen), q.pool.Rejected())
+	}
+}
