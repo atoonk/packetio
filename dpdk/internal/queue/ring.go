@@ -7,9 +7,9 @@
 // a frame in two places at once is invisible in every counter -- so it is the
 // part written against a fake driver and tested without hardware.
 //
-// The driver appears as the PMD interface, and in production as a DescSender and
-// a DescReceiver too, which do the work around a burst in C as well. Each call is
-// one cgo call per batch. In the tests the driver is a Go type that behaves like
+// The driver appears as the PMD interface, and in production as a DescSender, a
+// FrameSender and a DescReceiver too, which do the work around a burst in C as
+// well. Each call is one cgo call per batch. In the tests the driver is a Go type that behaves like
 // a real poll-mode driver, including the awkward parts: taking a prefix of a
 // burst rather than all of it, freeing transmitted buffers only when it feels
 // like it, and pulling receive buffers out of a pool in all-or-nothing bulks.
@@ -116,6 +116,26 @@ func (r *Ring) Pop(n int, dst []uint64) []uint64 {
 	}
 	return dst
 }
+
+// front is up to n of the addresses at the front, which stay in the ring until
+// drop. It is fewer than there are where the ring wraps.
+func (r *Ring) front(n int) []uint64 {
+	at := int(*r.head & r.mask)
+	return r.buf[at:min(at+n, len(r.buf))]
+}
+
+// drop removes n addresses from the front.
+func (r *Ring) drop(n int) { *r.head += uint32(n) }
+
+// back is room for up to n addresses at the end, which count as there from add
+// on. It is fewer than there is room for where the ring wraps.
+func (r *Ring) back(n int) []uint64 {
+	at := int(*r.tail & r.mask)
+	return r.buf[at:min(at+n, len(r.buf))]
+}
+
+// add makes the first n of what back gave part of the ring.
+func (r *Ring) add(n int) { *r.tail += uint32(n) }
 
 // PopBulk removes exactly n addresses into dst, or none at all, and reports
 // whether it did.

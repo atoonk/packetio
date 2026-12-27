@@ -12,6 +12,7 @@ import (
 	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/dpdk/internal/burst"
 	"github.com/atoonk/packetio/dpdk/internal/burst/fakeport"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/internal/pool"
 )
@@ -33,6 +34,7 @@ func newRigC(t testing.TB, frames int) *rig {
 	r.sender = func(r *rig, poolVA uint64) DescSender {
 		return &fakeSender{burst.NewTx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, poolVA), r.pmd}
 	}
+	r.resets = true
 	r.receiver = func(r *rig) DescReceiver {
 		return &fakeReceiver{burst.NewRx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l), r.pmd}
 	}
@@ -60,25 +62,51 @@ type fakeSender struct {
 // Batches C was given, so that a test can tell that it was.
 var sentInC int
 
-func (s *fakeSender) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, n uint64) {
+// Batches of SendFunc that C was given.
+var framedInC int
+
+func (s *fakeSender) SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *count.Tx) int {
+	framedInC++
+	s.ready(len(frames))
+	sent := s.c.SendFrames(frames, lens, scratch, c)
+	offered, taken := fakeport.Took()
+	if len(offered) != len(frames) {
+		s.pmd.fault = fmt.Errorf("%d packets were built and the driver was offered %d", len(frames), len(offered))
+	}
+	if got := s.pmd.TxBurst(offered); got != taken || got != sent {
+		s.pmd.fault = fmt.Errorf("the driver took %d, and the queue was told %d", taken, sent)
+	}
+	return sent
+}
+
+// ready has the pretend port take as many of n packets as the fake driver will.
+func (s *fakeSender) ready(n int) {
 	switch {
 	case s.pmd.refuse:
 		fakeport.Accept(0)
 	case s.pmd.ring.size > 0:
+		fakeport.Accept(s.pmd.takes(n))
+	case s.pmd.accept > 0:
+		fakeport.Accept(s.pmd.accept)
+	default:
+		fakeport.Accept(1 << 16)
+	}
+	fakeport.Took() // forget what an earlier test left there
+}
+
+func (s *fakeSender) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, n uint64) {
+	good := len(descs)
+	if s.pmd.ring.size > 0 {
 		// How many the ring takes depends on how many are good. A first call that
 		// the port takes nothing of tells, and leaves nothing behind.
 		fakeport.Accept(0)
 		fakeport.Took()
 		s.c.SendDescs(descs, scratch)
 		offered, _ := fakeport.Took()
-		fakeport.Accept(s.pmd.takes(len(offered)))
-	case s.pmd.accept > 0:
-		fakeport.Accept(s.pmd.accept)
-	default:
-		fakeport.Accept(1 << 16)
+		good = len(offered)
 	}
+	s.ready(good)
 	sentInC++
-	fakeport.Took() // forget what an earlier test left there
 	valid, sent, n = s.c.SendDescs(descs, scratch)
 	offered, taken := fakeport.Took()
 	if len(offered) != valid {
@@ -241,7 +269,7 @@ func benchQueue(t testing.TB, inC bool, n int) (q *Tx, descs []packetio.Desc, ba
 		}
 	}
 	next()
-	return q, descs, func() { q.inFlight.Add(-int64(n)); next() }
+	return q, descs, func() { q.Stats.InFlight.Add(-int64(n)); next() }
 }
 
 func BenchmarkTransmit(b *testing.B) {

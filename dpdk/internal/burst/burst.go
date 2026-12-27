@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/internal/pool"
 )
@@ -30,6 +31,12 @@ const (
 	_ = -uint(unsafe.Offsetof(packetio.Desc{}.Addr) ^ unsafe.Offsetof(C.struct_pio_desc{}.addr))
 	_ = -uint(unsafe.Offsetof(packetio.Desc{}.Len) ^ unsafe.Offsetof(C.struct_pio_desc{}.len))
 	_ = -uint(unsafe.Offsetof(packetio.Desc{}.Options) ^ unsafe.Offsetof(C.struct_pio_desc{}.options))
+	_ = -uint(unsafe.Sizeof(count.Tx{}) ^ C.sizeof_struct_pio_tx_count)
+	_ = -uint(unsafe.Offsetof(count.Tx{}.Packets) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.packets))
+	_ = -uint(unsafe.Offsetof(count.Tx{}.Bytes) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.bytes))
+	_ = -uint(unsafe.Offsetof(count.Tx{}.Batches) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.batches))
+	_ = -uint(unsafe.Offsetof(count.Tx{}.Completed) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.completed))
+	_ = -uint(unsafe.Offsetof(count.Tx{}.InFlight) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.in_flight))
 	_ = -uint(packetio.OptChecksumOK ^ C.PIO_OPT_CHECKSUM_OK)
 	_ = -uint(packetio.OptL3ChecksumOK ^ C.PIO_OPT_L3_CHECKSUM_OK)
 )
@@ -84,6 +91,17 @@ func (t *Tx) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int
 	C.pio_tx_send(&t.c, (*C.struct_pio_desc)(unsafe.Pointer(&descs[0])),
 		C.uint32_t(len(descs)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
 	return int(t.c.valid), int(t.c.sent), uint64(t.c.bytes)
+}
+
+// SendFrames implements queue.FrameSender.
+func (t *Tx) SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *count.Tx) int {
+	if len(frames) == 0 || len(lens) < len(frames) || len(scratch) < len(frames) {
+		return 0
+	}
+	return int(C.pio_tx_frames(&t.c, (*C.uint64_t)(unsafe.Pointer(&frames[0])),
+		(*C.uint32_t)(unsafe.Pointer(&lens[0])), (*C.uint64_t)(unsafe.Pointer(&scratch[0])),
+		C.uint32_t(len(frames)),
+		(*C.struct_pio_tx_count)(unsafe.Pointer(c))))
 }
 
 // Rx receives descriptors on one hardware queue, for one goroutine at a time.

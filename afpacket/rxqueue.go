@@ -120,7 +120,7 @@ func (q *RxQueue) Fill(n int) int {
 	if q.closed.Load() {
 		return 0
 	}
-	return min(n, q.pool.Len())
+	return max(0, min(n, q.pool.Len()))
 }
 
 // Poll waits for packets and returns how many are ready.
@@ -360,6 +360,7 @@ func (q *RxQueue) receive(max int, wantTimestamps bool) ([]packetio.Desc, []pack
 	if q.closed.Load() || max <= 0 {
 		return nil, nil
 	}
+	max = min(max, q.region.NumFrames()) // there can not be more, and the slices below are this long
 	// The old cap here -- blockSize/frameSize -- came from a TPACKET_V3 field
 	// the kernel does not use as a delivery bound: V3 packs frames into a
 	// block by BYTES, so a 64 KiB block holds ~40 full-size packets, not 32,

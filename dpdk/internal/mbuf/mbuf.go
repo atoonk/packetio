@@ -231,6 +231,9 @@ func Reset(b []byte, m int, headroom uint16) {
 // is only ever read by a transmit that also sets it -- the checksum path calls
 // SetTxOffload, and the plain path leaves ol_flags zero, which tells the
 // driver to ignore whatever tx_offload holds.
+//
+// On a device pio_rx_reset in shim.c does this. Change both:
+// TestMempoolHandsOutCleanMbufs compares them, and needs root.
 func ResetRx(b []byte, m int, headroom uint16, pool uint64) {
 	binary.NativeEndian.PutUint64(b[m+offRearm:], rearm(headroom, 1, 1, PortInvalid))
 	binary.NativeEndian.PutUint64(b[m+offNext:], 0)
@@ -240,8 +243,9 @@ func ResetRx(b []byte, m int, headroom uint16, pool uint64) {
 // PrepareTx makes an mbuf describe one packet of length bytes starting dataOff
 // into its buffer, owned by pool.
 //
-// pio_tx_send in burst.c makes the same stores for the batches C sends. Change
-// both: TestSendInCMatchesGo compares the memory they leave.
+// In burst.c, pio_tx_send and pio_tx_frames make the same stores for the batches C
+// sends. Change all three: TestSendInCMatchesGo and
+// TestSendFramesWritesWhatPrepareTxDoes compare the memory they leave.
 //
 // All of them but next are in the mbuf's first cache line, which is the line the
 // PMD reads. Nothing here touches the packet itself.

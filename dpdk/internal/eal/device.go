@@ -815,3 +815,16 @@ func FlushFlows(p Port) error {
 	}
 	return nil
 }
+
+// Take is what a driver does to get n buffers, and Give to return some. For
+// tests: the packet path never comes through here.
+func (m *Mempool) Take(n int) ([]uint64, bool) {
+	out := make([]uint64, n)
+	rc := C.pio_mempool_take(C.uint64_t(m.VA), (*C.uint64_t)(unsafe.Pointer(&out[0])), C.uint32_t(n))
+	return out, rc == 0
+}
+
+// Give is the other half of Take. It is false if some did not fit.
+func (m *Mempool) Give(vas []uint64) bool {
+	return C.pio_mempool_give(C.uint64_t(m.VA), (*C.uint64_t)(unsafe.Pointer(&vas[0])), C.uint32_t(len(vas))) == 0
+}

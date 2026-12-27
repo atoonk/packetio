@@ -16,20 +16,19 @@ import (
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
 	"github.com/atoonk/packetio/internal/affinity"
-	"github.com/atoonk/packetio/internal/pool"
 )
 
 // Device is an open NIC: one region of frame memory and the queues that move
 // packets through it.
 type Device struct {
-	port    eal.Port
-	handle  eal.DeviceHandle
-	region  *eal.Region
-	layout  mbuf.Layout
-	spacing pool.Spacing
-	info    Info
-	cfg     config
-	place   *affinity.Placement
+	port   eal.Port
+	handle eal.DeviceHandle
+	region *eal.Region
+	layout mbuf.Layout
+	info   Info
+	cfg    config
+	place  *affinity.Placement
+	view   region // what Region returns
 
 	// What the device took at configure time, as opposed to what was asked
 	// for. Capabilities and the queues are built from these.
@@ -439,13 +438,14 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 		// it for some batches and C for the others.
 		pmd := eal.Queue{Port: d.port, Index: uint16(pmdIdx), TxCleanup: eal.TxCleanupWorks(d.info.Driver),
 			TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver)}
+		tx := burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
+			len(d.region.Bytes), d.layout, s.pool.VA)
 		q, err := queue.NewTx(queue.Config{
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,
 			Returned: s.pool.Returned, PMD: pmd,
 			Checksums: d.txChecksums, TSO: d.tso,
-			Sender: burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
-				len(d.region.Bytes), d.layout, s.pool.VA),
+			Sender: tx, Framer: tx,
 		})
 		if err != nil {
 			return nil, err
@@ -469,7 +469,7 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 	q, err := queue.NewRx(queue.Config{
 		Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 		PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.rxDepth,
-		Supply: s.pool.Supply, Returned: s.pool.Returned,
+		Supply: s.pool.Supply, Returned: s.pool.Returned, SupplyResets: true,
 		PMD: pmd,
 		Receiver: burst.NewRx(uint16(pmd.Port), pmd.Index, d.region.VA,
 			len(d.region.Bytes), d.layout),
@@ -572,7 +572,7 @@ func (d *Device) Rx(i int) *RxQueue {
 }
 
 // Region is the frame memory every queue of this device draws on.
-func (d *Device) Region() packetio.Region { return &region{d: d} }
+func (d *Device) Region() packetio.Region { return &d.view }
 
 // ErrLinkUnknown is Link's answer when the ethdev layer reports that the
 // port's link could not be read. It is not a loss of carrier. A driver whose

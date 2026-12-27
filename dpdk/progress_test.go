@@ -9,6 +9,7 @@ import (
 	"github.com/atoonk/packetio/dpdk/internal/eal"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
+	"github.com/atoonk/packetio/internal/pool"
 )
 
 // shortDriver frees sent buffers only in a burst with a packet, and only as many
@@ -46,6 +47,7 @@ func testQueue(t *testing.T, rings, frames, depth, others int) (*TxQueue, []*sho
 	const va = 0x7f0000000000
 	total := rings*frames + others
 	d := &Device{layout: l, region: &eal.Region{Bytes: make([]byte, total*l.Stride), VA: va}}
+	d.view = region{d.region.Bytes, pool.NewSpacing(l.Stride), uint64(l.FrameSize), total}
 	d.cfg.frames = total
 	for i := 0; i < total; i++ {
 		f := i * l.Stride

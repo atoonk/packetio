@@ -48,6 +48,19 @@ struct pio_tx {
 void pio_tx_send(struct pio_tx *t, const struct pio_desc *descs, uint32_t n,
 		 uint64_t *mbufs);
 
+/* pio_tx_count is count.Tx, field for field. */
+struct pio_tx_count {
+	uint64_t packets, bytes, batches, completed;
+	int64_t in_flight;
+};
+
+/* pio_tx_frames sends n packets that are in the queue's own frames, given where
+ * in the region each starts: it writes the mbufs, for packets of so many bytes
+ * after the headroom, and offers them to the driver in one burst. It counts the
+ * batch. mbufs is scratch for n addresses. Returns how many the driver took. */
+uint32_t pio_tx_frames(const struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
+		       uint64_t *mbufs, uint32_t n, struct pio_tx_count *c);
+
 /* pio_rx is one hardware receive queue, and what the last pio_rx_recv did. */
 struct pio_rx {
 	struct pio_frames f;

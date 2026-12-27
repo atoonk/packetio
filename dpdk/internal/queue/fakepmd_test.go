@@ -50,13 +50,14 @@ type fakePMD struct {
 	// receive
 	rxOlFlags uint64
 	// chained makes every delivered packet claim more than one mbuf.
-	chained bool     // what the NIC reports about each received packet
-	pending [][]byte // packets waiting to be delivered
-	bulk    int      // buffers taken from the supply at a time
-	held    []uint64 // taken from the supply, not yet filled
-	noBuf   int      // bulks the supply could not satisfy
-	depth   int      // when set, the receive ring; see post
-	ahead   bool     // with depth: keep the ring full, from a store of bulk buffers
+	chained bool                 // what the NIC reports about each received packet
+	pending [][]byte             // packets waiting to be delivered
+	bulk    int                  // buffers taken from the supply at a time
+	held    []uint64             // taken from the supply, not yet filled
+	reset   func(mbufs []uint64) // makes them ready, if Fill does not
+	noBuf   int                  // bulks the supply could not satisfy
+	depth   int                  // when set, the receive ring; see post
+	ahead   bool                 // with depth: keep the ring full, from a store of bulk buffers
 	store   []uint64
 
 	// for the ownership test
@@ -250,11 +251,22 @@ func (f *fakePMD) free(va uint64) {
 	}
 }
 
+// getBulk is what the mempool does for a driver.
+func (f *fakePMD) getBulk(buf []uint64, n int) bool {
+	if !f.supply.PopBulk(buf, n) {
+		return false
+	}
+	if f.reset != nil {
+		f.reset(buf[:n])
+	}
+	return true
+}
+
 // take gets one buffer from the supply, in bulks, all or nothing.
 func (f *fakePMD) take() (uint64, bool) {
 	if len(f.held) == 0 {
 		buf := make([]uint64, f.bulk)
-		if !f.supply.PopBulk(buf, f.bulk) {
+		if !f.getBulk(buf, f.bulk) {
 			f.noBuf++
 			return 0, false
 		}
@@ -272,7 +284,7 @@ func (f *fakePMD) post() bool {
 	if f.ahead && len(f.held) == f.depth {
 		if len(f.store) == 0 {
 			buf := make([]uint64, f.bulk)
-			if !f.supply.PopBulk(buf, f.bulk) {
+			if !f.getBulk(buf, f.bulk) {
 				f.noBuf++
 				return false
 			}
@@ -292,7 +304,7 @@ func (f *fakePMD) post() bool {
 			return true
 		}
 		buf := make([]uint64, n)
-		if !f.supply.PopBulk(buf, n) {
+		if !f.getBulk(buf, n) {
 			f.noBuf++
 			return f.bulk == 0 && len(f.held) > 0 // virtio hands out what it has
 		}
@@ -383,6 +395,8 @@ type rig struct {
 	sender func(r *rig, poolVA uint64) DescSender
 	// receiver, when set, is what receive queues receive with.
 	receiver func(r *rig) DescReceiver
+	// resets is whether the mempool makes receive buffers ready.
+	resets bool
 }
 
 const testRegionVA = 0x7f0000000000
@@ -452,11 +466,12 @@ func (r *rig) txOffload(t testing.TB, poolVA uint64, first, n, depth int, csum, 
 	if r.sender != nil {
 		sender = r.sender(r, poolVA)
 	}
+	framer, _ := sender.(FrameSender)
 	q, err := NewTx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,
 		Returned: ret, PMD: r.pmd,
-		Checksums: csum, TSO: tso, Sender: sender,
+		Checksums: csum, TSO: tso, Sender: sender, Framer: framer,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -487,10 +502,17 @@ func (r *rig) rxSupply(t testing.TB, poolVA uint64, first, n, depth, supply int)
 	if r.receiver != nil {
 		receiver = r.receiver(r)
 	}
+	if r.resets {
+		r.pmd.reset = func(mbufs []uint64) { // eal's tests hold the real one to this
+			for _, va := range mbufs {
+				mbuf.ResetRx(r.region, int(va-r.regionVA), mbuf.Headroom, poolVA)
+			}
+		}
+	}
 	q, err := NewRx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,
-		Supply: sup, Returned: ret, PMD: r.pmd, Receiver: receiver,
+		Supply: sup, Returned: ret, SupplyResets: r.resets, PMD: r.pmd, Receiver: receiver,
 	})
 	if err != nil {
 		t.Fatal(err)
