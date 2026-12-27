@@ -251,7 +251,6 @@ func (f *fakePMD) free(va uint64) {
 	}
 }
 
-// take gets one buffer from the supply, in bulks, all or nothing.
 // getBulk is what the mempool does for a driver.
 func (f *fakePMD) getBulk(buf []uint64, n int) bool {
 	if !f.supply.PopBulk(buf, n) {
@@ -263,6 +262,7 @@ func (f *fakePMD) getBulk(buf []uint64, n int) bool {
 	return true
 }
 
+// take gets one buffer from the supply, in bulks, all or nothing.
 func (f *fakePMD) take() (uint64, bool) {
 	if len(f.held) == 0 {
 		buf := make([]uint64, f.bulk)

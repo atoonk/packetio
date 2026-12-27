@@ -5,6 +5,7 @@ package queue
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -262,6 +263,28 @@ func TestSendFuncClosedInTheCallback(t *testing.T) {
 	}
 	if q.NumFreeFrames() != 16 || r.pmd.sent != 0 {
 		t.Errorf("%d free, %d sent", q.NumFreeFrames(), r.pmd.sent)
+	}
+}
+
+// A queue that fails while the callback runs sends nothing, and loses nothing.
+func TestSendFuncFailedInTheCallback(t *testing.T) {
+	r := newRigC(t, 16)
+	q := r.tx(t, poolA, 0, 16, 16)
+	n, _ := q.SendFunc(4, func(int, []byte) int { q.fail(errors.New("x")); return 60 })
+	if n != 0 || r.pmd.sent != 0 || q.NumFreeFrames() != 16 {
+		t.Errorf("%d sent on a dead queue", n)
+	}
+}
+
+// The Framer knows nothing of checksums, so a device that computes them must not use it.
+func TestSendFuncAsksForChecksums(t *testing.T) {
+	r := newRigC(t, 16)
+	q := r.txOffload(t, poolA, 0, 16, 16, true, false)
+	pkt := make([]byte, 60)
+	pkt[12], pkt[14], pkt[17], pkt[23] = 8, 0x45, 46, 17
+	n, _ := q.SendFunc(1, func(_ int, b []byte) int { return copy(b, pkt) })
+	if n != 1 || mbuf.OlFlags(r.region, int(r.pmd.holding[0]-r.regionVA)) == 0 {
+		t.Errorf("%d sent without asking for checksums", n)
 	}
 }
 

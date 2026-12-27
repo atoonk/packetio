@@ -321,9 +321,8 @@ func (b *base) Dead() error {
 // TxStats counts what a transmit queue has done.
 //
 // The fields are atomics so that a monitoring goroutine may read them while
-// the owner drives the queue. The owner adds once per batch, never per
-// packet, so the cost on the packet path is a handful of uncontended atomic
-// adds per burst -- the same arrangement the mlx5 backend runs at line rate.
+// the owner drives the queue. The owner adds once per batch, never per packet:
+// a few uncontended atomic adds in Go, and plain stores where C counts.
 type TxStats struct {
 	// InFlight in here is how many frames the driver took and has not given
 	// back, as far as this queue has looked.
@@ -901,7 +900,7 @@ func newSendWork(depth int) *sendWork {
 }
 
 // buildFrames has build fill the frames, and keeps how long each packet is. It
-// returns how many there are, and the length that is not one, or zero.
+// returns how many there are, and the length that does not fit, or zero.
 //
 // It does nothing else and is on its own because the compiler has to put away
 // and fetch back everything that is alive across the call of build.
@@ -911,6 +910,8 @@ func (t *Tx) buildFrames(frames []uint64, lens []uint32, build func(i int, frame
 	for i, frame := range frames {
 		at := frame + t.dataStart
 		n := build(i, t.region[at:at+room:at+room])
+		// Zero wraps to the largest number, so this takes both the normal end of
+		// a batch, where bad is 0, and a length that does not fit.
 		if uint64(n)-1 >= room {
 			return i, n
 		}
@@ -1031,6 +1032,8 @@ func (q *Rx) Fill(n int) int {
 	if q.cfg.SupplyResets {
 		return q.fillPlain(n)
 	}
+	// What follows is the reference in Go for what the mempool does on a device.
+	//
 	// Deliberately not clamped against the supply's room here. The ring is the
 	// one authority on what it will take, and duplicating that test above it
 	// made the path below -- giving back what it refused -- unreachable, which
