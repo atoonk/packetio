@@ -35,13 +35,15 @@ func lens(ds []packetio.Desc) []packetio.Desc {
 }
 
 // The least share a transmit queue gets keeps it sending, whichever way the driver
-// frees, for a caller that asks how much room there is and for one that does not.
+// frees, for a caller that asks how much room there is and for one that does not,
+// with Transmit, SendFunc and TransmitFrom.
 func TestAFullRingGoesOn(t *testing.T) { eachWay(t, aFullRingGoesOn) }
 
 func aFullRingGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 	for name, kind := range kinds {
 		for _, depth := range []int{1, 8, 64, 256} {
-			for _, gated := range []bool{false, true} {
+			for way := range 6 {
+				gated, own := way&1 != 0, []string{"", "SendFunc", "TransmitFrom"}[way/2]
 				for _, wire := range []int{1, 1 << 20} { // slow, and at once
 					if kind == whenLow && depth < 64 {
 						continue // needs the 32 descriptors it frees at
@@ -55,7 +57,9 @@ func aFullRingGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 							want = min(want, q.NumFreeSlots())
 						}
 						var n int
-						if want > 0 {
+						if want > 0 && own != "" {
+							_, n, _ = senders[own](r, q, want)
+						} else if want > 0 {
 							ds := lens(q.AllocOwn(want))
 							n = q.Transmit(ds)
 							q.Free(ds[n:])
@@ -66,8 +70,8 @@ func aFullRingGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 							idle = 0
 						}
 						if idle > 2*depth+2 {
-							t.Fatalf("%s, depth %d, gated %v, %d finish a turn: stopped after %d packets with %d in flight",
-								name, depth, gated, wire, sent, q.NumInFlight())
+							t.Fatalf("%s, depth %d, gated %v, %s, %d finish a turn: stopped after %d packets with %d in flight",
+								name, depth, gated, own, wire, sent, q.NumInFlight())
 						}
 					}
 					if q.Dead() != nil {

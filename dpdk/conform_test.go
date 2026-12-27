@@ -68,6 +68,8 @@ func TestConformanceCopies(t *testing.T) {
 		b, err := one("net_memif9,role=client")
 		a := <-server
 		if err != nil || a.err != nil {
+			a.d.Close() // nothing for the one that did not open
+			b.Close()
 			t.Fatal(err, a.err)
 		}
 		return a.d, b

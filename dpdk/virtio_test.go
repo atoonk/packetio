@@ -40,6 +40,18 @@ func TestVirtioGoesOnSending(t *testing.T) {
 		}
 		return n
 	}
+	mem, from := make([]byte, 60), make([]packetio.Desc, batch)
+	frame(mem)
+	for i := range from {
+		from[i].Len = 60
+	}
+	transmitFrom := func(q *dpdk.TxQueue, _ packetio.Region) int {
+		n, err := q.TransmitFrom(mem, from)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
 	// As a program does that sends only when it is told there is room.
 	gated := func(q *dpdk.TxQueue, r packetio.Region) int {
 		q.Complete(1 << 20)
@@ -59,6 +71,8 @@ func TestVirtioGoesOnSending(t *testing.T) {
 		{256, 256, "SendFunc", sendFunc}, {256, 256, "NumFreeSlots", gated},
 		{256, 1024, "SendFunc", sendFunc}, {1024, 1024, "SendFunc", sendFunc},
 		{1024, 1024, "NumFreeSlots", gated}, {4096, 1024, "SendFunc", sendFunc},
+		{256, 256, "TransmitFrom", transmitFrom}, {256, 1024, "TransmitFrom", transmitFrom},
+		{1024, 1024, "TransmitFrom", transmitFrom}, {4096, 1024, "TransmitFrom", transmitFrom},
 	} {
 		t.Run(fmt.Sprintf("ring %d, depth %d, %s", c.ring, c.depth, c.how), func(t *testing.T) {
 			d, err := dpdk.Open(fmt.Sprintf("net_virtio_user0,path=/dev/vhost-net,iface=piovirt0,queues=1,queue_size=%d", c.ring),

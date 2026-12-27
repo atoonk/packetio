@@ -37,6 +37,7 @@ const (
 	_ = -uint(unsafe.Offsetof(count.Tx{}.Batches) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.batches))
 	_ = -uint(unsafe.Offsetof(count.Tx{}.Completed) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.completed))
 	_ = -uint(unsafe.Offsetof(count.Tx{}.InFlight) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.in_flight))
+	_ = -uint(packetio.OptContinued ^ C.PIO_OPT_CONTINUED)
 	_ = -uint(packetio.OptChecksumOK ^ C.PIO_OPT_CHECKSUM_OK)
 	_ = -uint(packetio.OptL3ChecksumOK ^ C.PIO_OPT_L3_CHECKSUM_OK)
 )
@@ -103,6 +104,18 @@ func (t *Tx) SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *cou
 		(*C.uint32_t)(unsafe.Pointer(&lens[0])), (*C.uint64_t)(unsafe.Pointer(&scratch[0])),
 		C.uint32_t(len(frames)),
 		(*C.struct_pio_tx_count)(unsafe.Pointer(c))))
+}
+
+// CopyFrames implements queue.Copier.
+func (t *Tx) CopyFrames(mem []byte, from []packetio.Desc, frames, scratch []uint64, c *count.Tx) (valid, sent int) {
+	if len(frames) == 0 || len(from) < len(frames) || len(scratch) < len(frames) || len(mem) == 0 {
+		return 0, 0
+	}
+	n := C.pio_tx_copy(&t.c, (*C.uint8_t)(unsafe.Pointer(&mem[0])), C.uint64_t(len(mem)),
+		(*C.struct_pio_desc)(unsafe.Pointer(&from[0])), (*C.uint64_t)(unsafe.Pointer(&frames[0])),
+		C.uint32_t(len(frames)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])),
+		(*C.struct_pio_tx_count)(unsafe.Pointer(c)))
+	return int(t.c.valid), int(n)
 }
 
 // Rx receives descriptors on one hardware queue, for one goroutine at a time.

@@ -448,7 +448,7 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,
 			Returned: s.pool.Returned, PMD: pmd,
 			Checksums: d.txChecksums, TSO: d.tso,
-			Sender: tx, Framer: tx,
+			Sender: tx, Framer: tx, Copier: tx,
 		})
 		if err != nil {
 			return nil, err
@@ -500,8 +500,9 @@ func (d *Device) setupError(err error) error {
 // frame lost for good.
 //
 // For a receive queue that is its own frames: populating the mempool hands them
-// all to the returned ring. A transmit ring needs room for its depth as well,
-// because it also gets back the frames of other queues it sent.
+// all to the returned ring. A transmit ring needs room for twice its depth as well,
+// because it also gets back the frames of other queues it sent: as many as the
+// driver has, and as many as it freed to take those.
 func ringSize(n int) int { return nextPow2(n) }
 
 // Info describes the open device.

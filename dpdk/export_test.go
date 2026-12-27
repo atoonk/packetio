@@ -74,11 +74,11 @@ func HardwareQueues(d *Device) (tx []*queue.Tx, rx []*queue.Rx) {
 	return tx, rx
 }
 
-// HasC reports whether a queue.Tx was given a Sender, or a queue.Rx both a Receiver and an
+// HasC reports whether a queue.Tx was given a Sender and a Copier, or a queue.Rx both a Receiver and an
 // IntoReceiver.
 func HasC(q any) bool {
 	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
-	return !cfg.FieldByName("Sender").IsNil() || !cfg.FieldByName("Receiver").IsNil() && !cfg.FieldByName("Into").IsNil()
+	return !cfg.FieldByName("Sender").IsNil() && !cfg.FieldByName("Copier").IsNil() || !cfg.FieldByName("Receiver").IsNil() && !cfg.FieldByName("Into").IsNil()
 }
 
 // BreakRx has the driver give back a buffer that is not from this device, after

@@ -63,6 +63,17 @@ type FrameSender interface {
 	SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *count.Tx) (sent int)
 }
 
+// Copier does the whole of an ordinary TransmitFrom in one call into C: it copies the
+// packet of each entry of from into the frame that starts at the same place in frames,
+// writes the mbufs, offers them to the driver in one burst, and counts.
+//
+// It stops at the first entry that names no whole packet inside mem that a frame can
+// carry. valid is how many there are before it, and sent how many of those the driver
+// took. from and scratch are as long as frames at least. Nothing is kept.
+type Copier interface {
+	CopyFrames(mem []byte, from []packetio.Desc, frames, scratch []uint64, c *count.Tx) (valid, sent int)
+}
+
 // DescReceiver does the whole of an ordinary receive in one call into C: one
 // burst, and a descriptor for each packet in it.
 //
@@ -140,6 +151,10 @@ type Config struct {
 	// Framer, where there is one, sends the batches of SendFunc that ask
 	// nothing of the NIC. Without it they go the way of Alloc and Transmit.
 	Framer FrameSender
+
+	// Copier, where there is one, sends the batches of TransmitFrom that ask
+	// nothing of the NIC. Without it they go the way of SendFunc.
+	Copier Copier
 
 	// Receiver, where there is one, receives. Without it the same work is done
 	// here in Go.
@@ -236,7 +251,7 @@ func initBase(b *base, cfg Config) error {
 	b.bufLen = uint64(l.BufferLen())
 	b.mbufVA = cfg.RegionVA + uint64(l.ObjHeader)
 	n := cfg.Depth
-	b.addrs = make([]uint64, 0, n+1) // one more than the depth: see NumFreeSlots
+	b.addrs = make([]uint64, 0, 2*n) // see roomForOwn
 	b.descs = make([]packetio.Desc, 0, n)
 	b.mbufs = make([]uint64, n)
 	b.burst = make([]uint64, n)
@@ -371,8 +386,14 @@ type TxStats struct {
 type Tx struct {
 	base
 	batch  []packetio.Desc // for the Sender
-	work   *sendWork       // for the Framer; nil while SendFunc has it
+	work   *sendWork       // for the Framer and the Copier; nil while SendFunc has it
+	inner  *sendWork       // for the Copier while SendFunc has work, once that was needed
 	joined []*Tx           // with this one, or nil; see Join
+
+	// After SendFunc offered more than the driver took: how many it tries with, or
+	// 0, how many calls it waits before it tries more, and that wait itself. See
+	// roomToBuild and took.
+	probe, wait, pause int
 
 	// own is what AllocOwn returns. It is not descs, because the caller may
 	// still be using what Alloc returned.
@@ -399,7 +420,7 @@ func NewTx(cfg Config) (*Tx, error) {
 	if cfg.Sender != nil {
 		t.batch = make([]packetio.Desc, cfg.Depth)
 	}
-	if cfg.Framer != nil {
+	if cfg.Framer != nil || cfg.Copier != nil {
 		t.work = newSendWork(cfg.Depth)
 	}
 	return t, nil
@@ -410,23 +431,27 @@ func NewTx(cfg Config) (*Tx, error) {
 //
 // It never returns more than there is room for in the ring. The driver may still
 // take fewer, and the rest is then the caller's.
-func (t *Tx) Alloc(n int) []packetio.Desc { return t.alloc(n, (*pool.Frames).Pop, &t.descs) }
+func (t *Tx) Alloc(n int) []packetio.Desc {
+	return t.alloc(n, t.NumFreeSlots(), (*pool.Frames).Pop, &t.descs)
+}
 
 // AllocOwn is Alloc for a batch whose descriptors the caller never sees. Those
 // frames do not come out of Reclaim, and the last slice Alloc returned stays as it
 // is.
-func (t *Tx) AllocOwn(n int) []packetio.Desc { return t.alloc(n, (*pool.Frames).PopOwn, &t.own) }
+func (t *Tx) AllocOwn(n int) []packetio.Desc {
+	return t.alloc(n, t.NumFreeSlots(), (*pool.Frames).PopOwn, &t.own)
+}
 
-func (t *Tx) alloc(n int, pop func(*pool.Frames, int, []uint64) []uint64, scratch *[]packetio.Desc) []packetio.Desc {
+func (t *Tx) alloc(n, room int, pop func(*pool.Frames, int, []uint64) []uint64, scratch *[]packetio.Desc) []packetio.Desc {
 	if t.closed.Load() || n <= 0 || t.dead.Load() != nil {
 		return nil
 	}
-	if free := t.NumFreeSlots(); n > free {
-		if free == 0 {
+	if n > room {
+		if room == 0 {
 			t.Stats.RingFull.Add(1)
 			return nil
 		}
-		n = free
+		n = room
 	}
 	if have := t.pool.Len(); n > have {
 		if have == 0 {
@@ -458,7 +483,7 @@ func (t *Tx) alloc(n int, pop func(*pool.Frames, int, []uint64) []uint64, scratc
 // wrote: that is the behaviour of every other backend, and refusing it would
 // make an ARP frame an error.
 func (t *Tx) Transmit(descs []packetio.Desc) int {
-	n, _ := t.transmit(descs, nil)
+	n, _ := t.transmit(descs, nil, t.NumFreeSlots())
 	return n
 }
 
@@ -475,7 +500,7 @@ func (t *Tx) TransmitOffload(descs []packetio.Desc, offs []packetio.Offload) (in
 		return 0, fmt.Errorf("%w: %d descriptors but %d offloads",
 			packetio.ErrBadLength, len(descs), len(offs))
 	}
-	return t.transmit(descs, offs)
+	return t.transmit(descs, offs, t.NumFreeSlots())
 }
 
 // applyOffload writes what one packetio.Offload means for this mbuf, or reports
@@ -546,7 +571,8 @@ func (t *Tx) applyOffload(m int, o packetio.Offload, packet []byte) error {
 	return nil
 }
 
-func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload) (int, error) {
+// transmit offers the driver as many of descs as there is room for.
+func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) (int, error) {
 	if t.closed.Load() {
 		return 0, packetio.ErrClosed
 	}
@@ -559,10 +585,7 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload) (int, erro
 	if len(descs) == 0 {
 		return 0, nil
 	}
-	n := len(descs)
-	if free := t.NumFreeSlots(); n > free {
-		n = free
-	}
+	n := min(len(descs), room)
 	if n == 0 {
 		t.Stats.RingFull.Add(1)
 		return 0, nil
@@ -684,6 +707,66 @@ func (t *Tx) NumFreeSlots() int {
 		return 1
 	}
 	return 0
+}
+
+// roomForOwn is how many frames SendFunc may offer to the driver.
+//
+// It is not the room that is left as far as this queue knows. Many drivers free
+// what is finished only at the start of a burst, and a batch cut to what was free
+// before it needs a second one for the rest. So the driver is offered all of it,
+// and says itself how much it takes.
+//
+// Frames kept for Reclaim are another matter. While there are any NumFreeSlots
+// counts, as it does for Transmit.
+//
+// Twice the depth may be out: what the driver had and has just freed, and what it
+// took. The returned ring has room for that and no more, so it is a limit whatever
+// the driver does.
+func (t *Tx) roomForOwn() int {
+	if t.held.Len() > 0 {
+		return t.NumFreeSlots()
+	}
+	return min(t.cfg.Depth, 2*t.cfg.Depth-int(t.Stats.InFlight.Load()))
+}
+
+// roomToBuild is how many packets SendFunc has built. That is roomForOwn until the
+// driver has refused some. On a ring that stays full most of a batch would be built
+// for nothing, so then it is the room this queue knows of.
+//
+// That alone would leave a driver that frees only for the packets it is offered
+// with one packet a call for ever. So SendFunc also tries with one, two, four and
+// so on, until the driver refuses again or the depth is reached.
+func (t *Tx) roomToBuild() int {
+	room := t.roomForOwn()
+	if t.probe > 0 {
+		room = min(room, max(t.probe, t.NumFreeSlots()))
+	}
+	return room
+}
+
+// took notes how many of the packets SendFunc offered the driver took, for roomToBuild.
+//
+// After a refusal probe starts again at one packet, and doubles with every batch that is
+// taken whole. But if the driver took no more than the room this queue knew of, offering
+// more was no use. Then probe first stays at one for a while, which is longer each time
+// that happens: 1, 3, 7 and so on, up to 63 batches.
+func (t *Tx) took(sent, offered int) {
+	switch {
+	case sent < offered:
+		if t.NumInFlight() > t.cfg.Depth {
+			t.pause = 0
+		} else if sent > 0 {
+			t.pause = min(2*t.pause+1, 63)
+		}
+		t.probe, t.wait = 1, t.pause
+	case t.probe == 0:
+	case t.wait > 0:
+		t.wait--
+	default:
+		if t.probe *= 2; t.probe >= t.cfg.Depth {
+			t.probe, t.pause = 0, 0
+		}
+	}
 }
 
 // NumInFlight is how many frames were sent and have not been handed back:
@@ -852,18 +935,19 @@ func (t *Tx) frames(vas []uint64) []uint64 {
 	frames := vas[:0]
 	for _, va := range vas {
 		off, ok := t.offsetOfVA(va)
-		if !ok {
-			// An address from outside this region: the driver freed something
-			// that was never ours. Pushing it would corrupt the free list,
-			// and the frame it displaced can never be found again -- inFlight
-			// stays high by one forever. That is an ownership invariant gone,
-			// so the queue is dead, not merely short a counter.
+		frame := t.frameOf(uint64(off))
+		if !ok || uint64(off) != frame+uint64(t.l.ObjHeader) {
+			// Not the mbuf of any frame: the driver freed something that was
+			// never ours. Pushing it, or the frame it is in, would corrupt the
+			// free list, and the frame it displaced can never be found again
+			// -- inFlight stays high by one forever. That is an ownership
+			// invariant gone, so the queue is dead, not merely short a counter.
 			t.Stats.Foreign.Add(1)
-			t.fail(fmt.Errorf("%w: the driver freed address %#x, which is not in this queue's region",
+			t.fail(fmt.Errorf("%w: the driver freed address %#x, which is no buffer of this device",
 				packetio.ErrQueueFailed, va))
 			continue
 		}
-		frames = append(frames, t.frameOf(uint64(off)))
+		frames = append(frames, frame)
 	}
 	if len(frames) > 0 {
 		t.completed(len(frames))
@@ -878,6 +962,9 @@ func (t *Tx) frames(vas []uint64) []uint64 {
 //
 // The frames are this queue's own and nobody else sees them, so none of what
 // Transmit has to check about a caller's descriptor is in question here.
+//
+// A packet the driver does not take is gone: its frame goes back to the free list,
+// and build has to write it again.
 func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, error) {
 	if t.closed.Load() {
 		return 0, packetio.ErrClosed
@@ -901,8 +988,9 @@ func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, erro
 	sent := 0
 	if bad == 0 && built > 0 && !t.closed.Load() && t.dead.Load() == nil {
 		// build may have sent something itself, and then there is less room.
-		if offer := min(built, t.NumFreeSlots()); offer > 0 {
+		if offer := min(built, t.roomForOwn()); offer > 0 {
 			sent = t.cfg.Framer.SendFrames(frames[:offer], work.lens[:offer], work.mbufs[:offer], &t.Stats.Tx)
+			t.took(sent, offer)
 		}
 		if sent == 0 {
 			t.Stats.RingFull.Add(1)
@@ -918,11 +1006,12 @@ func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, erro
 	return sent, nil
 }
 
-// sendWork is what one SendFunc works with, for a batch as large as the ring.
+// sendWork is what one SendFunc or TransmitFrom works with, for a batch as large as the
+// ring.
 type sendWork struct {
 	frames []uint64 // where each frame starts
 	lens   []uint32 // of the packet in it
-	mbufs  []uint64 // for the Framer
+	mbufs  []uint64 // for C
 }
 
 func newSendWork(depth int) *sendWork {
@@ -950,14 +1039,14 @@ func (t *Tx) buildFrames(frames []uint64, lens []uint32, build func(i int, frame
 	return len(frames), 0
 }
 
-// takeFrames is AllocOwn without the descriptors.
+// takeFrames is what SendFunc allocates, without descriptors.
 func (t *Tx) takeFrames(count int, dst []uint64) []uint64 {
 	if count <= 0 || t.dead.Load() != nil {
 		return nil
 	}
-	slots, free := t.NumFreeSlots(), t.pool.Len()
+	slots, free := t.roomToBuild(), t.pool.Len()
 	switch {
-	case slots <= 0:
+	case slots == 0:
 		t.Stats.RingFull.Add(1)
 		return nil
 	case free == 0:
@@ -973,7 +1062,7 @@ func (t *Tx) sendFuncDescs(count int, build func(i int, frame []byte) int) (int,
 	// Taken out while build runs, as in SendFunc.
 	own := t.own
 	t.own = nil
-	descs := t.alloc(count, (*pool.Frames).PopOwn, &own)
+	descs := t.alloc(count, t.roomToBuild(), (*pool.Frames).PopOwn, &own)
 	defer func() { t.own = own }()
 	built := 0
 	for i := range descs {
@@ -990,7 +1079,11 @@ func (t *Tx) sendFuncDescs(count int, build func(i int, frame []byte) int) (int,
 		descs[i].Len = uint32(n)
 		built++
 	}
-	sent := t.Transmit(descs[:built])
+	offer := min(built, t.roomForOwn())
+	sent, _ := t.transmit(descs[:offer], nil, offer)
+	if offer > 0 {
+		t.took(sent, offer)
+	}
 	t.Free(descs[sent:])
 	return sent, nil
 }

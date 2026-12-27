@@ -359,6 +359,7 @@ func TestEveryLengthOverVeth(t *testing.T) {
 				}
 			})
 			crossAll(t, "out", d.TxQueue(0), k.RxQueue(0), most, d.Info().Frames)
+			crossAll(t, "from", d.TxQueue(0), k.RxQueue(0), most, d.Info().Frames)
 			// The kernel puts its own header in the ring frame, so what comes
 			// in through this driver stops a little short.
 			crossAll(t, "in", k.TxQueue(0), d.RxQueue(0), most-176, d.Info().Frames)
@@ -438,13 +439,27 @@ func crossAll(t *testing.T, way string, tx packetio.TxQueue, rx packetio.RxQueue
 			got[n] = true
 		})
 	}
+	send := func(n, count int) (int, error) {
+		return tx.SendFunc(count, func(i int, b []byte) int { return fill(b, n+i) })
+	}
+	if way == "from" {
+		out := make([]byte, 8*(most+1))
+		send = func(n, count int) (int, error) {
+			from := make([]packetio.Desc, count)
+			for i := range from {
+				from[i] = packetio.Desc{Addr: uint64(i*(most+1) + i%2), Len: uint32(n + i)}
+				fill(out[from[i].Addr:], n+i)
+			}
+			return tx.(packetio.BatchTransmitter).TransmitFrom(out, from)
+		}
+	}
 	deadline := time.Now().Add(20 * time.Second)
 	for round := 0; round < 4 || len(got) < most-59; round++ {
 		for n := 60; n <= most; {
 			if time.Now().After(deadline) {
 				t.Fatalf("%s: %d of %d lengths arrived", way, len(got), most-59)
 			}
-			k, err := tx.SendFunc(min(8, most+1-n), func(i int, b []byte) int { return fill(b, n+i) })
+			k, err := send(n, min(8, most+1-n))
 			if err != nil {
 				t.Fatal(err)
 			}

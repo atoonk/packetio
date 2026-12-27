@@ -291,6 +291,20 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 	return t.SendFunc(count, build)
 }
 
+// TransmitFrom implements packetio.BatchTransmitter. Like SendFunc it runs against one
+// ring, and the next call takes the next.
+func (q *TxQueue) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
+	if q.closed.Load() {
+		return 0, packetio.ErrClosed
+	}
+	q.autoPin()
+	t := q.qs[q.next]
+	if q.next++; q.next == len(q.qs) {
+		q.next = 0
+	}
+	return t.TransmitFrom(mem, from)
+}
+
 // Err reports that the queue is out of service, or nil. Safe to call from a
 // monitoring goroutine while the queue's own goroutine drives it.
 //
@@ -298,8 +312,9 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 // take and says so by taking less, and the counters name the reason. What
 // does land here, and stays forever, is any event after which this backend
 // can no longer prove where every frame is -- an address from outside the
-// region, or a free that did not fit the returned ring and was lost. Such a
-// queue refuses further work; close the device and open a new one.
+// region, or a free that did not fit the returned ring and was lost. The
+// hardware ring it happened on sends nothing more, but others behind the same
+// queue may. Stop using the queue, close the device and open a new one.
 func (q *TxQueue) Err() error {
 	if q.closed.Load() {
 		return packetio.ErrClosed
@@ -672,4 +687,5 @@ var (
 	_ packetio.RxQueue            = (*RxQueue)(nil)
 	_ packetio.OffloadTransmitter = (*TxQueue)(nil)
 	_ packetio.BatchReceiver      = (*RxQueue)(nil)
+	_ packetio.BatchTransmitter   = (*TxQueue)(nil)
 )

@@ -43,7 +43,7 @@ func TestEveryQueueIsItsOwnHardwareQueue(t *testing.T) {
 	want := map[string]uint64{}
 	for i, q := range tx {
 		if !dpdk.HasC(q) {
-			t.Errorf("transmit queue %d has no Sender", i)
+			t.Errorf("transmit queue %d has no Sender or no Copier", i)
 		}
 		inC, inGo := 1+i, 10*(1+i)
 		if n := q.Transmit(alloc(t, q.Alloc(inC), inC)); n != inC {
@@ -52,7 +52,14 @@ func TestEveryQueueIsItsOwnHardwareQueue(t *testing.T) {
 		if n, err := q.TransmitOffload(alloc(t, q.Alloc(inGo), inGo), make([]packetio.Offload, inGo)); n != inGo {
 			t.Fatalf("transmit queue %d sent %d of %d with offloads: %v", i, n, inGo, err)
 		}
-		want[fmt.Sprintf("tx_q%d_packets", i)] = uint64(inC + inGo)
+		copies := make([]packetio.Desc, 3+i)
+		for k := range copies {
+			copies[k].Len = 60
+		}
+		if n, err := q.TransmitFrom(make([]byte, 60), copies); n != len(copies) || err != nil {
+			t.Fatalf("transmit queue %d sent %d of %d copies: %v", i, n, len(copies), err)
+		}
+		want[fmt.Sprintf("tx_q%d_packets", i)] = uint64(inC + inGo + len(copies))
 	}
 	for i, q := range rx {
 		if !dpdk.HasC(q) {

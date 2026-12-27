@@ -207,8 +207,8 @@ func (p *Frames) Push(addr uint64) {
 }
 
 // PushAll is Push for a whole batch, where nothing has to be looked at frame by
-// frame but the address: each is origin and the start of a frame, checked as Push
-// checks it. It returns false, and has done nothing, unless all of them are frames
+// frame but the address: each is origin and exactly the start of a frame, at any
+// distance. It returns false, and has done nothing, unless all of them are frames
 // of this pool that may simply go back. The caller then takes them one at a time.
 func (p *Frames) PushAll(addrs []uint64, origin uint64) bool {
 	n := len(p.free)
@@ -217,10 +217,10 @@ func (p *Frames) PushAll(addrs []uint64, origin uint64) bool {
 	}
 	free := p.free[n : n+len(addrs)]
 	origin += p.base
-	size, mask := p.end-p.base, p.startMask
+	size, spacing := p.end-p.base, p.spacing
 	for i, addr := range addrs {
 		at := addr - origin
-		if at >= size || at&mask != 0 {
+		if at >= size || at != spacing.Base(at) {
 			return false
 		}
 		free[i] = at + p.base

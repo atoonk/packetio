@@ -61,6 +61,14 @@ struct pio_tx_count {
 uint32_t pio_tx_frames(const struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
 		       uint64_t *mbufs, uint32_t n, struct pio_tx_count *c);
 
+/* pio_tx_copy is pio_tx_frames for packets that are in mem: it copies the packet of
+ * each entry into the frame of the same number, and stops at the first entry that is
+ * not a whole packet inside mem that fits a frame. t->valid is how many there are
+ * before that. */
+uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
+		     const struct pio_desc *from, const uint64_t *frames, uint32_t n,
+		     uint64_t *mbufs, struct pio_tx_count *c);
+
 /* pio_rx is one hardware receive queue, and what the last pio_rx_recv did. f covers the
  * queue's own frames and no others, which start first bytes into the memory that
  * descriptors count from. */
@@ -75,7 +83,8 @@ struct pio_rx {
 	uint64_t bytes;      /* in the packets described */
 };
 
-/* The bits of pio_desc.options pio_rx_recv sets. */
+/* The bits of pio_desc.options pio_rx_recv sets, and the one pio_tx_copy refuses. */
+#define PIO_OPT_CONTINUED      (1u << 0)
 #define PIO_OPT_CHECKSUM_OK    (1u << 1)
 #define PIO_OPT_L3_CHECKSUM_OK (1u << 2)
 

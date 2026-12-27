@@ -163,6 +163,7 @@ func (f *fakePMD) TxBurst(mbufs []uint64) int {
 		f.sent += n
 		if f.watch {
 			for _, va := range mbufs {
+				f.look(va)
 				f.sentBytes = append(f.sentBytes, bytes.Clone(f.packet(va)))
 			}
 		}
@@ -180,10 +181,26 @@ func (f *fakePMD) TxBurst(mbufs []uint64) int {
 	f.sent += n
 	if f.watch {
 		for _, va := range mbufs[:n] {
+			f.look(va)
 			f.sentBytes = append(f.sentBytes, bytes.Clone(f.packet(va)))
 		}
 	}
 	return n
+}
+
+// look checks what drivers rely on in an mbuf they are given.
+func (f *fakePMD) look(va uint64) {
+	m := int(va - f.regionVA)
+	pool := mbuf.Pool(f.region, m)
+	if err := checkMbuf(f.region, m, pool); err != nil && f.fault == nil {
+		f.fault = err
+	}
+	if mbuf.OlFlags(f.region, m) == ^uint64(0) && f.fault == nil {
+		f.fault = errors.New("the driver was given the flags that free left there")
+	}
+	if f.returned[pool] == nil && f.fault == nil {
+		f.fault = fmt.Errorf("the driver was given an mbuf of pool %#x", pool)
+	}
 }
 
 func (f *fakePMD) Poke() {
@@ -238,6 +255,8 @@ func (f *fakePMD) unuse() int {
 	return n
 }
 
+var offsets = mbuf.Offsets()
+
 // free returns one mbuf to the pool it names, exactly as rte_mempool_put does.
 func (f *fakePMD) free(va uint64) {
 	m := int(va - f.regionVA)
@@ -246,6 +265,13 @@ func (f *fakePMD) free(va uint64) {
 	if r == nil {
 		panic("the driver freed an mbuf into a pool nothing registered")
 	}
+	// What drivers leave behind. Only one segment, no next one, one reference, the pool
+	// and that no other memory is attached are certain in an mbuf that has been freed.
+	f.region[m+offsets["port"]] ^= 0x55
+	binary.NativeEndian.PutUint16(f.region[m+offsets["data_off"]:], uint16(va>>7)|1)
+	binary.NativeEndian.PutUint32(f.region[m+offsets["pkt_len"]:], 0xdeadbeef)
+	binary.NativeEndian.PutUint16(f.region[m+offsets["data_len"]:], 0xbeef)
+	mbuf.SetOlFlags(f.region, m, ^mbuf.Elsewhere)
 	if !r.PushOne(va) {
 		panic("a returned ring overflowed: the backend sized it too small and lost a frame")
 	}
@@ -461,17 +487,19 @@ func (r *rig) txOffload(t testing.TB, poolVA uint64, first, n, depth int, csum, 
 	if err != nil {
 		t.Fatal(err)
 	}
+	*ret.head, *ret.tail = 1<<32-100, 1<<32-100 // the indices pass 2^32 one day
 	r.pmd.returned[poolVA] = ret
 	var sender DescSender
 	if r.sender != nil {
 		sender = r.sender(r, poolVA)
 	}
 	framer, _ := sender.(FrameSender)
+	copier, _ := sender.(Copier)
 	q, err := NewTx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,
 		Returned: ret, PMD: r.pmd,
-		Checksums: csum, TSO: tso, Sender: sender, Framer: framer,
+		Checksums: csum, TSO: tso, Sender: sender, Framer: framer, Copier: copier,
 	})
 	if err != nil {
 		t.Fatal(err)

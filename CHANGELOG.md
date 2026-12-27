@@ -11,9 +11,26 @@ frames and has nothing to recycle or free. In this release dpdk queues have them
 driver, copies them and hands the buffers back. Such a queue does not deliver a
 packet that is outside its own frames; it fails, and `Err` says why.
 
+**dpdk: `TransmitFrom` copies and sends in one call into C.** It costs less than
+`SendFunc` at every batch size, because nothing is called for each packet. On a device
+opened with transmit checksum offload it is `SendFunc` underneath, and costs the same.
+
+**dpdk: `SendFunc` offers the driver the whole batch.** It used to cut a batch to
+the room it knew of. Many drivers free finished packets only when they are given
+new ones, so there was more room than that, and the rest of the batch needed a
+second call. After the driver has refused some, `SendFunc` goes back to the room it
+knows of for a while, or it would build most of a batch for nothing each time.
+`TransmitFrom` does the same. `Alloc`, `Transmit` and `NumFreeSlots` have not
+changed. `NumInFlight`, and `in_flight` in the statistics, can now be up to twice the
+depth: some of those frames are finished, and have not been taken back yet.
+
 **dpdk: a driver may use a queue's buffer rings from another thread on arm64 too.**
 virtio-user does so when it reconnects. The Go side of the rings relied on the order
 in which x86 makes stores visible.
+
+**dpdk: an address from the driver that is not exactly one of the buffers it was given
+ends the queue.** `Err` says which address it was. One inside a buffer used to be
+rounded down to its start, so that a frame could have two owners.
 
 **dpdk: a packet that is not in the buffer the driver was given ends the queue.** Some
 drivers can attach other memory to a buffer, and the bytes behind the header are then

@@ -15,6 +15,7 @@ import (
 	"github.com/atoonk/packetio/dpdk/internal/burst/fakeport"
 	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
+	"github.com/atoonk/packetio/internal/batch"
 	"github.com/atoonk/packetio/internal/pool"
 )
 
@@ -78,6 +79,29 @@ func (s *fakeSender) SendFrames(frames []uint64, lens []uint32, scratch []uint64
 		s.pmd.fault = fmt.Errorf("the driver took %d, and the queue was told %d", taken, sent)
 	}
 	return sent
+}
+
+// Batches of TransmitFrom that C was given.
+var copiedInC int
+
+func (s *fakeSender) CopyFrames(mem []byte, from []packetio.Desc, frames, scratch []uint64, c *count.Tx) (valid, sent int) {
+	copiedInC++
+	good := 0
+	for good < len(frames) && batch.CheckFrom(mem, good, from[good], uint64(s.pmd.l.MaxPacket())) == nil {
+		good++
+	}
+	s.ready(good)
+	valid, sent = s.c.CopyFrames(mem, from, frames, scratch, c)
+	offered, taken := fakeport.Took()
+	if len(offered) != good || valid != good {
+		s.pmd.fault = fmt.Errorf("%d entries were good, C found %d, and the driver was offered %d", good, valid, len(offered))
+	}
+	if good > 0 {
+		if got := s.pmd.TxBurst(offered); got != taken || got != sent {
+			s.pmd.fault = fmt.Errorf("the driver took %d, and the queue was told %d", taken, sent)
+		}
+	}
+	return valid, sent
 }
 
 // ready has the pretend port take as many of n packets as the fake driver will.
@@ -171,7 +195,7 @@ func TestSendInCMatchesGo(t *testing.T) {
 		for i, r := range []*rig{a, b} {
 			r.pmd.accept, r.pmd.refuse, r.pmd.watch = accept, refuse, true
 			q := r.tx(t, poolB, 0, frames, depth)
-			sent, err := q.transmit(descs, nil)
+			sent, err := q.transmit(descs, nil, q.NumFreeSlots())
 			for j := range r.pmd.holding {
 				r.pmd.holding[j] -= r.regionVA
 			}

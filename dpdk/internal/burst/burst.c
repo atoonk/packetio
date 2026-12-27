@@ -286,6 +286,60 @@ static inline uint64_t pio_entries_bad(const struct pio_desc *d, uint64_t n, uin
 	return bad >> 63;
 }
 
+uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
+		     const struct pio_desc *from, const uint64_t *frames, uint32_t n,
+		     uint64_t *mbufs, struct pio_tx_count *c)
+{
+	const uint64_t mbuf0 = t->f.region + t->f.mbuf_off;
+	const uint64_t room = t->f.buf_len - RTE_PKTMBUF_HEADROOM;
+	struct rte_mempool *pool = (struct rte_mempool *)(uintptr_t)t->pool;
+	const uint16_t word[4] = { RTE_PKTMBUF_HEADROOM, 1, 1, RTE_MBUF_PORT_INVALID };
+	uint64_t rearm, bytes = 0;
+	uint32_t i, sent = 0;
+
+	memcpy(&rearm, word, sizeof(rearm));
+	for (i = 0; i < n; i++) {
+		struct rte_mbuf *m = (struct rte_mbuf *)(uintptr_t)(mbuf0 + frames[i]);
+		const uint64_t addr = from[i].addr, len = from[i].len, left = mem_len - addr;
+
+		if (i + PIO_TX_AHEAD < n) {
+			const char *next = (const char *)(uintptr_t)
+				(mbuf0 + frames[i + PIO_TX_AHEAD]);
+
+			__builtin_prefetch(next, 1);
+			__builtin_prefetch(next + offsetof(struct rte_mbuf, next), 1);
+			__builtin_prefetch(next + sizeof(*m) + RTE_PKTMBUF_HEADROOM, 1);
+		}
+		/* As in pio_entries_bad, and no longer than a frame, and whole. */
+		if (unlikely((addr | left | (left - len) | (len - 1) | (room - len)) >> 63 ||
+			     from[i].options & PIO_OPT_CONTINUED))
+			break;
+		pio_copy((uint8_t *)(m + 1) + RTE_PKTMBUF_HEADROOM, mem + addr, len);
+		/* The same stores as mbuf.PrepareTx. */
+		memcpy(&m->rearm_data, &rearm, sizeof(rearm));
+		m->ol_flags = 0;
+		m->pkt_len = len;
+		m->data_len = (uint16_t)len;
+		m->next = NULL;
+		m->pool = pool;
+		mbufs[i] = (uint64_t)(uintptr_t)m;
+		bytes += len;
+	}
+	t->valid = i;
+	if (i > 0)
+		sent = rte_eth_tx_burst(t->port, t->queue, (struct rte_mbuf **)mbufs, i);
+	if (unlikely(sent > i))
+		sent = 0; /* a driver that lies gets nothing recorded */
+	while (i > sent) /* from the caller's entries: the mbufs are not read again */
+		bytes -= from[--i].len;
+
+	pio_count(&c->packets, sent);
+	pio_count(&c->bytes, bytes);
+	pio_count(&c->batches, sent > 0);
+	pio_count((uint64_t *)&c->in_flight, (uint64_t)sent);
+	return sent;
+}
+
 void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 		 struct pio_desc *into, uint64_t entries, uint32_t max, uint64_t *mbufs)
 {

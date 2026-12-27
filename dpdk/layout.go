@@ -81,7 +81,7 @@ func divide(port eal.Port, counts []int, txRings, ringsPerQueue, txDepth int) []
 		s := share{first: first, frames: n, ring: ringSize(n)}
 		if i < txRings {
 			s.name = fmt.Sprintf("piotx%d_%d_%d", port, i/ringsPerQueue, i%ringsPerQueue)
-			s.ring = ringSize(max(n, txDepth))
+			s.ring = ringSize(max(n, 2*txDepth))
 		} else {
 			s.name = fmt.Sprintf("piorx%d_%d", port, i-txRings)
 		}

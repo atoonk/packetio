@@ -178,6 +178,7 @@ func TestSendFuncCallbackMayUseTheQueue(t *testing.T) {
 func TestSendFuncCallbackMayFillTheRing(t *testing.T) {
 	for inner, want := range map[int]int{16: 0, 10: 6} {
 		r := newRigC(t, 64)
+		r.pmd.ring = txRing{16, onRequest}
 		q := r.tx(t, poolA, 0, 64, 16)
 		sent := 0
 		n, err := q.SendFunc(16, func(i int, _ []byte) int {
@@ -186,11 +187,7 @@ func TestSendFuncCallbackMayFillTheRing(t *testing.T) {
 			}
 			return 60
 		})
-		// On a full ring one more may be offered, see NumFreeSlots.
-		if inner == 16 && n == 1 {
-			n = 0
-		}
-		if sent != inner || n != want || err != nil || q.NumInFlight() > 17 {
+		if sent != inner || n != want || err != nil || q.NumInFlight() != 16 {
 			t.Errorf("%d in the callback, %d after it, want %d and %d, %d in flight, %v", sent, n, inner, want, q.NumInFlight(), err)
 		}
 		if q.NumFreeFrames()+q.NumInFlight() != 64 {

@@ -174,8 +174,8 @@ Check what the link expects before blaming the card.
 
 **Ownership failures are fatal, by design.** An address from outside the region,
 or a free that did not fit the returned ring, means the backend can no longer
-prove where every frame is. The queue latches `ErrQueueFailed` and refuses
-further work rather than quietly running short.
+prove where every frame is. `Err` returns `ErrQueueFailed` from then on. Stop using
+the queue, close the device and open a new one.
 
 **A received packet has to be in the buffer the driver was given.** Driver modes that
 attach other memory instead (`mprq_en=1` on mlx5, `rx_extmbuf_enable=1` on netvsc,
