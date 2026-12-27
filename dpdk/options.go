@@ -167,15 +167,35 @@ func WithTxDepth(n int) Option { return func(c *config) { c.txDepth = n } }
 // WithRxDepth sets how many buffers a receive queue may have outstanding.
 func WithRxDepth(n int) Option { return func(c *config) { c.rxDepth = n } }
 
-// WithFrames sets how many frames the region holds. Without it there are enough
-// for every queue to have twice its depth.
+// WithFrames sets how many frames the region holds.
 //
-// Every queue gets what it needs for its depth, and the rest is shared out. Open
-// refuses a count the queues cannot work in rather than silently raising it: a
-// transmit queue needs a frame for every place in each of its rings, and a
-// receive queue its depth and 64 more, or twice its depth where that is less.
-// That is the least a device can work with. It does not promise that no packet is
-// dropped: a program that keeps received frames for a while needs more.
+// Without it every transmit ring gets at least twice its depth, and every receive
+// queue twice its depth or
+//
+//	fill = receive depth + spare + transmit depth x rings per queue x fed
+//
+// if that is more. fed is how many transmit queues it feeds, taken to be the
+// transmit queues divided by the receive queues, rounded up, and spare is 64, or
+// the receive depth where that is less. So one busy receive queue can fill every
+// ring it sends its frames on, which some drivers need before they give any back.
+// That holds up to 2097152 frames, the most a device can have. If Info().Frames
+// says so many, the receive queues may have fewer, and sending received frames on
+// without a copy can stop for good. Use fewer or shallower queues then, or copy.
+//
+// A program that sends one receive queue's frames on more transmit queues than
+// that has to ask for more, or it can stop for good. What is left over is shared by
+// all queues alike, so it is not enough to add the difference once:
+//
+//	frames = Info().Frames without this option
+//	         + (transmit queues x rings per queue + receive queues) x missing
+//	missing = transmit depth x rings per queue x (queues really fed - fed)
+//
+// Open refuses a count the queues cannot work in rather than silently raising it:
+// each ring and receive queue needs its depth and 64 more, or twice its depth where
+// that is less. That is what it takes to open the device, to send, to receive and
+// to forward by copying. To send received frames on without a copy, the receive
+// queues need fill frames each. A program that keeps received frames for a while
+// needs those too.
 func WithFrames(n int) Option {
 	return func(c *config) { c.frames, c.framesSet = n, true }
 }

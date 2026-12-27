@@ -184,7 +184,7 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 			"and %d is the most this backend opens", cfg.txQueues, rings, cfg.txQueues*rings, maxQueues)
 	}
 
-	frames, counts, err := shareFrames(cfg, cfg.txQueues*rings)
+	frames, counts, err := shareFrames(cfg, rings)
 	if err != nil {
 		return nil, err
 	}
