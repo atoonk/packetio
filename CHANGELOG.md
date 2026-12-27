@@ -1,6 +1,56 @@
 # Changelog
 
-## Unreleased
+## v0.1.17
+
+**dpdk: `Poll` reports a receive queue that has failed.** It reported no packets,
+as on a quiet link, and with a negative timeout it waited for ever. It now
+returns the error `Err` has, once the packets received before the failure are
+handed over.
+
+**dpdk: a queue depth of 65536 or more is refused.** DPDK counts descriptors in
+sixteen bits, so 65536 reached the driver as zero: the device opened, and then
+sent nothing and reported nothing. `Open` now refuses such a depth and says that
+32768 is the most.
+
+**Do not assume that `Region.FrameSize()` is a power of two.** It never was a
+promise, but the examples `l3fwd`, `dpdk/l3fwd` and `sweep` turned it into a
+shift to find the end of a frame. They now call `Region.Writable`, and the
+documentation of `Region` says what each method is for: `FrameSize` is the
+distance between frames, `Writable` the room a packet has, and
+`Capabilities.MaxFrameSize` the largest packet. If your code computes
+`TrailingZeros(FrameSize())` or masks an address with `FrameSize()-1`, perhaps
+because it started as one of those examples, change it: from v0.2.0 the
+DPDK backend uses distances that are not powers of two.
+
+    // before
+    shift := bits.TrailingZeros(uint(region.FrameSize()))
+    end := (d.Addr>>shift + 1) << shift
+    buf := region.Bytes()[d.Addr:end:end]
+
+    // after
+    buf := region.Writable(d)
+
+Where you need the number of the frame, for a table with one entry a frame, it is
+`d.Addr / uint64(region.FrameSize())`. The frame starts at that number times
+`FrameSize()`.
+
+**dpdk: a received packet has to lie in its own buffer.** The offset and length
+a driver reports were checked against the frame the resulting address is in. An
+offset far enough off could name a place in another frame, pass, and hand out a
+frame that belongs to somebody else, while the one delivered was lost. It is now
+measured in the buffer that was delivered, and counted as `bad_len` otherwise.
+No driver is known to do this.
+
+**dpdk: a refused chained packet gives back all of its buffers.** This backend
+refuses a packet that spans several mbufs, which its configuration keeps from
+arriving. Only the first buffer went back to the pool, so a driver that sent
+such packets anyway would have drained the receive queue a buffer or two at a
+time, with nothing but the `chained` counter to show for it. Found by the
+randomised ownership test once its driver sent real chains; not seen on a NIC. A
+chain that does not add up, such as one that loops or names another queue's
+buffer, gives nothing back and fails the queue with `ErrQueueFailed`.
+
+## v0.1.11 to v0.1.14
 
 **afpacket: `WithLowLatency`, a receive ring that wakes its reader for every
 packet.** The default TPACKET_V3 ring hands packets over a block at a time,

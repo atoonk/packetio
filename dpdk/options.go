@@ -74,6 +74,11 @@ const maxFrames = 1 << 21
 // maxFrameSize is what fits the mbuf's sixteen-bit data_off and data_len.
 const maxFrameSize = 1 << 16
 
+// maxDepth is the deepest queue DPDK can be asked for: it counts descriptors,
+// and the packets of a burst, in sixteen bits. Depths being powers of two, the
+// deepest that fits is 32768.
+const maxDepth = 1<<16 - 1
+
 func (c *config) validate() error {
 	switch {
 	case c.txQueues < 0 || c.rxQueues < 0:
@@ -89,6 +94,9 @@ func (c *config) validate() error {
 		return fmt.Errorf("dpdk: a transmit queue of %d, which must be a power of two", c.txDepth)
 	case c.rxDepth <= 0 || c.rxDepth&(c.rxDepth-1) != 0:
 		return fmt.Errorf("dpdk: a receive queue of %d, which must be a power of two", c.rxDepth)
+	case c.txDepth > maxDepth || c.rxDepth > maxDepth:
+		return fmt.Errorf("dpdk: a transmit queue of %d and a receive queue of %d, and 32768 is "+
+			"the deepest DPDK can be asked for", c.txDepth, c.rxDepth)
 	case c.frameSize > maxFrameSize:
 		// Above this the per-packet lengths the driver is given -- data_off
 		// and data_len -- no longer fit the sixteen bits the mbuf has for
@@ -153,7 +161,7 @@ func WithQueues(n int) Option { return func(c *config) { c.txQueues, c.rxQueues 
 func WithRingsPerQueue(n int) Option { return func(c *config) { c.ringsPerQueue = n } }
 
 // WithTxDepth and WithRxDepth set the driver's descriptor ring depths, in
-// packets. Both must be powers of two.
+// packets. Both must be powers of two, and 32768 is the most.
 func WithTxDepth(n int) Option { return func(c *config) { c.txDepth = n } }
 
 // WithRxDepth sets how many buffers a receive queue may have outstanding.

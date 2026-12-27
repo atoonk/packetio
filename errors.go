@@ -8,8 +8,9 @@ var (
 	ErrClosed = errors.New("packetio: closed")
 
 	// ErrQueueFailed is returned when the hardware reported an error that put
-	// the queue out of service. The queue accepts no further work; close it and
-	// open a new one.
+	// the queue out of service. It is permanent: the queue never works again,
+	// and trying again only gives the same error. Stop using the queue, close
+	// the device and open it again.
 	ErrQueueFailed = errors.New("packetio: queue failed")
 
 	// ErrBadLength is returned when a build callback reports a length outside

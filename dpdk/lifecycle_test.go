@@ -676,3 +676,26 @@ func vethPair(t *testing.T) (name, peer string) {
 	}
 	return name, peer
 }
+
+// DPDK counts descriptors in sixteen bits, so a depth of 65536 reached the
+// driver as none: a queue that opened, and then never took a packet or an error.
+func TestDepthsDPDKCannotCountAreRefused(t *testing.T) {
+	needRoot(t)
+	for _, o := range []dpdk.Option{dpdk.WithTxDepth(1 << 16), dpdk.WithRxDepth(1 << 16), dpdk.WithTxDepth(1 << 17)} {
+		d, err := open(t, dpdk.WithFrames(1<<19), dpdk.WithFrameSize(512), dpdk.WithMTU(100), o)
+		if err == nil {
+			d.Close()
+			t.Error("a queue deeper than DPDK can count was opened")
+		} else if !strings.Contains(err.Error(), "32768") {
+			t.Errorf("refused, but not for its depth: %v", err)
+		}
+	}
+	d, err := open(t, dpdk.WithFrames(1<<17), dpdk.WithFrameSize(512), dpdk.WithMTU(100), dpdk.WithTxDepth(1<<15))
+	if err != nil {
+		t.Skipf("this device does not take a queue of 32768: %v", err)
+	}
+	defer d.Close()
+	if n := d.TxQueue(0).NumFreeSlots(); n != 1<<15 {
+		t.Errorf("a queue of 32768 has %d free slots", n)
+	}
+}

@@ -722,6 +722,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 	}
 
 	q.descs = q.descs[:0]
+	bufLen := uint64(q.l.BufferLen())
 	bytes, taken := uint64(0), 0
 	for _, va := range q.burst[:got] {
 		off, ok := q.offsetOfVA(va)
@@ -734,15 +735,15 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 				packetio.ErrQueueFailed, va))
 			continue
 		}
-		taken++
 		frame := q.frameOf(uint64(off))
 		m := int(frame) + q.l.ObjHeader
 		dataOff, nbSegs, dataLen, flags := mbuf.RxRead(q.region, m)
 		if nbSegs != 1 {
 			q.Stats.Chained.Add(1)
-			q.pool.Push(frame)
+			taken += q.giveBackChain(va)
 			continue
 		}
+		taken++
 		d := packetio.Desc{
 			Addr: frame + q.bufStart + uint64(dataOff),
 			Len:  uint32(dataLen),
@@ -752,7 +753,11 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 		// would hand the caller a descriptor running past its frame, and on a
 		// forwarding path straight back to a transmit queue as an instruction
 		// to put the neighbouring frames on the wire.
-		if !q.descOK(d) {
+		//
+		// Measured in the buffer the driver delivered, not in whichever frame
+		// the address is in: an offset wild enough to reach another frame's
+		// buffer names a packet somebody else owns.
+		if within := uint64(dataOff); within >= bufLen || uint64(dataLen)-1 >= bufLen-within {
 			q.Stats.BadLen.Add(1)
 			q.pool.Push(frame)
 			continue
@@ -781,6 +786,55 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 		q.Stats.Batches.Add(1)
 	}
 	return q.descs
+}
+
+// giveBackChain returns every frame of a chained packet to the free list and
+// reports how many there were. Each segment is a buffer this queue posted, so
+// one that is not returned here is never seen again.
+//
+// The whole chain is checked before any of it is returned. One that does not
+// add up says nothing certain about who owns its frames, so the queue fails and
+// they stay counted as the driver's.
+func (q *Rx) giveBackChain(head uint64) int {
+	segs, err := q.checkChain(head)
+	if err != nil {
+		q.fail(fmt.Errorf("%w: the driver delivered a chained packet %w", packetio.ErrQueueFailed, err))
+		return 0
+	}
+	for va, n := head, 0; n < segs; n++ {
+		m := int(va - q.cfg.RegionVA)
+		va = mbuf.Next(q.region, m)
+		q.pool.Push(q.frameOf(uint64(m)))
+	}
+	return segs
+}
+
+// checkChain reports how many segments a chained packet has, or why its frames
+// cannot be returned. Every address must be the mbuf of one of this queue's
+// frames, and the chain must end exactly where its first segment says. A chain
+// that does end never meets the same frame twice, so that is not looked for.
+func (q *Rx) checkChain(head uint64) (int, error) {
+	segs := 0
+	for va, n := head, 0; ; n++ {
+		off, ok := q.offsetOfVA(va)
+		if !ok || !q.Owns(uint64(off)) || uint64(off)&q.frameMask != uint64(q.l.ObjHeader) ||
+			mbuf.Pool(q.region, off) != q.cfg.PoolVA {
+			q.Stats.Foreign.Add(1)
+			return 0, fmt.Errorf("with segment %d at address %#x, which is not one of this queue's buffers", n, va)
+		}
+		if n == 0 {
+			segs = int(mbuf.NbSegs(q.region, off))
+			if segs < 2 || segs > q.cfg.Frames {
+				return 0, fmt.Errorf("of %d segments, and the queue has %d buffers", segs, q.cfg.Frames)
+			}
+		}
+		va = mbuf.Next(q.region, off)
+		if last := n == segs-1; last != (va == 0) {
+			return 0, fmt.Errorf("of %d segments, and segment %d has next %#x", segs, n, va)
+		} else if last {
+			return segs, nil
+		}
+	}
 }
 
 // Recycle returns received frames to the free list.

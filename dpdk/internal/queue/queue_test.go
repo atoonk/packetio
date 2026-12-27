@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/atoonk/packetio"
@@ -435,33 +436,19 @@ func TestChainedPacketsAreRefused(t *testing.T) {
 	q.Fill(32)
 	free := q.NumFreeFrames()
 
-	pkt := make([]byte, 64)
-	r.pmd.deliver(pkt)
-	// Deliver it, then make it look chained before the queue reads it: the
-	// fake driver writes nb_segs when it fills the buffer, so reach in.
-	out := make([]uint64, 1)
-	if n := r.pmd.RxBurst(out); n != 1 {
-		t.Fatal("the driver delivered nothing")
+	r.pmd.chained = true
+	r.pmd.deliver(make([]byte, 64), make([]byte, 64)) // of two buffers and of three
+	if got := q.Receive(4); len(got) != 0 {
+		t.Errorf("chained packets were delivered as %d descriptors", len(got))
 	}
-	m := int(out[0] - r.regionVA)
-	mbuf.PrepareTx(r.region, m, mbuf.Pool(r.region, m), uint16(r.l.Headroom), 64)
-	setNbSegs(r.region, m, 2)
-	r.pmd.pending = nil
-	// Hand it to the queue by putting it back where a burst would find it.
-	r.pmd.held = append(r.pmd.held, out[0])
-	r.pmd.deliver(pkt)
-
-	// The chained frame is the one already filled; receive it directly.
-	q.cfg.PMD = &oneShotPMD{va: out[0]}
-	got := q.Receive(4)
-	if len(got) != 0 {
-		t.Errorf("a chained packet was delivered as %d descriptors", len(got))
+	if q.Stats.Chained.Load() != 2 {
+		t.Errorf("Chained = %d, want 2", q.Stats.Chained.Load())
 	}
-	if q.Stats.Chained.Load() != 1 {
-		t.Errorf("Chained = %d, want 1", q.Stats.Chained.Load())
+	if q.NumFreeFrames() != free+5 || q.NumOutstanding() != 32-5 {
+		t.Errorf("%d frames came back with %d outstanding, want 5 and 27", q.NumFreeFrames()-free, q.NumOutstanding())
 	}
-	if q.NumFreeFrames() != free+1 {
-		t.Errorf("the chained packet's frame did not go back to the pool")
+	if err := q.Dead(); err != nil {
+		t.Errorf("a refused packet failed the queue: %v", err)
 	}
 }
 
@@ -480,11 +467,6 @@ func (p *oneShotPMD) RxBurst(out []uint64) int {
 	p.done = true
 	out[0] = p.va
 	return 1
-}
-
-func setNbSegs(b []byte, m int, n uint16) {
-	b[m+20] = byte(n)
-	b[m+21] = byte(n >> 8)
 }
 
 // An address the driver returns that this region does not contain must be
@@ -739,5 +721,122 @@ func TestRejectedBurstIsNotCountedAsABatch(t *testing.T) {
 	}
 	if c := rx.Stats.Chained.Load(); c == 0 {
 		t.Error("the refusal was not counted as chained")
+	}
+}
+
+// A chain that does not add up proves nothing about who owns its frames: none
+// may go back to the pool, and the queue must say that it has failed.
+func TestAChainThatDoesNotAddUp(t *testing.T) {
+	type rigged struct {
+		*rig
+		a, b, c, other uint64 // three of the queue's mbufs, and another queue's
+	}
+	link := func(r rigged, segs uint16, chain ...uint64) {
+		mbuf.SetNbSegs(r.region, int(chain[0]-r.regionVA), segs)
+		for i, va := range chain[:len(chain)-1] {
+			mbuf.SetNext(r.region, int(va-r.regionVA), chain[i+1])
+		}
+	}
+	for _, c := range []struct {
+		name    string
+		chain   func(r rigged)
+		foreign uint64
+	}{
+		{"loops to itself", func(r rigged) { link(r, 2, r.a, r.a) }, 0},
+		{"loops to itself, one buffer claimed too many", func(r rigged) { link(r, 3, r.a, r.a) }, 0},
+		{"two buffers in a loop, two claimed", func(r rigged) { link(r, 2, r.a, r.b, r.a) }, 0},
+		{"two buffers in a loop, three claimed", func(r rigged) { link(r, 3, r.a, r.b, r.a) }, 0},
+		{"another queue's buffer", func(r rigged) { link(r, 3, r.a, r.b, r.other) }, 1},
+		{"another queue's buffer, with this pool's name on it", func(r rigged) {
+			link(r, 3, r.a, r.b, r.other)
+			mbuf.SetPool(r.region, int(r.other-r.regionVA), poolA)
+		}, 1},
+		{"outside the region", func(r rigged) { link(r, 2, r.a, testRegionVA-64) }, 1},
+		{"not aligned", func(r rigged) { link(r, 2, r.a, r.b+8) }, 1},
+		{"not aligned, with the pool's name where it would be", func(r rigged) {
+			link(r, 2, r.a, r.b+8)
+			mbuf.SetPool(r.region, int(r.b+8-r.regionVA), poolA)
+		}, 1},
+		{"another pool's name on it", func(r rigged) {
+			link(r, 2, r.a, r.b)
+			mbuf.SetPool(r.region, int(r.b-r.regionVA), poolB)
+		}, 1},
+		{"no buffers claimed", func(r rigged) { link(r, 0, r.a) }, 0},
+		{"no buffers claimed, in a loop", func(r rigged) { link(r, 0, r.a, r.a) }, 0},
+		{"shorter than claimed", func(r rigged) { link(r, 3, r.a, r.b) }, 0},
+		{"none of what is claimed", func(r rigged) { link(r, 2, r.a) }, 0},
+		{"longer than claimed", func(r rigged) { link(r, 2, r.a, r.b, r.c) }, 0},
+		{"more than the queue has", func(r rigged) { link(r, 9, r.a, r.b, r.c) }, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			r := newRig(t, 12)
+			q := r.rx(t, poolA, 0, 8, 8)
+			r.tx(t, poolB, 8, 4, 4)
+			q.Fill(8)
+			r.pmd.take() // takes four
+			h := r.pmd.held
+			for _, va := range h[:3] {
+				mbuf.PrepareTx(r.region, int(va-r.regionVA), poolA, uint16(r.l.Headroom), 60)
+			}
+			c.chain(rigged{r, h[0], h[1], h[2], r.regionVA + uint64(r.l.MbufOffset(9*r.l.FrameSize))})
+			q.cfg.PMD = &oneShotPMD{va: h[0]}
+			if got := q.Receive(4); len(got) != 0 {
+				t.Errorf("delivered as %d descriptors", len(got))
+			}
+			if err := q.Dead(); !errors.Is(err, packetio.ErrQueueFailed) {
+				t.Errorf("Dead() = %v, want ErrQueueFailed", err)
+			}
+			if q.NumFreeFrames() != 0 || q.NumOutstanding() != 8 || q.PoolRejected() != 0 {
+				t.Errorf("%d frames came back with %d outstanding and %d refused by the pool, want 0, 8 and 0",
+					q.NumFreeFrames(), q.NumOutstanding(), q.PoolRejected())
+			}
+			if q.Stats.Chained.Load() != 1 || q.Stats.Foreign.Load() != c.foreign {
+				t.Errorf("Chained = %d and Foreign = %d, want 1 and %d", q.Stats.Chained.Load(), q.Stats.Foreign.Load(), c.foreign)
+			}
+		})
+	}
+}
+
+// The driver says where in its buffer a packet starts. An offset past the end of
+// the buffer is refused wherever it lands, in the buffer of another frame too:
+// that frame has an owner already, and the one delivered would be lost.
+func TestAPacketOutsideItsBufferIsRefused(t *testing.T) {
+	const frames, length = 40, 60 // an offset reaches 32 frames of 2048 bytes
+	for _, first := range []int{0, 3} {
+		r := newRig(t, frames)
+		q := r.rx(t, poolA, first, frames-first, 8)
+		all := q.pool.Pop(frames, nil) // from now on every frame is the driver's
+		q.outstanding.Store(int64(len(all)))
+		refused := uint64(0)
+		for _, frame := range []uint64{all[0], all[len(all)-1]} {
+			m := r.l.MbufOffset(int(frame))
+			for off := 0; off < 1<<16; off++ {
+				mbuf.PrepareTx(r.region, m, poolA, uint16(off), length)
+				q.cfg.PMD = &oneShotPMD{va: r.regionVA + uint64(m)}
+				got := q.Receive(4)
+				if off+length <= r.l.BufferLen() {
+					if len(got) != 1 || got[0].Addr != uint64(r.l.BufferOffset(int(frame))+off) || got[0].Len != length {
+						t.Fatalf("frame at %d, offset %d: received %+v", frame, off, got)
+					}
+					q.Recycle(got)
+				} else {
+					refused++
+					if len(got) != 0 {
+						t.Fatalf("frame at %d, offset %d: delivered %+v, which is not in its buffer", frame, off, got)
+					}
+				}
+				// Either way that frame is back, and no other.
+				if back := q.pool.Pop(2, nil); len(back) != 1 || back[0] != frame {
+					t.Fatalf("frame at %d, offset %d: %d came back", frame, off, back)
+				}
+				if n := q.outstanding.Add(1); n != int64(len(all)) {
+					t.Fatalf("frame at %d, offset %d: %d frames outstanding, want %d", frame, off, n, len(all))
+				}
+			}
+		}
+		if n := q.Stats.BadLen.Load(); n != refused || q.PoolRejected() != 0 || q.Dead() != nil {
+			t.Errorf("%d packets counted as refused, want %d; the pool refused %d; %v",
+				n, refused, q.PoolRejected(), q.Dead())
+		}
 	}
 }

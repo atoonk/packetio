@@ -26,7 +26,6 @@ import (
 	"context"
 	"flag"
 	"fmt"
-	"math/bits"
 	"net"
 	"net/netip"
 	"os"
@@ -340,12 +339,7 @@ func worker(ctx context.Context, dev *dpdk.Device, index int, c config,
 		return err
 	}
 
-	// The region's bytes and frame size, taken once: going through the
-	// interface for every packet costs a call the compiler cannot inline and a
-	// divide to find the end of the frame, where this loop uses a shift.
 	region := rx.Region()
-	mem := region.Bytes()
-	frameShift := uint(bits.TrailingZeros(uint(region.FrameSize())))
 
 	out := make([]packetio.Desc, 0, c.batch)
 	drop := make([]packetio.Desc, 0, c.batch)
@@ -366,8 +360,8 @@ func worker(ctx context.Context, dev *dpdk.Device, index int, c config,
 		var dropped [forward.NumErrors]uint64
 		out, drop = out[:0], drop[:0]
 		for _, d := range descs {
-			end := (d.Addr>>frameShift + 1) << frameShift
-			buf := mem[d.Addr:end:end]
+			// The packet and the room behind it, which a longer header may use.
+			buf := region.Writable(d)
 			l3, dst, code := forward.Parse(buf[:d.Len], d.Options&packetio.OptL3ChecksumOK != 0)
 			if code != forward.ErrNone {
 				dropped[code]++

@@ -427,6 +427,9 @@ func (q *RxQueue) Fill(n int) int {
 // waiting means looking, and what it finds it keeps for the next Receive
 // because DPDK has no way to look without taking. Capabilities.BlockingPoll is
 // false, which is the standing warning that a negative timeout burns a core.
+//
+// Once the queue is out of service and what it had received is handed over, Poll
+// returns what Err does.
 func (q *RxQueue) Poll(timeout time.Duration) (int, error) {
 	if q.closed.Load() {
 		return 0, packetio.ErrClosed
@@ -442,6 +445,11 @@ func (q *RxQueue) Poll(timeout time.Duration) (int, error) {
 		}
 		if n > 0 {
 			return n, nil
+		}
+		// A queue that has failed will not receive again, and to a caller who
+		// only waits that is a quiet link.
+		if err := q.Err(); err != nil {
+			return 0, err
 		}
 		if timeout == 0 || (timeout > 0 && !time.Now().Before(deadline)) {
 			return 0, nil

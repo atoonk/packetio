@@ -370,7 +370,11 @@ func rxLoop(d packetio.Device, idx int, c config, packets *atomic.Uint64, stop <
 				// here (Capabilities.BlockingPoll); on the polling backends
 				// this is a spin with extra steps, which is why it is off by
 				// default and the cross-backend ladder does not use it.
-				q.Poll(100 * time.Millisecond)
+				if _, err := q.Poll(100 * time.Millisecond); err != nil {
+					// Permanent: this queue will not receive again.
+					fmt.Fprintf(os.Stderr, "receive queue %d: %v\n", idx, err)
+					return
+				}
 			}
 			continue
 		}
@@ -400,7 +404,6 @@ func fwdLoop(d packetio.Device, idx int, c config, fw *forwarder, packets *atomi
 
 	region := rx.Region()
 	mem := region.Bytes()
-	frameShift := uint(bits.TrailingZeros(uint(region.FrameSize())))
 
 	out := make([]packetio.Desc, 0, c.batch)
 	drop := make([]packetio.Desc, 0, c.batch)
@@ -435,11 +438,7 @@ func fwdLoop(d packetio.Device, idx int, c config, fw *forwarder, packets *atomi
 			if c.prefetchOn && di+8 < len(descs) {
 				prefetch.T0(unsafe.Pointer(&mem[descs[di+8].Addr]))
 			}
-			end := (desc.Addr>>frameShift + 1) << frameShift
-			if end > uint64(len(mem)) {
-				end = uint64(len(mem))
-			}
-			buf := mem[desc.Addr:end:end]
+			buf := region.Writable(desc)
 			l3, dst, code := forward.Parse(buf[:desc.Len], desc.Options&packetio.OptL3ChecksumOK != 0)
 			if code != forward.ErrNone {
 				drop = append(drop, desc)
