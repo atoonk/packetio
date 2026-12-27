@@ -452,11 +452,12 @@ func (r *rig) txOffload(t testing.TB, poolVA uint64, first, n, depth int, csum, 
 	if r.sender != nil {
 		sender = r.sender(r, poolVA)
 	}
+	framer, _ := sender.(FrameSender)
 	q, err := NewTx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,
 		Returned: ret, PMD: r.pmd,
-		Checksums: csum, TSO: tso, Sender: sender,
+		Checksums: csum, TSO: tso, Sender: sender, Framer: framer,
 	})
 	if err != nil {
 		t.Fatal(err)

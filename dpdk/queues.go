@@ -276,37 +276,7 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 	if q.next++; q.next == len(q.qs) {
 		q.next = 0
 	}
-	t.Complete(count + t.NumInFlight())
-
-	descs := t.AllocOwn(count)
-	if len(descs) == 0 {
-		return 0, nil
-	}
-	r := &region{d: q.dev}
-	built := 0
-	for i := range descs {
-		frame := r.Writable(descs[i])
-		n := build(i, frame)
-		if n == 0 {
-			// Nothing more to send: the batch ends here.
-			break
-		}
-		if n < 0 || n > len(frame) {
-			t.Free(descs)
-			return 0, fmt.Errorf("%w: %d bytes into a %d-byte frame",
-				packetio.ErrBadLength, n, len(frame))
-		}
-		descs[i].Len = uint32(n)
-		built++
-	}
-	if built < len(descs) {
-		t.Free(descs[built:])
-	}
-	sent := t.Transmit(descs[:built])
-	if sent < built {
-		t.Free(descs[sent:built])
-	}
-	return sent, nil
+	return t.SendFunc(count, build)
 }
 
 // Err reports that the queue is out of service, or nil. Safe to call from a

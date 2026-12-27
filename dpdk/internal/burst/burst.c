@@ -96,6 +96,58 @@ void pio_tx_send(struct pio_tx *t, const struct pio_desc *descs, uint32_t n,
 	t->bytes = bytes;
 }
 
+/* One writer, so a load and a store will do; relaxed atomics, so that a reader
+ * on another processor never sees half of one. */
+static inline void pio_count(uint64_t *p, uint64_t n)
+{
+	__atomic_store_n(p, __atomic_load_n(p, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
+}
+
+uint32_t pio_tx_frames(const struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
+		       uint64_t *mbufs, uint32_t n, struct pio_tx_count *c)
+{
+	const uint64_t mbuf0 = t->f.region + t->f.mbuf_off;
+	struct rte_mempool *pool = (struct rte_mempool *)(uintptr_t)t->pool;
+	const uint16_t word[4] = { RTE_PKTMBUF_HEADROOM, 1, 1, RTE_MBUF_PORT_INVALID };
+	uint64_t rearm, bytes = 0;
+	uint32_t i, sent;
+
+	memcpy(&rearm, word, sizeof(rearm));
+	for (i = 0; i < n; i++) {
+		struct rte_mbuf *m = (struct rte_mbuf *)(uintptr_t)(mbuf0 + frames[i]);
+		uint32_t len = lens[i];
+
+		if (i + PIO_TX_AHEAD < n) {
+			const char *next = (const char *)(uintptr_t)
+				(mbuf0 + frames[i + PIO_TX_AHEAD]);
+
+			__builtin_prefetch(next, 1);
+			__builtin_prefetch(next + offsetof(struct rte_mbuf, next), 1);
+		}
+		/* The same stores as mbuf.PrepareTx. */
+		memcpy(&m->rearm_data, &rearm, sizeof(rearm));
+		m->ol_flags = 0;
+		m->pkt_len = len;
+		m->data_len = (uint16_t)len;
+		m->next = NULL;
+		m->pool = pool;
+		mbufs[i] = (uint64_t)(uintptr_t)m;
+		bytes += len;
+	}
+
+	sent = rte_eth_tx_burst(t->port, t->queue, (struct rte_mbuf **)mbufs, n);
+	if (unlikely(sent > n))
+		sent = 0; /* a driver that lies gets nothing recorded */
+	while (n > sent)
+		bytes -= lens[--n];
+
+	pio_count(&c->packets, sent);
+	pio_count(&c->bytes, bytes);
+	pio_count(&c->batches, sent > 0);
+	pio_count((uint64_t *)&c->in_flight, (uint64_t)sent);
+	return sent;
+}
+
 /* How far ahead a received mbuf is fetched. The driver has just written most of
  * them, so this matters only where it has not. */
 #define PIO_RX_AHEAD 4

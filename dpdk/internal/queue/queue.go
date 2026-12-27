@@ -5,6 +5,7 @@ import (
 	"sync/atomic"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/internal/fifo"
 	"github.com/atoonk/packetio/internal/pool"
@@ -47,6 +48,18 @@ type PMD interface {
 // descriptors. Neither slice is kept.
 type DescSender interface {
 	SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, bytes uint64)
+}
+
+// FrameSender sends packets that are in the queue's own frames, so there is
+// nothing to check: it writes the mbuf of each, for the packet that starts after
+// the headroom and is as long as lens says, and offers them to the driver in one
+// burst. It returns how many the driver took. scratch has room for as many
+// addresses.
+//
+// It also counts, because the first locked instruction after a burst waits for
+// the write that told the NIC about it.
+type FrameSender interface {
+	SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *count.Tx) (sent int)
 }
 
 // DescReceiver does the whole of an ordinary receive in one call into C: one
@@ -105,6 +118,10 @@ type Config struct {
 	// NIC. Without it, and for every batch with an offload in it, the same
 	// work is done here in Go.
 	Sender DescSender
+
+	// Framer, where there is one, sends the batches of SendFunc that ask
+	// nothing of the NIC. Without it they go the way of Alloc and Transmit.
+	Framer FrameSender
 
 	// Receiver, where there is one, receives. Without it the same work is done
 	// here in Go.
@@ -303,10 +320,9 @@ func (b *base) Dead() error {
 // packet, so the cost on the packet path is a handful of uncontended atomic
 // adds per burst -- the same arrangement the mlx5 backend runs at line rate.
 type TxStats struct {
-	Packets   atomic.Uint64
-	Bytes     atomic.Uint64
-	Completed atomic.Uint64
-	Batches   atomic.Uint64
+	// InFlight in here is how many frames the driver took and has not given
+	// back, as far as this queue has looked.
+	count.Tx
 	RingFull  atomic.Uint64
 	PoolEmpty atomic.Uint64
 	BadDesc   atomic.Uint64
@@ -320,11 +336,9 @@ type TxStats struct {
 // Tx is one transmit queue.
 type Tx struct {
 	base
-	// inFlight is how many frames the driver took and reclaim has not seen
-	// come back.
-	inFlight atomic.Int64
-	batch    []packetio.Desc // for the Sender
-	joined   []*Tx           // with this one, or nil; see Join
+	batch  []packetio.Desc // for the Sender
+	work   *sendWork       // for the Framer; nil while SendFunc has it
+	joined []*Tx           // with this one, or nil; see Join
 
 	// own is what AllocOwn returns. It is not descs, because the caller may
 	// still be using what Alloc returned.
@@ -350,6 +364,9 @@ func NewTx(cfg Config) (*Tx, error) {
 	t.own = make([]packetio.Desc, 0, cap(t.descs))
 	if cfg.Sender != nil {
 		t.batch = make([]packetio.Desc, cfg.Depth)
+	}
+	if cfg.Framer != nil {
+		t.work = newSendWork(cfg.Depth)
 	}
 	return t, nil
 }
@@ -598,7 +615,7 @@ func (t *Tx) recordBurst(built, sent int, bytes uint64, refused error) (int, err
 		t.Stats.RingFull.Add(1)
 		return 0, nil
 	}
-	t.inFlight.Add(int64(sent))
+	t.Stats.InFlight.Add(int64(sent))
 	t.Stats.Packets.Add(uint64(sent))
 	t.Stats.Bytes.Add(bytes)
 	t.Stats.Batches.Add(1)
@@ -625,7 +642,7 @@ func (t *Tx) NumFreeSlots() int {
 	if t.closed.Load() {
 		return 0
 	}
-	n := t.cfg.Depth - int(t.inFlight.Load()) - t.held.Len()
+	n := t.cfg.Depth - int(t.Stats.InFlight.Load()) - t.held.Len()
 	if n > 0 {
 		return n
 	}
@@ -637,7 +654,7 @@ func (t *Tx) NumFreeSlots() int {
 
 // NumInFlight is how many frames were sent and have not been handed back:
 // those the driver has, and those held for Reclaim.
-func (t *Tx) NumInFlight() int { return int(t.inFlight.Load() + t.heldN.Load()) }
+func (t *Tx) NumInFlight() int { return int(t.Stats.InFlight.Load() + t.heldN.Load()) }
 
 // NumHeld is how many finished frames of other queues wait for Reclaim.
 func (t *Tx) NumHeld() int { return int(t.heldN.Load()) }
@@ -691,9 +708,15 @@ func (t *Tx) Complete(max int) int {
 	if n == 0 {
 		return 0
 	}
+	// Mostly they are all this queue's own, and none that Reclaim would give the
+	// caller. Then they go from one list to the other as they are.
+	if vas := t.cfg.Returned.front(n); len(vas) == n && t.pool.PushAll(vas, t.mbufVA) {
+		t.cfg.Returned.drop(n)
+		t.completed(n)
+		return n
+	}
 	t.addrs = t.cfg.Returned.Pop(n, t.addrs[:0])
 	if t.pool.PushAll(t.addrs, t.mbufVA) {
-		// All this queue's own, and none that Reclaim would give the caller.
 		t.completed(n)
 		return n
 	}
@@ -765,7 +788,7 @@ func (t *Tx) ready(max int) int {
 	if t.closed.Load() || max <= 0 {
 		return 0
 	}
-	if t.cfg.Returned.Len() == 0 && t.inFlight.Load() > 0 {
+	if t.cfg.Returned.Len() == 0 && t.Stats.InFlight.Load() > 0 {
 		t.cfg.PMD.Poke()
 		t.Stats.Pokes.Add(1)
 	}
@@ -774,7 +797,7 @@ func (t *Tx) ready(max int) int {
 
 // completed counts frames that came back from the driver.
 func (t *Tx) completed(n int) {
-	t.inFlight.Add(-int64(n))
+	t.Stats.InFlight.Add(-int64(n))
 	t.Stats.Completed.Add(uint64(n))
 }
 
@@ -812,6 +835,124 @@ func (t *Tx) frames(vas []uint64) []uint64 {
 		t.completed(len(frames))
 	}
 	return frames
+}
+
+// SendFunc is the whole transmit cycle in one call: take back what the driver
+// has finished with, have build write up to count packets, and send them. build
+// gets the packet area of a frame and returns the length of what it wrote, or
+// zero to end the batch there. The result is how many packets the driver took.
+//
+// The frames are this queue's own and nobody else sees them, so none of what
+// Transmit has to check about a caller's descriptor is in question here.
+func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, error) {
+	if t.closed.Load() {
+		return 0, packetio.ErrClosed
+	}
+	if t.cfg.Framer == nil || t.cfg.Checksums {
+		return t.sendFuncDescs(count, build)
+	}
+	// Counted before build runs, which may ask how much room there is.
+	t.Complete(count + t.NumInFlight())
+
+	// Taken out while build runs, which may use the queue for something else,
+	// or even send with it.
+	work := t.work
+	t.work = nil
+	if work == nil {
+		work = newSendWork(t.cfg.Depth)
+	}
+	frames := t.takeFrames(count, work.frames[:0])
+	built, bad := t.buildFrames(frames, work.lens, build)
+
+	sent := 0
+	if bad == 0 && built > 0 && !t.closed.Load() && t.dead.Load() == nil {
+		// build may have sent something itself, and then there is less room.
+		if offer := min(built, t.NumFreeSlots()); offer > 0 {
+			sent = t.cfg.Framer.SendFrames(frames[:offer], work.lens[:offer], work.mbufs[:offer], &t.Stats.Tx)
+		}
+		if sent == 0 {
+			t.Stats.RingFull.Add(1)
+		}
+	}
+	for _, frame := range frames[sent:] {
+		t.pool.Push(frame)
+	}
+	t.work = work
+	if bad != 0 {
+		return 0, fmt.Errorf("%w: %d bytes into a %d-byte frame", packetio.ErrBadLength, bad, t.bufLen-uint64(t.l.Headroom))
+	}
+	return sent, nil
+}
+
+// sendWork is what one SendFunc works with, for a batch as large as the ring.
+type sendWork struct {
+	frames []uint64 // where each frame starts
+	lens   []uint32 // of the packet in it
+	mbufs  []uint64 // for the Framer
+}
+
+func newSendWork(depth int) *sendWork {
+	return &sendWork{make([]uint64, 0, depth), make([]uint32, depth), make([]uint64, depth)}
+}
+
+// buildFrames has build fill the frames, and keeps how long each packet is. It
+// returns how many there are, and the length that is not one, or zero.
+//
+// It does nothing else and is on its own because the compiler has to put away
+// and fetch back everything that is alive across the call of build.
+func (t *Tx) buildFrames(frames []uint64, lens []uint32, build func(i int, frame []byte) int) (built, bad int) {
+	lens = lens[:len(frames)]
+	room := t.bufLen - uint64(t.l.Headroom)
+	for i, frame := range frames {
+		at := frame + t.dataStart
+		n := build(i, t.region[at:at+room:at+room])
+		if uint64(n)-1 >= room {
+			return i, n
+		}
+		lens[i] = uint32(n)
+	}
+	return len(frames), 0
+}
+
+// takeFrames is AllocOwn without the descriptors.
+func (t *Tx) takeFrames(count int, dst []uint64) []uint64 {
+	if count <= 0 || t.dead.Load() != nil {
+		return nil
+	}
+	slots, free := t.NumFreeSlots(), t.pool.Len()
+	switch {
+	case slots <= 0:
+		t.Stats.RingFull.Add(1)
+		return nil
+	case free == 0:
+		t.Stats.PoolEmpty.Add(1)
+		return nil
+	}
+	return t.pool.PopOwn(min(count, slots, free), dst)
+}
+
+// sendFuncDescs is SendFunc by way of descriptors.
+func (t *Tx) sendFuncDescs(count int, build func(i int, frame []byte) int) (int, error) {
+	t.Complete(count + t.NumInFlight())
+	descs := t.AllocOwn(count)
+	built := 0
+	for i := range descs {
+		end := t.frameOf(descs[i].Addr) + t.bufStart + t.bufLen
+		frame := t.region[descs[i].Addr:end:end]
+		n := build(i, frame)
+		if n == 0 {
+			break // nothing more to send: the batch ends here
+		}
+		if n < 0 || n > len(frame) {
+			t.Free(descs)
+			return 0, fmt.Errorf("%w: %d bytes into a %d-byte frame", packetio.ErrBadLength, n, len(frame))
+		}
+		descs[i].Len = uint32(n)
+		built++
+	}
+	sent := t.Transmit(descs[:built])
+	t.Free(descs[sent:])
+	return sent, nil
 }
 
 // Free returns this queue's frames to the free list without transmitting them. A

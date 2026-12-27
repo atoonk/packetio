@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"slices"
 	"testing"
+	"unsafe"
 
 	"github.com/atoonk/packetio"
 )
@@ -266,7 +267,7 @@ func (w *mixedWorld) send(q *logical) {
 	n := r.Transmit(ds)
 	if n < len(ds) {
 		w.n.short++
-		if r.inFlight.Load() == 0 && r.held.Len() == r.cfg.Depth {
+		if r.Stats.InFlight.Load() == 0 && r.held.Len() == r.cfg.Depth {
 			w.n.pressed++
 		}
 	}
@@ -295,30 +296,31 @@ func (q *logical) has(b *base) bool {
 	return false
 }
 
-// sendFunc is TxQueue.SendFunc, with a builder that may stop early or fail.
+// sendFunc has a builder that may stop early or fail.
 func (w *mixedWorld) sendFunc(q *logical) {
 	t := q.turn()
-	count := 1 + w.rnd.Intn(12)
-	t.Complete(count + t.NumInFlight())
-	ds := t.AllocOwn(count)
-	built := 0
+	count, end, last := 1+w.rnd.Intn(12), 0, 1<<20
 	switch w.rnd.Intn(4) {
 	case 0: // the builder fails
-		t.Free(ds)
-		return
+		last, end = w.rnd.Intn(count), 1<<20
 	case 1: // or stops
-		built = w.rnd.Intn(len(ds) + 1)
-		t.Free(ds[built:])
-	default:
-		built = len(ds)
+		last = w.rnd.Intn(count)
 	}
-	for i := range ds[:built] {
-		ds[i].Len = 60
+	var built []int
+	failed := false
+	n, err := t.SendFunc(count, func(i int, b []byte) int {
+		if i == last {
+			failed = end > 0
+			return end
+		}
+		built = append(built, int(uintptr(unsafe.Pointer(&b[0]))-uintptr(unsafe.Pointer(&w.region[0])))/w.l)
+		return 60
+	})
+	if (err != nil) != failed || n > len(built) || err != nil && n != 0 {
+		w.t.Fatalf("%s: sent %d of %d packets, %v", w.op, n, len(built), err)
 	}
-	n := t.Transmit(ds[:built])
-	t.Free(ds[n:built])
-	for _, d := range ds[:n] {
-		w.sent[w.frame(d)], w.waited[w.frame(d)] = bySendFunc, 0
+	for _, f := range built[:n] {
+		w.sent[f], w.waited[f] = bySendFunc, 0
 		w.n.generated++
 	}
 }

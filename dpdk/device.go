@@ -439,13 +439,14 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 		// it for some batches and C for the others.
 		pmd := eal.Queue{Port: d.port, Index: uint16(pmdIdx), TxCleanup: eal.TxCleanupWorks(d.info.Driver),
 			TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver)}
+		tx := burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
+			len(d.region.Bytes), d.layout, s.pool.VA)
 		q, err := queue.NewTx(queue.Config{
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,
 			Returned: s.pool.Returned, PMD: pmd,
 			Checksums: d.txChecksums, TSO: d.tso,
-			Sender: burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
-				len(d.region.Bytes), d.layout, s.pool.VA),
+			Sender: tx, Framer: tx,
 		})
 		if err != nil {
 			return nil, err

@@ -117,6 +117,16 @@ func (r *Ring) Pop(n int, dst []uint64) []uint64 {
 	return dst
 }
 
+// front is up to n of the addresses at the front, which stay in the ring until
+// drop. It is fewer than there are where the ring wraps.
+func (r *Ring) front(n int) []uint64 {
+	at := int(*r.head & r.mask)
+	return r.buf[at:min(at+n, len(r.buf))]
+}
+
+// drop removes n addresses from the front.
+func (r *Ring) drop(n int) { *r.head += uint32(n) }
+
 // PopBulk removes exactly n addresses into dst, or none at all, and reports
 // whether it did.
 //
