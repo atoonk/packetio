@@ -548,10 +548,10 @@ func (m *Mempool) Check() error {
 	)
 	header, elt, trailer := m.Layout()
 	if header != m.layout.ObjHeader || header+elt+trailer != m.layout.Stride {
-		return fmt.Errorf("dpdk: this DPDK lays out a mempool object as %d + %d + %d bytes, "+
-			"and this backend's frame arithmetic needs %d + %d + 0 = %d",
-			header, elt, trailer, m.layout.ObjHeader, m.layout.Stride-m.layout.ObjHeader,
-			m.layout.Stride)
+		return fmt.Errorf("dpdk: this DPDK lays out a mempool object as a header of %d bytes, "+
+			"%d for the element and a trailer of %d, and this backend's frame arithmetic needs "+
+			"a header of %d and %d in all",
+			header, elt, trailer, m.layout.ObjHeader, m.layout.Stride)
 	}
 	addr := unsafe.Pointer(&m.region.Bytes[m.first*m.layout.Stride])
 	onEAL(func() {

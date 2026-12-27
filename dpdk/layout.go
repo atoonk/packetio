@@ -5,6 +5,7 @@ package dpdk
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 
 	"github.com/atoonk/packetio/dpdk/internal/eal"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
@@ -14,6 +15,10 @@ import (
 // The frames of a device have one of two layouts. In the plain one the stride,
 // the distance from one frame to the next, is the frame size. In the spread one
 // it is strideGap more. What is in a frame is the same in both.
+//
+// A device is spread unless layoutReason says why not. From there two things lead
+// back to the plain layout: buildMemory, when the memory or a mempool cannot be had
+// or does not check out, and Open, when the driver refuses a queue (spreadRefused).
 
 // strideGap is what the spread layout adds to each frame: one cache line, which
 // makes the distance between frames an odd number of them. VPP does the same
@@ -86,6 +91,10 @@ func divide(port eal.Port, counts []int, txRings, ringsPerQueue, txDepth int) []
 	return shares
 }
 
+// spreadDevices is how many open devices of this process are spread. They may have
+// taken the memory that another one lacks.
+var spreadDevices atomic.Int32
+
 // buildMemory reserves the region and builds and checks every queue's mempool
 // over it. It needs nothing of the port but its memory node, so all that can go
 // wrong with the layout goes wrong before any queue exists, and nothing has to
@@ -95,11 +104,17 @@ func (d *Device) buildMemory() error {
 	if reason == "" {
 		err := d.buildLayout(newLayout(d.cfg.frameSize, true))
 		if err == nil {
+			d.spread = true
+			spreadDevices.Add(1)
 			return nil
 		}
 		reason = eal.Reason(err)
 	}
 	if err := d.buildLayout(newLayout(d.cfg.frameSize, false)); err != nil {
+		if spreadDevices.Load() > 0 {
+			return fmt.Errorf("%w. Other open devices have their frames 64 bytes further apart, which takes "+
+				"more memory: reserve more, or open every device with WithPowerOfTwoFrames", err)
+		}
 		return err
 	}
 	d.info.StrideReason = reason
@@ -143,6 +158,10 @@ func (d *Device) buildLayout(l mbuf.Layout) (err error) {
 // freeMemory gives back the mempools and the region, and is safe to repeat. The
 // region stays where it is, empty: a closed queue may still be asked for it.
 func (d *Device) freeMemory() error {
+	if d.spread {
+		d.spread = false
+		spreadDevices.Add(-1)
+	}
 	for i := range d.shares {
 		d.shares[i].pool.Free()
 		d.shares[i].pool = nil

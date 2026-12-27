@@ -44,6 +44,7 @@ type Device struct {
 
 	// plainReason is why the frames may not be spread, or empty.
 	plainReason string
+	spread      bool // counted in spreadDevices
 
 	closeMu sync.Mutex
 	closed  bool
