@@ -106,7 +106,27 @@ func (q *TxQueue) Alloc(n int) []packetio.Desc {
 		return nil
 	}
 	q.autoPin()
+	if len(q.qs) > 1 && q.qs[q.next].NumFreeFrames() == 0 {
+		q.skipDry()
+	}
 	return q.qs[q.next].Alloc(n)
+}
+
+// skipDry makes a ring that has frames the next one, if there is one. A caller
+// may allocate twice from one ring and send on two, so one can run dry while
+// another has plenty. The next ring changes only with a batch, and the caller
+// has none to send without frames.
+func (q *TxQueue) skipDry() {
+	at := q.next
+	for range q.qs[1:] {
+		if at++; at == len(q.qs) {
+			at = 0
+		}
+		if t := q.qs[at]; t.NumFreeFrames() > 0 && t.NumFreeSlots() > 0 {
+			q.next = at
+			return
+		}
+	}
 }
 
 // Transmit hands descriptors to the driver and returns how many it took, always

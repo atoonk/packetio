@@ -76,6 +76,78 @@ func testQueue(t *testing.T, rings, frames, depth, others int) (*TxQueue, []*sho
 	return q, drivers, strangers
 }
 
+func filled(descs []packetio.Desc) []packetio.Desc {
+	out := append([]packetio.Desc(nil), descs...)
+	for i := range out {
+		out[i].Len = 60
+	}
+	return out
+}
+
+// A program allocates two batches before it sends either, or sends one in two
+// parts, so what it takes from one ring goes out by several. A ring can run out of
+// frames that way while the next has plenty. The program calls Transmit only when
+// it has a packet, as programs do.
+func TestADryRingDoesNotStopTheOthers(t *testing.T) {
+	for _, rings := range []int{2, 4} {
+		q, _, _ := testQueue(t, rings, 16, 8, 0)
+		sent, idle := 0, 0
+		for turn := 0; sent < 2000; turn++ {
+			a := filled(q.Alloc(8))
+			b := filled(q.Alloc(8))
+			for _, part := range [][]packetio.Desc{a[:len(a)/2], a[len(a)/2:], b} {
+				if len(part) == 0 {
+					continue
+				}
+				n := q.Transmit(part)
+				q.Free(part[n:])
+				sent += n
+				if n > 0 {
+					idle = 0
+				}
+			}
+			if turn%3 == 0 { // completions are looked at late
+				q.Complete(1 << 20)
+			}
+			if idle++; idle > 100 {
+				t.Fatalf("%d rings: stopped after %d packets, with %d free frames and %d in flight",
+					rings, sent, q.NumFreeFrames(), q.NumInFlight())
+			}
+		}
+		if err := q.qs[0].Dead(); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// Alloc looks further when the next ring has no frames, and says that there are
+// none only when no ring has any.
+func TestAllocSkipsADryRing(t *testing.T) {
+	q, _, _ := testQueue(t, 3, 8, 8, 0)
+	all := filled(q.Alloc(8)) // ring 0 is dry now
+	more := filled(q.Alloc(4))
+	if len(more) != 4 || !q.qs[1].Owns(more[0].Addr) {
+		t.Fatalf("got %+v with 16 frames free", more)
+	}
+	rest := append(filled(q.Alloc(8)), filled(q.Alloc(8))...)
+	if len(rest) != 12 || q.NumFreeFrames() != 0 {
+		t.Fatalf("got %d frames, and %d are free", len(rest), q.NumFreeFrames())
+	}
+	if ds := q.Alloc(1); len(ds) != 0 {
+		t.Fatalf("got %+v from nowhere", ds)
+	}
+	st, err := q.Stats()
+	if err != nil || st.PoolEmpty != 1 {
+		t.Errorf("counted %d times that there were no frames, %v", st.PoolEmpty, err)
+	}
+	for _, ds := range [][]packetio.Desc{all, more, rest} {
+		q.Free(ds)
+	}
+	if q.NumFreeFrames() != 24 {
+		t.Errorf("%d frames free", q.NumFreeFrames())
+	}
+}
+
 // Closed with one frame more than its depth on the way, all of them received ones:
 // the port stops, which frees them all, and the caller gets every one.
 func TestCloseWithAFrameTooMany(t *testing.T) {
