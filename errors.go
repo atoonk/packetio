@@ -14,8 +14,9 @@ var (
 	ErrQueueFailed = errors.New("packetio: queue failed")
 
 	// ErrBadLength is returned when a build callback reports a length outside
-	// the frame it was given. Nothing is transmitted.
-	ErrBadLength = errors.New("packetio: build returned invalid length")
+	// the frame it was given, and then nothing is transmitted. It is also returned
+	// for a descriptor that does not name a packet, or room for one.
+	ErrBadLength = errors.New("packetio: invalid packet length")
 
 	// ErrUnsupported is returned for an option or operation this backend or
 	// this NIC cannot provide.

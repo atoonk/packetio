@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.0
+
+**Two optional calls for programs that copy packets anyway.** `ReceiveInto` of
+`BatchReceiver` copies a batch of received packets into the caller's memory, and
+`TransmitFrom` of `BatchTransmitter` sends a batch out of it. The caller owns no
+frames and has nothing to recycle or free.
+
 ## v0.2.1
 
 **dpdk: `SendFunc` writes and sends its frames in one pass, and `Fill` no longer
@@ -7,7 +14,7 @@ touches the mbufs.** `SendFunc` made a descriptor for each of its own frames, wh
 `Transmit` then checked and read back. Now the lengths go straight to C, which
 writes the mbufs, sends them and counts them. `Fill` only hands over addresses, and
 an mbuf is made ready when the driver takes it. On an X550 forwarding 64-byte
-packets this saved about 36 cycles a packet. A program that receives, copies and
+packets this saved 26 to 36 cycles a packet. A program that receives, copies and
 sends needs about 150 instructions a packet less than with v0.2.0, counted with
 DPDK's null driver.
 

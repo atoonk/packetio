@@ -40,7 +40,8 @@ type TxStats struct {
 
 // RxStats counts what one receive queue has done.
 type RxStats struct {
-	// Packets and Bytes are what was handed to the application by Receive.
+	// Packets and Bytes are what was received for the application, by Receive or
+	// ReceiveInto. Packets that ReceiveInto dropped as too long are in them.
 	Packets uint64
 	Bytes   uint64
 

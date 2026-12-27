@@ -80,6 +80,28 @@ func TestConformanceTimestampsLowLatency(t *testing.T) {
 	})
 }
 
+// What one end of the pair sends arrives at the other as it was, on both rings.
+func TestConformanceCopies(t *testing.T) {
+	for name, opts := range map[string][]afpacket.Option{"blocks": nil, "slots": {afpacket.WithLowLatency()}} {
+		t.Run(name, func(t *testing.T) {
+			conform.RunCopies(t, func(t *testing.T) (packetio.Device, packetio.Device) {
+				a, peer := openOnVethPeer(t, opts...)
+				if a == nil {
+					return nil, nil
+				}
+				b, err := afpacket.Open(peer, append([]afpacket.Option{afpacket.WithTxQueues(1),
+					afpacket.WithRxQueues(1), afpacket.WithFrames(256)}, opts...)...)
+				if err != nil {
+					a.Close()
+					t.Logf("open: %v", err)
+					return nil, nil
+				}
+				return a, b
+			})
+		})
+	}
+}
+
 func openOnVeth(t *testing.T) packetio.Device {
 	d, _ := openOnVethPeer(t)
 	return d

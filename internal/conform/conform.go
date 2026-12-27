@@ -94,6 +94,8 @@ func Run(t *testing.T, open OpenFunc) {
 	t.Run("CloseWakesAPoller", func(t *testing.T) { closeWakesPoller(t, open) })
 	t.Run("ErrIsNilOnAHealthyQueue", func(t *testing.T) { errWhenHealthy(t, open) })
 	t.Run("ReceiveStatsCountBatches", func(t *testing.T) { rxBatchesCounted(t, open) })
+	t.Run("ReceiveIntoKeepsToItsEntries", func(t *testing.T) { receiveInto(t, open) })
+	t.Run("TransmitFromAccountsForEveryFrame", func(t *testing.T) { transmitFrom(t, open) })
 }
 
 func device(t *testing.T, open OpenFunc) packetio.Device {

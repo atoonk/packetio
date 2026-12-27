@@ -40,6 +40,10 @@
 //     Receive, Recycle. In both directions a frame is owned by exactly one of
 //     the pool, the application, or the NIC, and the verbs are the transitions.
 //
+// A program that copies every packet into memory of its own anyway can skip all that,
+// where a queue implements BatchReceiver or BatchTransmitter: ReceiveInto and
+// TransmitFrom copy a batch in one call, and the frames stay with the queue.
+//
 // # What is deliberately absent
 //
 // The common API describes packet and buffer movement, not the mechanics of a
