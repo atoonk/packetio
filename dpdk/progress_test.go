@@ -178,3 +178,73 @@ func TestCloseWithAFrameTooMany(t *testing.T) {
 		t.Errorf("%d in flight, %v", q.NumInFlight(), q.qs[0].Dead())
 	}
 }
+
+// groupDriver receives in groups of eight, as a vector driver does: of what it is
+// asked for it leaves out what is less than a group.
+type groupDriver struct {
+	shortDriver
+	supply  *queue.Ring
+	waiting int
+	seq     byte
+	d       *Device
+}
+
+func (g *groupDriver) RxBurst(out []uint64) int {
+	n := min(len(out)&^7, g.waiting)
+	if n == 0 || !g.supply.PopBulk(out, n) {
+		return 0
+	}
+	g.waiting -= n
+	l := g.d.layout
+	for _, va := range out[:n] {
+		m := int(va - g.d.region.VA)
+		mbuf.PrepareTx(g.d.region.Bytes, m, 1, uint16(l.Headroom), 60)
+		g.seq++
+		g.d.region.Bytes[m-l.ObjHeader+l.BufferOffset(0)+l.Headroom] = g.seq
+	}
+	return n
+}
+
+// A program that has room for one packet, or for three, gets that many, each of
+// them once and in order, whatever the driver wants to be asked for.
+func TestReceiveAFew(t *testing.T) {
+	tq, _, _ := testQueue(t, 1, 64, 8, 0)
+	d := tq.dev
+	supply, err := queue.NewRing(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	back, err := queue.NewRing(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drv := &groupDriver{d: d, supply: supply}
+	rx, err := queue.NewRx(queue.Config{Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout, PoolVA: 1,
+		Frames: 64, Depth: 32, Supply: supply, Returned: back, PMD: drv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := &RxQueue{q: rx, dev: d}
+	q.pinOnce.Do(func() {})
+	want := byte(0)
+	for turn := 0; turn < 3000; turn++ {
+		q.Fill(q.NumFreeFillSlots())
+		if drv.waiting < 8 {
+			drv.waiting += 13
+		}
+		max := 1 + turn%11
+		got := q.Receive(max)
+		if len(got) == 0 || len(got) > max {
+			t.Fatalf("turn %d: %d packets of %d, and %d wait", turn, len(got), max, drv.waiting)
+		}
+		for _, p := range got {
+			if want++; q.Region().Frame(p)[0] != want {
+				t.Fatalf("turn %d: packet %d, want %d", turn, q.Region().Frame(p)[0], want)
+			}
+		}
+		q.Recycle(got)
+	}
+	if n := rx.NumFreeFrames() + rx.NumOutstanding() + len(q.stash); n != 64 {
+		t.Errorf("%d frames of 64", n)
+	}
+}

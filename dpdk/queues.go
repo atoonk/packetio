@@ -406,7 +406,8 @@ type RxQueue struct {
 	closed atomic.Bool
 
 	// stash holds what a Poll took, so the packets it found are not lost. DPDK
-	// has no way to ask whether a queue has something without taking it.
+	// has no way to ask whether a queue has something without taking it. It also
+	// holds what is left of a burst when Receive was asked for less than one.
 	stash []packetio.Desc
 
 	// out is what Receive hands back when the packets came from the stash. It
@@ -519,19 +520,25 @@ func (q *RxQueue) Receive(max int) []packetio.Desc {
 		return nil
 	}
 	q.autoPin()
-	if len(q.stash) > 0 {
-		// Whatever a Poll took comes first, or those packets would be lost.
-		// Copied out, so the caller's slice is not the array the next Poll
-		// appends to, and what is left moves to the front.
-		if max > len(q.stash) {
-			max = len(q.stash)
+	if len(q.stash) == 0 {
+		if max >= smallestBurst {
+			return q.q.Receive(max)
 		}
-		q.out = append(q.out[:0], q.stash[:max]...)
-		q.stash = q.stash[:copy(q.stash, q.stash[max:])]
-		return q.out
+		q.stash = append(q.stash, q.q.Receive(smallestBurst)...)
 	}
-	return q.q.Receive(max)
+	// What a Poll took comes first, or those packets would be lost. Copied out, so
+	// the caller's slice is not the array the next Poll appends to, and what is
+	// left moves to the front.
+	n := min(max, len(q.stash))
+	q.out = append(q.out[:0], q.stash[:n]...)
+	q.stash = q.stash[:copy(q.stash, q.stash[n:])]
+	return q.out
 }
+
+// smallestBurst is the least a driver is asked for. The vector ones receive in
+// groups of 4 or 8, and give nothing to a caller who wants less than a group,
+// however many packets wait.
+const smallestBurst = 8
 
 // Recycle returns received frames to the pool.
 func (q *RxQueue) Recycle(descs []packetio.Desc) { q.q.Recycle(descs) }
