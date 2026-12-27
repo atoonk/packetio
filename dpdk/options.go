@@ -167,10 +167,15 @@ func WithTxDepth(n int) Option { return func(c *config) { c.txDepth = n } }
 // WithRxDepth sets how many buffers a receive queue may have outstanding.
 func WithRxDepth(n int) Option { return func(c *config) { c.rxDepth = n } }
 
-// WithFrames sets how many frames the region holds, shared out between the
-// queues.
-// Open refuses a count the queues cannot work in rather than silently
-// raising it.
+// WithFrames sets how many frames the region holds. Without it there are enough
+// for every queue to have twice its depth.
+//
+// Every queue gets what it needs for its depth, and the rest is shared out. Open
+// refuses a count the queues cannot work in rather than silently raising it: a
+// transmit queue needs a frame for every place in each of its rings, and a
+// receive queue its depth and 64 more, or twice its depth where that is less.
+// That is the least a device can work with. It does not promise that no packet is
+// dropped: a program that keeps received frames for a while needs more.
 func WithFrames(n int) Option {
 	return func(c *config) { c.frames, c.framesSet = n, true }
 }

@@ -22,6 +22,23 @@ this, for UDP over IPv4 without a checksum: such a packet had `OptChecksumOK`,
 and now has only `OptL3ChecksumOK`. virtio, vhost and hinic also use that state,
 but never together with a good IP header, without which neither option is set.
 
+**dpdk: queues of different depths get the frames they need.** `Open` gave every
+queue the same number of frames, whatever its depth. A receive queue of 4096
+next to seven transmit queues of 256 got 2048, half of what its ring holds: some
+drivers then refuse to start, and others start with a ring they can never fill.
+A transmit queue had the opposite problem. The ring its finished frames come
+back through was sized for its own frames, not for its depth, so a forwarder that
+sent more of a receive queue's frames than that lost the rest, and the queue
+failed with `ErrQueueFailed`. Now every queue gets twice its depth and a share of
+what is left, and the ring has room for everything that can be on its way. With
+queues of one depth nothing changes.
+
+`WithFrames` sets the total, so there every queue first gets what it cannot work
+without. For a receive queue that is now 64 frames more than its depth, because
+some drivers want a new buffer before they hand out a full one. **`Open`
+therefore refuses a count it used to take if it is exactly the sum of the
+depths**, and says how many are needed.
+
 ## v0.1.17
 
 **dpdk: `Poll` reports a receive queue that has failed.** It reported no packets,
