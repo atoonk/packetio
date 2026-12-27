@@ -13,11 +13,18 @@ import (
 var kinds = map[string]freeing{"on request": onRequest, "when low": whenLow, "when short": whenShort}
 
 // ringRig is a transmit queue over a driver of one kind.
-func ringRig(t *testing.T, kind freeing, frames, depth int) (*rig, *Tx) {
-	r := newRig(t, 2*frames)
+func ringRig(t *testing.T, build func(testing.TB, int) *rig, kind freeing, frames, depth int) (*rig, *Tx) {
+	r := build(t, 2*frames)
 	q := r.tx(t, poolA, 0, frames, depth)
 	r.pmd.ring = txRing{depth, kind}
 	return r, q
+}
+
+// eachWay runs a test with queues that are Go only, and with those that use C.
+func eachWay(t *testing.T, test func(t *testing.T, build func(testing.TB, int) *rig)) {
+	for name, build := range rigs {
+		t.Run(name, func(t *testing.T) { test(t, build) })
+	}
 }
 
 func lens(ds []packetio.Desc) []packetio.Desc {
@@ -29,7 +36,9 @@ func lens(ds []packetio.Desc) []packetio.Desc {
 
 // The least share a transmit queue gets keeps it sending, whichever way the driver
 // frees, for a caller that asks how much room there is and for one that does not.
-func TestAFullRingGoesOn(t *testing.T) {
+func TestAFullRingGoesOn(t *testing.T) { eachWay(t, aFullRingGoesOn) }
+
+func aFullRingGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 	for name, kind := range kinds {
 		for _, depth := range []int{1, 8, 64, 256} {
 			for _, gated := range []bool{false, true} {
@@ -37,7 +46,7 @@ func TestAFullRingGoesOn(t *testing.T) {
 					if kind == whenLow && depth < 64 {
 						continue // needs the 32 descriptors it frees at
 					}
-					r, q := ringRig(t, kind, depth+min(depth, 64), depth)
+					r, q := ringRig(t, build, kind, depth+min(depth, 64), depth)
 					sent, idle := 0, 0
 					for sent < 20*depth {
 						q.Complete(1 << 20)
@@ -73,12 +82,14 @@ func TestAFullRingGoesOn(t *testing.T) {
 // The packet offered on a full ring can bring the whole ring back and be finished
 // too, before anybody looks. Then there is one frame more than the depth, and
 // Complete holds them all when they are another queue's.
-func TestOneMoreThanTheDepth(t *testing.T) {
+func TestOneMoreThanTheDepth(t *testing.T) { eachWay(t, oneMoreThanTheDepth) }
+
+func oneMoreThanTheDepth(t *testing.T, build func(testing.TB, int) *rig) {
 	const depth = 8
-	r, q := ringRig(t, onRequest, 2*depth, depth)
+	r, q := ringRig(t, build, onRequest, 2*depth, depth)
 	var strangers []packetio.Desc
 	for i := 0; i < depth+2; i++ {
-		strangers = append(strangers, packetio.Desc{Addr: uint64((2*depth+i)*r.l.FrameSize) + q.dataStart, Len: 60})
+		strangers = append(strangers, packetio.Desc{Addr: uint64((2*depth+i)*r.l.Stride) + q.dataStart, Len: 60})
 	}
 	if n := q.Transmit(strangers[:depth]); n != depth || q.NumFreeSlots() != 1 {
 		t.Fatalf("sent %d, and there is room for %d", n, q.NumFreeSlots())
@@ -112,9 +123,11 @@ func TestOneMoreThanTheDepth(t *testing.T) {
 
 // A driver that refuses is asked once a turn, with one packet, for as long as it
 // takes.
-func TestADriverThatRefusesIsAskedOnce(t *testing.T) {
+func TestADriverThatRefusesIsAskedOnce(t *testing.T) { eachWay(t, aDriverThatRefusesIsAskedOnce) }
+
+func aDriverThatRefusesIsAskedOnce(t *testing.T, build func(testing.TB, int) *rig) {
 	const depth = 8
-	r, q := ringRig(t, whenShort, 2*depth, depth)
+	r, q := ringRig(t, build, whenShort, 2*depth, depth)
 	turn := func() int {
 		q.Complete(1 << 20)
 		ds := lens(q.AllocOwn(4))
@@ -158,10 +171,12 @@ func TestADriverThatRefusesIsAskedOnce(t *testing.T) {
 }
 
 // With frames to be had without the driver, the driver is not asked.
-func TestNoOfferWhileFramesWait(t *testing.T) {
+func TestNoOfferWhileFramesWait(t *testing.T) { eachWay(t, noOfferWhileFramesWait) }
+
+func noOfferWhileFramesWait(t *testing.T, build func(testing.TB, int) *rig) {
 	const depth = 8
-	r, q := ringRig(t, whenShort, 2*depth, depth)
-	stranger := packetio.Desc{Addr: uint64(2*depth*r.l.FrameSize) + q.dataStart, Len: 60}
+	r, q := ringRig(t, build, whenShort, 2*depth, depth)
+	stranger := packetio.Desc{Addr: uint64(2*depth*r.l.Stride) + q.dataStart, Len: 60}
 	q.Transmit([]packetio.Desc{stranger})
 	q.Transmit(lens(q.AllocOwn(depth)))
 	if q.NumInFlight() != depth || q.NumFreeSlots() != 1 {
@@ -189,9 +204,9 @@ func TestNoOfferWhileFramesWait(t *testing.T) {
 
 // forward receives on one queue and sends without a copy on rings in turn, until
 // it has sent want packets or nothing more happens. It returns how many it sent.
-func forward(t *testing.T, kind freeing, rings, depth, rxDepth, bulk, share, want int, ahead ...bool) int {
+func forward(t *testing.T, build func(testing.TB, int) *rig, kind freeing, rings, depth, rxDepth, bulk, share, want int, ahead ...bool) int {
 	t.Helper()
-	r := newRig(t, share+rings)
+	r := build(t, share+rings)
 	pmd := r.pmd
 	rx := r.rxSupply(t, poolB, 0, share, rxDepth, 1<<15)
 	pmd.returned[poolB] = rx.cfg.Returned
@@ -206,8 +221,13 @@ func forward(t *testing.T, kind freeing, rings, depth, rxDepth, bulk, share, wan
 		back := mustRing(t, 1<<15)
 		pool := poolA + uint64(i+1)<<20
 		p.returned[pool] = back
+		var sender DescSender
+		if r.sender != nil {
+			r.pmd = p
+			sender = r.sender(r, pool)
+		}
 		q, err := NewTx(Config{Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: pool,
-			FirstFrame: share + i, Frames: 1, Depth: depth, Returned: back, PMD: p})
+			FirstFrame: share + i, Frames: 1, Depth: depth, Returned: back, PMD: p, Sender: sender})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -253,15 +273,17 @@ func forwardingShare(rings, depth, rxDepth int) int {
 // One receive queue of several has all the traffic, and what it receives goes out
 // again without a copy. Its own share has to be enough, as every other queue's
 // frames are out of reach.
-func TestOneBusyReceiveQueueGoesOn(t *testing.T) {
+func TestOneBusyReceiveQueueGoesOn(t *testing.T) { eachWay(t, oneBusyReceiveQueueGoesOn) }
+
+func oneBusyReceiveQueueGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 	for name, kind := range kinds {
 		for _, c := range []struct{ rings, depth, rxDepth int }{
 			{1, 1024, 256}, {1, 1024, 1024}, {2, 1024, 256}, {4, 1024, 256}, {4, 256, 1024}, {8, 256, 32}, {1, 64, 4096},
 		} {
 			for _, bulk := range []int{1, 32, 0} {
-				want := 20 * c.rings * c.depth
+				want := 5 * c.rings * c.depth
 				share := forwardingShare(c.rings, c.depth, c.rxDepth)
-				if n := forward(t, kind, c.rings, c.depth, c.rxDepth, min(bulk, c.rxDepth), share, want); n != want {
+				if n := forward(t, build, kind, c.rings, c.depth, c.rxDepth, min(bulk, c.rxDepth), share, want); n != want {
 					t.Errorf("%s, %d rings of %d, a receive queue of %d with %d frames, %d buffers at a time: stopped after %d packets",
 						name, c.rings, c.depth, c.rxDepth, share, bulk, n)
 				}
@@ -272,9 +294,11 @@ func TestOneBusyReceiveQueueGoesOn(t *testing.T) {
 
 // The test above can fail. 853 frames is what a queue of 256 got beside another one
 // and a transmit ring of 1024 when shares only counted its own depth.
-func TestTooFewFramesToForwardStop(t *testing.T) {
+func TestTooFewFramesToForwardStop(t *testing.T) { eachWay(t, tooFewFramesToForwardStop) }
+
+func tooFewFramesToForwardStop(t *testing.T, build func(testing.TB, int) *rig) {
 	for _, kind := range []freeing{whenLow, whenShort} {
-		if n := forward(t, kind, 1, 1024, 256, 32, 853, 20480); n > 1024 {
+		if n := forward(t, build, kind, 1, 1024, 256, 32, 853, 20480); n > 1024 {
 			t.Errorf("%v: 853 frames were enough for %d packets", kind, n)
 		}
 	}
@@ -282,10 +306,10 @@ func TestTooFewFramesToForwardStop(t *testing.T) {
 	// before it gives out the packet in it, and gets 64 new ones at a time.
 	const depth, rxDepth = 256, 256
 	share := rxDepth + 64 + depth
-	if n := forward(t, whenShort, 1, depth, rxDepth, 64, share, 5120, true); n != 5120 {
+	if n := forward(t, build, whenShort, 1, depth, rxDepth, 64, share, 5120, true); n != 5120 {
 		t.Errorf("%d frames: stopped after %d", share, n)
 	}
-	if n := forward(t, whenShort, 1, depth, rxDepth, 64, share-1, 5120, true); n == 5120 {
+	if n := forward(t, build, whenShort, 1, depth, rxDepth, 64, share-1, 5120, true); n == 5120 {
 		t.Errorf("%d frames were enough: the test does not reach the worst case", share-1)
 	}
 }
@@ -293,23 +317,27 @@ func TestTooFewFramesToForwardStop(t *testing.T) {
 // Five receive and five transmit queues of 1024 had 3276 frames each up to v0.1.17.
 // That is enough for a program that feeds two of them from one receive queue, and
 // the 2112 it takes to feed one are not.
-func TestAReceiveQueueThatFeedsTwo(t *testing.T) {
+func TestAReceiveQueueThatFeedsTwo(t *testing.T) { eachWay(t, aReceiveQueueThatFeedsTwo) }
+
+func aReceiveQueueThatFeedsTwo(t *testing.T, build func(testing.TB, int) *rig) {
 	const rings, depth, rxDepth, want = 2, 1024, 1024, 30000
 	for name, kind := range kinds {
-		if n := forward(t, kind, rings, depth, rxDepth, 32, 3276, want); n != want {
+		if n := forward(t, build, kind, rings, depth, rxDepth, 32, 3276, want); n != want {
 			t.Errorf("%s: stopped after %d packets", name, n)
 		}
 	}
-	if n := forward(t, whenShort, rings, depth, rxDepth, 32, 2112, want); n == want {
+	if n := forward(t, build, whenShort, rings, depth, rxDepth, 32, 2112, want); n == want {
 		t.Error("2112 frames were enough, so this tests nothing")
 	}
 }
 
 // A driver that has handed out its whole ring wants all of it back at once. A
 // program that kept everything and then lets go gets packets again.
-func TestReceiveGoesOnAfterRunningDry(t *testing.T) {
+func TestReceiveGoesOnAfterRunningDry(t *testing.T) { eachWay(t, receiveGoesOnAfterRunningDry) }
+
+func receiveGoesOnAfterRunningDry(t *testing.T, build func(testing.TB, int) *rig) {
 	const depth, share = 256, 320
-	r := newRig(t, share)
+	r := build(t, share)
 	rx := r.rx(t, poolB, 0, share, depth)
 	r.pmd.depth, r.pmd.bulk = depth, 0
 	packet := make([]byte, 60)

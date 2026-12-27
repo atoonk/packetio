@@ -10,10 +10,10 @@ package pool
 //
 // So it is on in tests and off in production. The tests, including the shared
 // conformance suite, run both ways; -tags packetio_checked turns it on. What
-// stays on everywhere is the cheap half: a frame outside this pool, one that is
-// not a frame start, and a push past the pool's capacity are all refused and
-// counted, and those are the ones that corrupt memory rather than merely
-// accounting for it wrongly.
+// stays on everywhere is the cheap half: a frame outside this pool, an address
+// that cannot be a frame start, and a push past the pool's capacity are all
+// refused and counted, and those are the ones that corrupt memory rather than
+// merely accounting for it wrongly.
 //
 // The guard that actually stops bad memory reaching the wire is in the backend,
 // not here: mlx5 refuses a descriptor that does not name bytes inside one

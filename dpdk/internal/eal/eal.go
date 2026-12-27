@@ -35,6 +35,7 @@ import "C"
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -242,6 +243,28 @@ func logHint() string {
 		return ""
 	}
 	return "; the environment said: " + logTail[len(logTail)-1]
+}
+
+// logged is an error with the last line of the EAL's log at its end. That line
+// is often what explains the error, and sometimes has nothing to do with it.
+type logged struct {
+	error
+	hint string
+}
+
+func (e logged) Error() string { return e.error.Error() + e.hint }
+func (e logged) Unwrap() error { return e.error }
+
+func withLog(err error) error { return logged{err, logHint()} }
+
+// Reason is what an error says, without the log line. It is for text that is
+// kept and read later, where a line about something else misleads.
+func Reason(err error) string {
+	var l logged
+	if errors.As(err, &l) {
+		return strings.Replace(err.Error(), l.hint, "", 1)
+	}
+	return err.Error()
 }
 
 // Log returns the last lines the EAL wrote.

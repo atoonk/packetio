@@ -14,6 +14,13 @@ import (
 // and in the end a caller who tidies up must still be able to use every queue in
 // every way: a queue that has lost nothing can have stopped all the same.
 func TestEveryPairOfCallsGoesOn(t *testing.T) {
+	if testStride == 2048 {
+		t.Skip("how far apart the frames are makes no difference here, and one round is slow enough")
+	}
+	eachWay(t, everyPairOfCallsGoesOn)
+}
+
+func everyPairOfCallsGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 	const depth, turns = 32, 30
 	calls := []struct {
 		name string
@@ -38,7 +45,7 @@ func TestEveryPairOfCallsGoesOn(t *testing.T) {
 						rnd := rand.New(rand.NewSource(int64(((int(kind)*4+rings)*2+other)*64 + i*len(calls) + j)))
 						// Either receive queue may feed both transmit queues.
 						rxFrames := 32 + 32 + 2*rings*depth
-						r := newRig(t, 2*rxFrames+2*rings*2*depth)
+						r := build(t, 2*rxFrames+2*rings*2*depth)
 						w := newMixedWorld(t, rnd, r, rings, rxFrames, 2*depth, depth, &n,
 							func() txRing { return txRing{depth, kind} })
 						had, held := n, 0

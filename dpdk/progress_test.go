@@ -42,13 +42,13 @@ func (d *shortDriver) RxBurst([]uint64) int { return 0 }
 // the region belong to nobody: they stand for a receive queue's.
 func testQueue(t *testing.T, rings, frames, depth, others int) (*TxQueue, []*shortDriver, []packetio.Desc) {
 	t.Helper()
-	l := mbuf.Layout{FrameSize: 2048, ObjHeader: 64, MbufSize: mbuf.Size, Headroom: 128}
+	l := mbuf.Layout{FrameSize: 2048, Stride: 2112, ObjHeader: 64, MbufSize: mbuf.Size, Headroom: 128}
 	const va = 0x7f0000000000
 	total := rings*frames + others
-	d := &Device{layout: l, region: &eal.Region{Bytes: make([]byte, total*l.FrameSize), VA: va}}
+	d := &Device{layout: l, region: &eal.Region{Bytes: make([]byte, total*l.Stride), VA: va}}
 	d.cfg.frames = total
 	for i := 0; i < total; i++ {
-		f := i * l.FrameSize
+		f := i * l.Stride
 		buf := va + uint64(l.BufferOffset(f))
 		mbuf.SetBuffer(d.region.Bytes, l.MbufOffset(f), buf, buf, uint16(l.BufferLen()))
 	}
@@ -71,7 +71,7 @@ func testQueue(t *testing.T, rings, frames, depth, others int) (*TxQueue, []*sho
 	queue.Join(q.qs)
 	var strangers []packetio.Desc
 	for i := rings * frames; i < total; i++ {
-		strangers = append(strangers, packetio.Desc{Addr: uint64(i*l.FrameSize + l.BufferOffset(0) + l.Headroom), Len: 60})
+		strangers = append(strangers, packetio.Desc{Addr: uint64(i*l.Stride + l.BufferOffset(0) + l.Headroom), Len: 60})
 	}
 	return q, drivers, strangers
 }

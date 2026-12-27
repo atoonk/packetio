@@ -1,6 +1,7 @@
 package pool
 
 import (
+	"fmt"
 	"math/rand"
 	"slices"
 	"testing"
@@ -11,7 +12,13 @@ import (
 // Returning a batch at once leaves what returning its frames one at a time does,
 // or leaves nothing done and says so.
 func TestABatchGoesBackLikeItsFrames(t *testing.T) {
-	const first, count, size, origin = 5, 40, 2048, 1 << 40
+	for _, size := range []int{2048, 2112} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) { batchGoesBack(t, size) })
+	}
+}
+
+func batchGoesBack(t *testing.T, size int) {
+	const first, count, origin = 5, 40, 1 << 40
 	rnd := rand.New(rand.NewSource(1))
 	taken, refused := map[string]int{}, map[string]int{}
 	for i := 0; i < 5000; i++ {
@@ -38,17 +45,17 @@ func TestABatchGoesBackLikeItsFrames(t *testing.T) {
 			at := rnd.Intn(len(out))
 			switch rnd.Intn(8) {
 			case 0:
-				bad, out[at] = "before", (first-1)*size
+				bad, out[at] = "before", uint64((first-1)*size)
 			case 1:
-				bad, out[at] = "after", (first+count)*size
+				bad, out[at] = "after", uint64((first+count)*size)
 			case 2:
-				bad, out[at] = "inside a frame", out[at]+64
+				bad, out[at] = "inside a frame", out[at]+32
 			}
 		}
 		if rnd.Intn(8) == 0 {
 			bad = "too many"
 			for len(out) <= count {
-				out = append(out, first*size)
+				out = append(out, uint64(first*size))
 			}
 		}
 		inside := rnd.Intn(2) == 0

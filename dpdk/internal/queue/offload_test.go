@@ -31,7 +31,7 @@ func write(t *testing.T, r *rig, d *packetio.Desc, p []byte) {
 
 // mbufOf is the mbuf belonging to the frame a descriptor names.
 func mbufOf(r *rig, d packetio.Desc) int {
-	return r.l.MbufOffset(int(r.l.FrameOf(d.Addr)))
+	return r.l.MbufOffset(int(r.frameOf(d.Addr)))
 }
 
 // With checksum offload on, a plain Transmit asks the NIC for the checksums and
@@ -309,5 +309,47 @@ func TestOffloadRefusalConservesFrames(t *testing.T) {
 	}
 	if got := q.NumFreeFrames(); got != before {
 		t.Errorf("%d frames free after 100 rounds, want %d: refusals leaked", got, before)
+	}
+}
+
+// countingSender counts the batches it is given and sends none.
+type countingSender int
+
+func (c *countingSender) SendDescs(descs []packetio.Desc, _ []uint64) (int, int, uint64) {
+	*c++
+	return len(descs), 0, 0
+}
+
+// Only a batch that asks nothing of the NIC goes to the Sender, which knows
+// nothing of offloads. One that did would leave with the checksums undone.
+func TestOnlyPlainBatchesGoToTheSender(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		csum     bool
+		offloads bool
+		want     countingSender
+	}{
+		{"plain", false, false, 1},
+		{"offloads given", false, true, 0},
+		{"checksum device", true, false, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var s countingSender
+			r := newRig(t, 8)
+			r.sender = func(*rig, uint64) DescSender { return &s }
+			q := r.txOffload(t, poolA, 0, 8, 8, c.csum, false)
+			d := append([]packetio.Desc(nil), q.Alloc(1)...)
+			d[0].Len = 60
+			if c.offloads {
+				if _, err := q.TransmitOffload(d, make([]packetio.Offload, 1)); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				q.Transmit(d)
+			}
+			if s != c.want {
+				t.Errorf("the sender got %d batches, want %d", s, c.want)
+			}
+		})
 	}
 }

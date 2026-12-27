@@ -32,14 +32,24 @@ var (
 	ownershipSeed  = flag.Int64("ownership.seed", 0, "run this seed only")
 )
 
+// rigs are the ways to build a queue: all of it in Go, and, in a build with DPDK,
+// receiving and ordinary sending in C.
+var rigs = map[string]func(t testing.TB, frames int) *rig{"Go": newRig}
+
 func TestEveryFrameHasOneOwner(t *testing.T) {
+	for name, build := range rigs {
+		t.Run(name, func(t *testing.T) { testOwnership(t, build) })
+	}
+}
+
+func testOwnership(t *testing.T, build func(testing.TB, int) *rig) {
 	if *ownershipSeed != 0 {
-		runOwnership(t, *ownershipSeed)
+		runOwnership(t, *ownershipSeed, build)
 		return
 	}
 	var total tally
 	for seed := int64(1); seed <= int64(*ownershipSeeds); seed++ {
-		if !t.Run(fmt.Sprint(seed), func(t *testing.T) { total.add(runOwnership(t, seed)) }) {
+		if !t.Run(fmt.Sprint(seed), func(t *testing.T) { total.add(runOwnership(t, seed, build)) }) {
 			t.Fatalf("run again with -ownership.seed=%d", seed)
 		}
 	}
@@ -94,13 +104,13 @@ type world struct {
 	op        string
 }
 
-func runOwnership(t *testing.T, seed int64) tally {
+func runOwnership(t *testing.T, seed int64, build func(testing.TB, int) *rig) tally {
 	rnd := rand.New(rand.NewSource(seed))
 	pick := func(v ...int) int { return v[rnd.Intn(len(v))] }
 	const poolC = 0xcccc0000
 	rxFrames, ownFrames, fwdFrames := pick(24, 64, 200), pick(8, 64, 130), pick(1, 16)
 	w := &world{t: t, rnd: rnd, frames: rxFrames + ownFrames + fwdFrames}
-	w.r = newRig(t, w.frames)
+	w.r = build(t, w.frames)
 	depth := pick(8, 32, 128)
 	w.rx = w.r.rxSupply(t, poolA, 0, rxFrames, depth, pick(16, 64, 1024))
 	w.own = w.r.tx(t, poolB, rxFrames, ownFrames, depth)
@@ -263,7 +273,7 @@ func (w *world) badDescriptor() {
 	ds := w.check(hs)
 	bad := w.rnd.Intn(len(ds))
 	was := ds[bad]
-	switch w.rnd.Intn(4) {
+	switch w.rnd.Intn(5) {
 	case 0:
 		ds[bad].Len = 0
 	case 1:
@@ -271,7 +281,10 @@ func (w *world) badDescriptor() {
 	case 2:
 		ds[bad].Addr = uint64(len(w.r.region)) + 512
 	case 3:
-		ds[bad].Addr &^= uint64(w.r.l.FrameSize - 1) // the object header
+		ds[bad].Addr = w.r.frameOf(ds[bad].Addr) // the object header
+	case 4: // from the last byte of the buffer to behind it
+		ds[bad].Addr = w.r.frameOf(ds[bad].Addr) + uint64(w.r.l.FrameSize) - 1
+		ds[bad].Len = 2
 	}
 	n := w.own.Transmit(ds)
 	if n > bad {
@@ -288,7 +301,7 @@ func (w *world) census() {
 	w.t.Helper()
 	where := make([]string, w.frames)
 	put := func(place string, off uint64) {
-		f := off / uint64(w.r.l.FrameSize)
+		f := off / uint64(w.r.l.Stride)
 		if f >= uint64(w.frames) {
 			w.t.Fatalf("%s: %s holds offset %#x, which is no frame", w.op, place, off)
 		}

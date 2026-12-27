@@ -17,6 +17,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
 )
 
@@ -63,7 +64,7 @@ func Probe(devargs string) (Port, error) {
 	defer C.free(unsafe.Pointer(c))
 	onEAL(func() { rc = C.pio_probe(c, &port, &errbuf[0], errLen) })
 	if rc != 0 {
-		return 0, fmt.Errorf("%w%s", cerr(&errbuf[0], "opening %s", devargs), logHint())
+		return 0, withLog(cerr(&errbuf[0], "opening %s", devargs))
 	}
 	return Port(port), nil
 }
@@ -150,7 +151,7 @@ func Info(p Port) (DevInfo, error) {
 // SocketID is the memory node the device is attached to.
 func SocketID(p Port) int { return int(C.pio_socket_id(C.uint16_t(p))) }
 
-// IOVAMode reports how the NIC addresses memory: 1 is physical, 2 virtual.
+// IOVAMode reports how the NIC addresses memory.
 func IOVAMode() int { return int(C.pio_iova_mode()) }
 
 // Configure sets the queue counts and offloads. It must come before any queue
@@ -171,7 +172,7 @@ func Configure(p Port, nrx, ntx, mtu int, offloads uint32) (uint32, error) {
 			C.uint32_t(mtu), C.uint32_t(offloads), &applied, &errbuf[0], errLen)
 	})
 	if rc != 0 {
-		return 0, fmt.Errorf("%w%s", cerr(&errbuf[0], "configuring port %d", p), logHint())
+		return 0, withLog(cerr(&errbuf[0], "configuring port %d", p))
 	}
 	return uint32(applied), nil
 }
@@ -187,7 +188,7 @@ func SetupRx(p Port, q, desc, socket int, mp *Mempool) error {
 			C.int(socket), mp.mp, &errbuf[0], errLen)
 	})
 	if rc != 0 {
-		return fmt.Errorf("%w%s", cerr(&errbuf[0], "port %d", p), logHint())
+		return withLog(cerr(&errbuf[0], "port %d", p))
 	}
 	return nil
 }
@@ -203,7 +204,7 @@ func SetupTx(p Port, q, desc, socket int) error {
 			C.int(socket), &errbuf[0], errLen)
 	})
 	if rc != 0 {
-		return fmt.Errorf("%w%s", cerr(&errbuf[0], "port %d", p), logHint())
+		return withLog(cerr(&errbuf[0], "port %d", p))
 	}
 	return nil
 }
@@ -216,7 +217,7 @@ func Start(p Port) error {
 	)
 	onEAL(func() { rc = C.pio_start(C.uint16_t(p), &errbuf[0], errLen) })
 	if rc != 0 {
-		return fmt.Errorf("%w%s", cerr(&errbuf[0], "port %d", p), logHint())
+		return withLog(cerr(&errbuf[0], "port %d", p))
 	}
 	return nil
 }
@@ -437,7 +438,7 @@ func ReserveRegion(name string, size, align, socket int) (*Region, error) {
 			&addr, &page, &errbuf[0], errLen)
 	})
 	if rc != 0 {
-		return nil, fmt.Errorf("%w%s", cerr(&errbuf[0], "frame memory"), logHint())
+		return nil, withLog(cerr(&errbuf[0], "frame memory"))
 	}
 	return &Region{
 		Bytes:    unsafe.Slice((*byte)(addr), size),
@@ -483,6 +484,12 @@ type Mempool struct {
 	lastDrops uint64
 	lastEmpty uint64
 
+	// What the pool was built over, for Check.
+	region *Region
+	layout mbuf.Layout
+	first  int
+	frames int
+
 	// Supply and Returned are the same rings the driver uses, seen from Go.
 	Supply   *queue.Ring
 	Returned *queue.Ring
@@ -492,8 +499,9 @@ type Mempool struct {
 	VA uint64
 }
 
-// NewMempool builds one queue's mempool over its slice of the region.
-func NewMempool(name string, r *Region, firstFrame, frames, frameSize, ringSize, socket int) (*Mempool, error) {
+// NewMempool builds one queue's mempool over its slice of the region, laid out
+// as l, and checks it.
+func NewMempool(name string, r *Region, l mbuf.Layout, firstFrame, frames, ringSize, socket int) (*Mempool, error) {
 	var (
 		mp     unsafe.Pointer
 		pool   *C.struct_pio_pool
@@ -503,18 +511,22 @@ func NewMempool(name string, r *Region, firstFrame, frames, frameSize, ringSize,
 	c := C.CString(name)
 	defer C.free(unsafe.Pointer(c))
 
-	off := firstFrame * frameSize
-	addr := unsafe.Pointer(&r.Bytes[off])
+	addr := unsafe.Pointer(&r.Bytes[firstFrame*l.Stride])
 	onEAL(func() {
 		rc = C.pio_mempool_new(c, addr, C.uint64_t(r.PageSize),
-			C.uint32_t(frames), C.uint32_t(frameSize), C.uint32_t(ringSize),
-			C.int(socket), &mp, &pool, &errbuf[0], errLen)
+			C.uint32_t(frames), C.uint32_t(l.Stride), C.uint32_t(l.BufferLen()),
+			C.uint32_t(ringSize), C.int(socket), &mp, &pool, &errbuf[0], errLen)
 	})
 	if rc != 0 {
-		return nil, fmt.Errorf("%w%s", cerr(&errbuf[0], "the mempool for %s", name), logHint())
+		return nil, withLog(cerr(&errbuf[0], "the mempool for %s", name))
 	}
 
-	m := &Mempool{mp: mp, pool: pool, VA: uint64(uintptr(mp))}
+	m := &Mempool{mp: mp, pool: pool, VA: uint64(uintptr(mp)),
+		region: r, layout: l, first: firstFrame, frames: frames}
+	if err := m.Check(); err != nil {
+		m.Free()
+		return nil, err
+	}
 	var err error
 	if m.Supply, err = ringOver(&pool.supply, ringSize); err != nil {
 		m.Free()
@@ -525,6 +537,31 @@ func NewMempool(name string, r *Region, firstFrame, frames, frameSize, ringSize,
 		return nil, err
 	}
 	return m, nil
+}
+
+// Check compares every mbuf of the pool with the layout the pool was built for.
+// It is only for a pool no driver has seen yet.
+func (m *Mempool) Check() error {
+	var (
+		errbuf [errLen]C.char
+		rc     C.int
+	)
+	header, elt, trailer := m.Layout()
+	if header != m.layout.ObjHeader || header+elt+trailer != m.layout.Stride {
+		return fmt.Errorf("dpdk: this DPDK lays out a mempool object as %d + %d + %d bytes, "+
+			"and this backend's frame arithmetic needs %d + %d + 0 = %d",
+			header, elt, trailer, m.layout.ObjHeader, m.layout.Stride-m.layout.ObjHeader,
+			m.layout.Stride)
+	}
+	addr := unsafe.Pointer(&m.region.Bytes[m.first*m.layout.Stride])
+	onEAL(func() {
+		rc = C.pio_mempool_check(m.mp, addr, C.uint64_t(m.region.PageSize), C.uint32_t(m.frames),
+			C.uint32_t(m.layout.Stride), C.uint32_t(m.layout.BufferLen()), &errbuf[0], errLen)
+	})
+	if rc != 0 {
+		return cerr(&errbuf[0], "checking a mempool")
+	}
+	return nil
 }
 
 // ringOver views one of the C rings from Go. The array and both indices are C
@@ -604,7 +641,8 @@ func (m *Mempool) Free() {
 // ---------------------------------------------------------------- fast path
 
 // Queue is one port queue, and the PMD implementation the queue package drives.
-// Its three methods are the only cgo on the packet path.
+// Its three methods are the cgo of what the packet path does in Go. Receiving,
+// and sending ordinary batches, is in the burst package.
 type Queue struct {
 	Port  Port
 	Index uint16

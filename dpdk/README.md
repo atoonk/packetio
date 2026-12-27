@@ -123,6 +123,7 @@ Specific to this backend:
     WithPromiscuous()
     WithChecksumOffload() / WithTSO()
     WithRingsPerQueue(n)              hardware send queues behind each TxQueue
+    WithPowerOfTwoFrames()            frames as far apart as before v0.2.0; slower
     WithoutHugePages(megabytes)       virtual devices only
     WithDevArgs(s)                    driver arguments, e.g. "rx_vec_en=1"
     WithEALArgs(args...)              raw EAL arguments
@@ -140,6 +141,25 @@ and here they live inside the frame region: each frame holds the mempool object
 header, the mbuf, headroom, then the packet 320 bytes in. `Capabilities()
 .MaxFrameSize` reports what is left, and a descriptor reaching back into the
 mbuf is refused.
+
+**Frames are not a power of two apart.** `WithFrameSize(4096)` puts them 4160
+bytes apart, because at 4096 every mbuf lands on the same few cache sets and a
+batch of them evicts itself. The extra cache line is never part of a frame's
+room. There is nothing to set. `Region().FrameSize()` reports 4160:
+
+    buf := region.Writable(d)                       // the room from d on
+    i := d.Addr / uint64(region.FrameSize())        // which frame d is in
+    start := i * uint64(region.FrameSize())         // and where it starts
+
+Code copied from older examples that uses a shift to find the end of a frame can
+panic on packets longer than 64 bytes. Use `Region.Writable(d)` instead.
+
+Some devices keep the power of two: devices using physical I/O addresses (IOVA
+PA), `net_af_xdp`, and, until they have been tried, Mellanox cards and arm64. The
+others fall back to it by themselves, each port on its own, if the memory or
+their driver does not allow it. `Info().Stride` is the distance in use, and
+`Info().StrideReason` says why it is the plain one. The extra line is 1.6% more memory at 4096: with
+hugepages reserved to fit exactly, the last of several ports may not open.
 
 **Frames come back late.** A driver reads transmit completions inside a burst
 and nowhere else, and not until enough packets have gone since the last time:

@@ -28,8 +28,12 @@ func (p *Frames) initChecks(count int) {
 }
 
 // markFree reports whether addr may be added to the free list, and records that
-// it is there. It is false when the frame is already free.
+// it is there. It is false when the frame is already free, and when addr is not
+// the start of one, which Push cannot fully tell at every distance.
 func (p *Frames) markFree(addr uint64) bool {
+	if p.spacing.Base(addr) != addr {
+		return false
+	}
 	i := p.index(addr)
 	if p.in[i>>6]&(1<<(i&63)) != 0 {
 		return false

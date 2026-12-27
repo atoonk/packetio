@@ -34,6 +34,9 @@ type config struct {
 	// refuse a count the queues cannot work in rather than silently raising it.
 	framesSet bool
 
+	// powerOfTwoFrames keeps the plain layout; see layout.go.
+	powerOfTwoFrames bool
+
 	affinity   []int
 	noAffinity bool
 
@@ -205,7 +208,18 @@ func WithFrames(n int) Option {
 // A frame holds more than the packet: the mempool's object header, the mbuf and
 // the headroom come first, which is 320 bytes on every platform this runs on.
 // [Device.Capabilities] reports what is left as MaxFrameSize.
+//
+// Frames are a cache line further apart than this where the device allows it,
+// and [packetio.Region] reports that distance as its FrameSize. See [Info] and
+// [WithPowerOfTwoFrames].
 func WithFrameSize(n int) Option { return func(c *config) { c.frameSize = n } }
+
+// WithPowerOfTwoFrames puts frames exactly as far apart as WithFrameSize says,
+// without the extra cache line. That is how it was before v0.2.0, and slower.
+//
+// It is for a program that takes Region.FrameSize to be a power of two, until
+// that is changed: use Region.Writable for the room a packet has.
+func WithPowerOfTwoFrames() Option { return func(c *config) { c.powerOfTwoFrames = true } }
 
 // WithMTU sets the MTU the device is configured for. It must fit in a frame
 // with the headroom, or Open refuses: this backend never chains a packet across
