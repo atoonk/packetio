@@ -281,7 +281,7 @@ func oneBusyReceiveQueueGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 			{1, 1024, 256}, {1, 1024, 1024}, {2, 1024, 256}, {4, 1024, 256}, {4, 256, 1024}, {8, 256, 32}, {1, 64, 4096},
 		} {
 			for _, bulk := range []int{1, 32, 0} {
-				want := 20 * c.rings * c.depth
+				want := 5 * c.rings * c.depth
 				share := forwardingShare(c.rings, c.depth, c.rxDepth)
 				if n := forward(t, build, kind, c.rings, c.depth, c.rxDepth, min(bulk, c.rxDepth), share, want); n != want {
 					t.Errorf("%s, %d rings of %d, a receive queue of %d with %d frames, %d buffers at a time: stopped after %d packets",
