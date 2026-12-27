@@ -16,8 +16,11 @@ on one queue:
 - `Reclaim` returns the frames you sent, and never those of `SendFunc`. They
   count towards `max`, so it can return fewer than `max`, or none, while there are
   more. `NumInFlight` says whether there are.
-- Frames come back oldest first, and from every ring in turn, so a busy receive
-  queue does not keep those of another waiting.
+- `Reclaim` returns kept frames oldest first within each ring, and takes the
+  rings in turn, so a busy receive queue does not keep the frames of another
+  waiting. Across rings there is no order. If you forward from several receive
+  queues, find the queue a frame belongs to by its address, not by the order in
+  which you sent.
 - Kept frames take up room in the ring, and count in `NumInFlight` but not in
   `NumCompleted`. **A program that forwards and never calls `Reclaim` now stops
   sending**, where it used to lose its frames. `Stats().Backend["held"]` is the
@@ -25,8 +28,14 @@ on one queue:
 - After `Close` on one transmit queue, `Reclaim` and `Complete` still return what
   it has, until the device is closed.
 
-A program that only forwards with `Reclaim`, or only sends its own packets, was
-not affected. AF_XDP does not support forwarding this way, and has not changed.
+A transmit queue used in only one of these ways, forwarding with `Reclaim` or
+sending the program's own packets, did not lose frames this way. AF_XDP does not
+support forwarding like this, and has not changed.
+
+**dpdk, afpacket, mlx5: `SendFunc` leaves what `Alloc` returned alone.** Both used
+one array for their descriptors. After an `Alloc` and a `SendFunc`, the slice from
+`Alloc` named the frames `SendFunc` had just sent. A program that then sent or
+freed that slice gave away frames the NIC was still reading, and lost its own.
 
 **dpdk: a frame sent through another ring comes back to its own.** With several
 rings behind one `TxQueue`, a batch goes to the next ring whatever ring its
@@ -62,20 +71,60 @@ drivers then refuse to start, and others start with a ring they can never fill.
 A transmit queue had the opposite problem. The ring its finished frames come
 back through was sized for its own frames, not for its depth, so a forwarder that
 sent more of a receive queue's frames than that lost the rest, and the queue
-failed with `ErrQueueFailed`. Now every queue gets twice its depth and a share of
-what is left, and the ring has room for everything that can be on its way. With
-queues of one depth nothing changes.
+failed with `ErrQueueFailed`.
 
-`WithFrames` sets the total, so there every queue first gets what it cannot work
-without. For a receive queue that is now 64 frames more than its depth, because
-some drivers want a new buffer before they hand out a full one. **`Open`
-therefore refuses some counts it used to take**, and says how many are needed:
+Now a transmit ring gets at least twice its depth. A receive queue does too, or
+gets as many frames as it takes to fill its own ring and every transmit ring it
+feeds, with 64 to spare, if that is more. Some drivers give nothing back from
+a full ring until they are sent another packet, so with fewer a program that
+forwards without copying can stop for good. This takes the transmit queues to be
+divided evenly over the receive queues. It holds up to 2097152 frames, the most a
+device can have: if `Info().Frames` says so many, sending received frames on
+without a copy can still stop.
 
-    transmit queues x rings per queue x transmit depth
-      + receive queues x (receive depth + the smaller of receive depth and 64)
+**Without `WithFrames`, and below that limit, no queue gets fewer frames than
+before, and some devices take more memory.** With the default depths, one hardware
+ring per transmit queue, and as many receive as transmit queues it is 1.6% more at
+most: 4160 frames for one of each, where it was 4096. With receive queues much
+shallower than the transmit rings it can be several times as much, for example
+751040 frames and not 65536 with 43 receive queues of 256 beside one transmit
+queue with four rings of 4096. If `Open` finds too little memory then,
+`WithFrames` with the old number brings back the old size.
 
-That is a minimum, not a number at which no packet is ever dropped: a program
-that keeps received frames for a while needs more.
+With `WithFrames` you set the total. **`Open` now refuses some counts it used to
+take**, and says how many are needed, where `spare(depth)` is 64 or the depth, if
+that is less:
+
+    transmit queues x rings per queue x (transmit depth + spare(transmit depth))
+      + receive queues x (receive depth + spare(receive depth))
+
+That is enough to open the device, to send, to receive, and to forward by copying.
+It is not enough to send received frames on without a copy, or for a program
+that keeps frames for a while: see `WithFrames` for that.
+
+**dpdk: a full transmit queue asks its driver again.** virtio gives finished frames
+back only when it is sent another packet and needs the room. With a ring as large
+as the depth asked for, or larger, nothing more was offered to it once the ring had
+filled up, and the queue never sent again. Now a full queue offers one packet, and
+`NumFreeSlots` says 1 then. The driver may refuse it. The ring virtio is given is
+also 64 smaller than the depth on queues of 128 or more, so that it goes on in whole
+batches and not one packet at a time. On bnxt, whose driver has no call for it, an idle
+queue's last frames are now asked for with an empty burst; that is untested on a
+card.
+
+**dpdk: a ring without free frames does not stop the others.** With several rings
+behind one `TxQueue`, `Alloc` only looked at the ring whose turn it was. A program
+that allocated twice before it sent could use up one ring's frames, and `Alloc`
+then returned nothing for good, although the next ring had plenty.
+
+**dpdk: `Receive` of fewer than eight packets works with every driver.** Many
+drivers receive in groups of 4 or 8 and gave nothing at all to a caller that asked
+for less than a group. The queue now asks for eight and keeps the rest for the next
+call.
+
+**dpdk, mlx5: finished frames go back to the pool as a batch.** A program
+that receives, copies and sends with the dpdk backend needs about 50 instructions a
+packet less than with v0.1.17, counted with a driver that does nothing.
 
 **dpdk: each queue knows whether its driver is iavf.** Asking that driver for an
 idle queue's last frames corrupts its ring, so it is not asked. The answer was

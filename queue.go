@@ -109,14 +109,19 @@ type TxQueue interface {
 	Complete(max int) int
 
 	// Reclaim is Complete for frames that belong somewhere else: it appends
-	// frames whose transmission has finished to out, those Complete has kept
-	// first. The caller owns them again. It must Recycle each to the receive
-	// queue it came from, or Free it here if Alloc handed it out.
+	// frames whose transmission has finished to out. The caller owns them
+	// again. It must Recycle each to the receive queue it came from, or Free it
+	// here if Alloc handed it out.
 	//
 	// What SendFunc sent the caller never had, so it goes back to the pool and
 	// not to out. It counts towards max, which bounds the work the same way it
 	// does for Complete: so fewer frames than max, or none, does not mean that
 	// there are no more. NumInFlight says whether there are.
+	//
+	// Where a queue has several rings, those Complete has kept come out oldest
+	// first within each ring, and the rings take turns. Do not count on an order
+	// across rings: a caller that forwards from several receive queues finds the
+	// owner of a frame by its address.
 	//
 	// After Close it still returns what the queue has, until the device is
 	// closed. Where Capabilities.HandsBackFrames is false it returns nothing.
@@ -134,6 +139,10 @@ type TxQueue interface {
 
 	// NumInFlight is how many frames were sent and have not been handed back:
 	// those the NIC has, and those kept for Reclaim.
+	//
+	// It is not a way to wait for the end. Some drivers keep the last frames
+	// they sent until they are given more or the device is closed, so this may
+	// never reach zero on an idle queue. Give such a wait a time limit.
 	NumInFlight() int
 
 	// NumFreeSlots is how many frames Transmit can offer to the NIC or its
