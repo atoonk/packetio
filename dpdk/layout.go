@@ -149,7 +149,7 @@ func (d *Device) buildLayout(l mbuf.Layout) (err error) {
 		}
 	}
 	d.layout = l
-	d.spacing = pool.NewSpacing(l.Stride)
+	d.view = region{d.region.Bytes, pool.NewSpacing(l.Stride), uint64(l.FrameSize), d.cfg.frames}
 	d.info.RegionVA = d.region.VA
 	d.info.Stride = l.Stride
 	return nil
@@ -166,6 +166,7 @@ func (d *Device) freeMemory() error {
 		d.shares[i].pool.Free()
 		d.shares[i].pool = nil
 	}
+	d.view.bytes = nil
 	return d.region.Free()
 }
 

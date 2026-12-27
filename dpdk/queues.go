@@ -12,6 +12,7 @@ import (
 	"github.com/atoonk/packetio/dpdk/internal/eal"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
 	"github.com/atoonk/packetio/internal/affinity"
+	"github.com/atoonk/packetio/internal/pool"
 )
 
 // region is the frame memory, as packetio describes it.
@@ -20,15 +21,25 @@ import (
 // descriptors this backend hands out already start past the mbuf, and Writable
 // runs from there to the end of the packet buffer. A caller who never looks
 // below a descriptor's own address cannot reach anything the driver owns.
-type region struct{ d *Device }
+//
+// Frame runs for every packet a program looks at, so what it needs is here and not
+// behind the device. There is one per device, inside it: a small object of its own
+// can start a page of memory, where many others compete for the same few places
+// in the processor's cache. Close empties it.
+type region struct {
+	bytes   []byte
+	spacing pool.Spacing
+	usable  uint64 // bytes of a frame up to the end of its packet buffer
+	frames  int
+}
 
-func (r *region) Bytes() []byte  { return r.d.region.Bytes }
-func (r *region) FrameSize() int { return r.d.layout.Stride }
-func (r *region) NumFrames() int { return r.d.cfg.frames }
+func (r *region) Bytes() []byte  { return r.bytes }
+func (r *region) FrameSize() int { return int(r.spacing.Size()) }
+func (r *region) NumFrames() int { return r.frames }
 
 // Frame is the bytes a descriptor names, or nil when it names anything else.
 func (r *region) Frame(d packetio.Desc) []byte {
-	b := r.d.region.Bytes
+	b := r.bytes
 	if d.Addr >= uint64(len(b)) || d.Addr+uint64(d.Len) > uint64(len(b)) {
 		return nil
 	}
@@ -39,11 +50,11 @@ func (r *region) Frame(d packetio.Desc) []byte {
 // buffer, and nil for one that names nothing in the region or lies past the end
 // of a buffer, in the gap before the next frame.
 func (r *region) Writable(d packetio.Desc) []byte {
-	b := r.d.region.Bytes
+	b := r.bytes
 	if d.Addr >= uint64(len(b)) {
 		return nil
 	}
-	end := r.d.spacing.Base(d.Addr) + uint64(r.d.layout.FrameSize)
+	end := r.spacing.Base(d.Addr) + r.usable
 	if d.Addr >= end {
 		return nil
 	}
@@ -81,7 +92,7 @@ type TxQueue struct {
 
 // Region is the frame memory this queue draws on, shared with every other queue
 // of the device.
-func (q *TxQueue) Region() packetio.Region { return &region{d: q.dev} }
+func (q *TxQueue) Region() packetio.Region { return &q.dev.view }
 
 // Pin places the calling goroutine on a processor of its own and reports which,
 // or -1 if the device was opened with WithoutAffinity. The packet path does it
@@ -395,7 +406,7 @@ type RxQueue struct {
 }
 
 // Region is the frame memory this queue receives into.
-func (q *RxQueue) Region() packetio.Region { return &region{d: q.dev} }
+func (q *RxQueue) Region() packetio.Region { return &q.dev.view }
 
 // Pin places the calling goroutine on a processor of its own and reports which.
 func (q *RxQueue) Pin() (int, error) { return q.autoPin() }
