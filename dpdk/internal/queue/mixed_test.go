@@ -3,6 +3,7 @@ package queue
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/atoonk/packetio"
@@ -56,6 +57,10 @@ const (
 	bySendFunc
 )
 
+// lent is a slice a queue returned, which stays as it is until the same call
+// reuses it, and a copy of it.
+type lent struct{ slice, was []packetio.Desc }
+
 type mixedWorld struct {
 	t       *testing.T
 	rnd     *rand.Rand
@@ -69,7 +74,8 @@ type mixedWorld struct {
 	sent    []int // by frame
 	caller  map[uint64]packetio.Desc
 	waited  []int // by frame: calls of Reclaim since it was finished
-	pressed bool  // ask Reclaim for little, and often
+	lent    map[any]lent
+	pressed bool // ask Reclaim for little, and often
 	op      string
 	n       *mixedTally
 }
@@ -96,7 +102,7 @@ func runMixed(t *testing.T, seed int64, rings int, n *mixedTally) {
 	txFrames, depth := pick(8, 40), pick(8, 32)
 	r := newRig(t, 2*rxFrames+2*rings*txFrames)
 	w := &mixedWorld{t: t, rnd: rnd, l: r.l.FrameSize, region: r.region, va: r.regionVA,
-		caller: map[uint64]packetio.Desc{}, n: n, pressed: seed%2 == 0}
+		caller: map[uint64]packetio.Desc{}, lent: map[any]lent{}, n: n, pressed: seed%2 == 0}
 	at := 0
 	own := func(b *base) {
 		for i := 0; i < b.cfg.Frames; i++ {
@@ -205,7 +211,7 @@ func (w *mixedWorld) receive(*logical) {
 	for n := w.rnd.Intn(24); n > 0; n-- {
 		w.rxPMD[i].deliver(make([]byte, 60))
 	}
-	w.own(q.Receive(w.rnd.Intn(24)))
+	w.keep(q, q.Receive(w.rnd.Intn(24)))
 }
 
 // some takes some of what the caller has, whoever it is from.
@@ -294,7 +300,16 @@ func (w *mixedWorld) sendFunc(q *logical) {
 	}
 }
 
-func (w *mixedWorld) alloc(q *logical) { w.own(q.qs[q.next].Alloc(w.rnd.Intn(12))) }
+func (w *mixedWorld) alloc(q *logical) {
+	r := q.qs[q.next]
+	w.keep(r, r.Alloc(w.rnd.Intn(12)))
+}
+
+// keep puts frames in the caller's hands and holds on to the slice they came in.
+func (w *mixedWorld) keep(by any, ds []packetio.Desc) {
+	w.own(ds)
+	w.lent[by] = lent{ds, slices.Clone(ds)}
+}
 
 func (w *mixedWorld) complete(q *logical) {
 	for _, t := range q.qs {
@@ -417,6 +432,11 @@ func (w *mixedWorld) home(d packetio.Desc) {
 // look finds every frame, and fails unless each is in one place it may be in.
 func (w *mixedWorld) look() {
 	w.t.Helper()
+	for _, l := range w.lent {
+		if !slices.Equal(l.slice, l.was) {
+			w.t.Fatalf("%s: a queue returned %v, and the slice now says %v", w.op, l.was, l.slice)
+		}
+	}
 	where := make([]string, len(w.origin))
 	put := func(place string, off uint64) int {
 		f := int(off) / w.l

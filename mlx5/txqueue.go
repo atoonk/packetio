@@ -39,8 +39,10 @@ type TxQueue struct {
 
 	pool *pool.Frames
 
-	// Scratch slices reused by Alloc, so that it does not allocate.
+	// Scratch slices, so that nothing is allocated per batch. SendFunc has one of
+	// its own: the caller may still be using what Alloc returned.
 	alloc []packetio.Desc
+	own   []packetio.Desc
 	addrs []uint64
 
 	// Stalls, counted here rather than in the ring because this is where a
@@ -126,6 +128,7 @@ func (d *Device) newTxQueue(index, firstFrame, frames, rings, inlineLen int, mul
 	// because Alloc works against one ring at a time.
 	capacity := q.rings[0].Capacity()
 	q.alloc = make([]packetio.Desc, 0, capacity)
+	q.own = make([]packetio.Desc, 0, capacity)
 	q.addrs = make([]uint64, 0, capacity)
 	return q, nil
 }
@@ -176,9 +179,9 @@ func (q *TxQueue) autoPin() (int, error) {
 // that can be known before the lengths are. Transmit may still take fewer; the
 // rest is the caller's to send again or to Free. The returned slice belongs to the
 // queue and is reused by the next call.
-func (q *TxQueue) Alloc(n int) []packetio.Desc { return q.take(n, (*pool.Frames).Pop) }
+func (q *TxQueue) Alloc(n int) []packetio.Desc { return q.take(n, (*pool.Frames).Pop, &q.alloc) }
 
-func (q *TxQueue) take(n int, pop func(*pool.Frames, int, []uint64) []uint64) []packetio.Desc {
+func (q *TxQueue) take(n int, pop func(*pool.Frames, int, []uint64) []uint64, scratch *[]packetio.Desc) []packetio.Desc {
 	if q.closed.Load() || n <= 0 {
 		return nil
 	}
@@ -204,11 +207,12 @@ func (q *TxQueue) take(n int, pop func(*pool.Frames, int, []uint64) []uint64) []
 	}
 
 	q.addrs = pop(q.pool, n, q.addrs[:0])
-	q.alloc = q.alloc[:0]
+	descs := (*scratch)[:0]
 	for _, addr := range q.addrs {
-		q.alloc = append(q.alloc, packetio.Desc{Addr: addr})
+		descs = append(descs, packetio.Desc{Addr: addr})
 	}
-	return q.alloc
+	*scratch = descs
+	return descs
 }
 
 // syncStalls publishes the stall counts. It runs only when a batch was turned
@@ -369,7 +373,7 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 
 	q.Complete(count + q.NumInFlight())
 
-	descs := q.take(count, (*pool.Frames).PopOwn)
+	descs := q.take(count, (*pool.Frames).PopOwn, &q.own)
 	if len(descs) == 0 {
 		return 0, nil
 	}

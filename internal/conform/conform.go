@@ -79,6 +79,7 @@ func Run(t *testing.T, open OpenFunc) {
 	t.Run("FramesAreConserved", func(t *testing.T) { framesConserved(t, open) })
 	t.Run("SendFuncBadLengthAbandonsTheBatch", func(t *testing.T) { sendFuncBadLength(t, open) })
 	t.Run("SendFuncZeroLengthStops", func(t *testing.T) { sendFuncZero(t, open) })
+	t.Run("SendFuncLeavesAllocsSliceAlone", func(t *testing.T) { sendFuncBesideAlloc(t, open) })
 	t.Run("ForeignDescriptorIsRefused", func(t *testing.T) { foreignDesc(t, open) })
 	t.Run("TransmitRefusesADescriptorOutsideAFrame", func(t *testing.T) { transmitBadDesc(t, open) })
 	t.Run("TransmitTakesAPrefix", func(t *testing.T) { transmitPrefix(t, open) })
@@ -225,6 +226,64 @@ func sendFuncZero(t *testing.T, open OpenFunc) {
 	// Every frame is accounted for: free, or still owned by the NIC. On a
 	// backend whose transmit is asynchronous the completion may not have
 	// arrived yet, and insisting on "all free" would be a race, not a check.
+	if got := settle(q); got != before {
+		t.Errorf("frames unaccounted for: %d free plus in flight, want %d", got, before)
+	}
+}
+
+// sendFuncBesideAlloc keeps what Alloc returned, as the interface allows until
+// the next Alloc, across every way SendFunc can end. The slice has to name the
+// same frames after it, with what the caller wrote in them.
+func sendFuncBesideAlloc(t *testing.T, open OpenFunc) {
+	d := device(t, open)
+	q := d.TxQueue(0)
+	r := q.Region()
+	before := q.NumFreeFrames()
+
+	mine := q.Alloc(4)
+	if len(mine) == 0 {
+		t.Fatal("Alloc returned nothing from a full pool")
+	}
+	for i := range mine {
+		mine[i].Len = 64
+		for j, b := 0, r.Writable(mine[i]); j < 64; j++ {
+			b[j] = 0xa0 + byte(i)
+		}
+	}
+	want := append([]packetio.Desc(nil), mine...)
+	for _, c := range []struct {
+		name string
+		end  func(i int, frame []byte) int // what the builder returns
+	}{
+		{"a whole batch", func(int, []byte) int { return 64 }},
+		{"a batch that stops early", func(i int, _ []byte) int { return 64 * (1 - i/2) }},
+		{"a batch of nothing", func(int, []byte) int { return 0 }},
+		{"a batch that is given up", func(i int, b []byte) int {
+			if i == 2 {
+				return len(b) + 1
+			}
+			return 64
+		}},
+	} {
+		q.SendFunc(3, func(i int, b []byte) int {
+			for j := range b[:64] {
+				b[j] = 0xff
+			}
+			return c.end(i, b)
+		})
+		q.Complete(1 << 20)
+		for i := range want {
+			if mine[i] != want[i] {
+				t.Fatalf("after %s: descriptor %d is %+v, and was %+v", c.name, i, mine[i], want[i])
+			}
+			for j, b := range r.Frame(mine[i]) {
+				if b != 0xa0+byte(i) {
+					t.Fatalf("after %s: byte %d of frame %d is %#x: SendFunc wrote in the caller's frame", c.name, j, i, b)
+				}
+			}
+		}
+	}
+	q.Free(mine)
 	if got := settle(q); got != before {
 		t.Errorf("frames unaccounted for: %d free plus in flight, want %d", got, before)
 	}

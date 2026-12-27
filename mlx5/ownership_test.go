@@ -5,6 +5,7 @@ package mlx5
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -87,12 +88,17 @@ func TestMixedUseKeepsEveryFrame(t *testing.T) {
 			atRx[f] = true
 		}
 		op := ""
+		// What Alloc returned last, and a copy of it.
+		var lent, was []packetio.Desc
 		fatal := func(format string, args ...any) {
 			t.Helper()
 			t.Fatalf("seed %d (%d rings, kind %d), %s: %s", seed, rings, kind, op, fmt.Sprintf(format, args...))
 		}
 		look := func() {
 			t.Helper()
+			if !slices.Equal(lent, was) {
+				fatal("Alloc returned %v, and the slice now says %v", was, lent)
+			}
 			for _, a := range q.pool.Pop(q.pool.Len(), nil) {
 				f := a / size
 				if caller[f] {
@@ -174,7 +180,9 @@ func TestMixedUseKeepsEveryFrame(t *testing.T) {
 				}
 			case 1:
 				op = fmt.Sprintf("step %d, Alloc", step)
-				take(q.Alloc(rnd.Intn(12)))
+				lent = q.Alloc(rnd.Intn(12))
+				was = slices.Clone(lent)
+				take(lent)
 			case 2, 3:
 				op = fmt.Sprintf("step %d, Transmit", step)
 				var ds []packetio.Desc

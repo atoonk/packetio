@@ -5,6 +5,7 @@ package afpacket
 import (
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 
 	"github.com/atoonk/packetio"
@@ -58,6 +59,8 @@ func TestMixedUseKeepsEveryFrame(t *testing.T) {
 		caller := map[uint64]packetio.Desc{}
 		sentBy := map[uint64]string{}
 		op := ""
+		// What each queue's Alloc returned last, and a copy of it.
+		var lent, was [2][]packetio.Desc
 		own := func(ds []packetio.Desc) {
 			for _, d := range ds {
 				f := d.Addr / frameSize
@@ -77,6 +80,11 @@ func TestMixedUseKeepsEveryFrame(t *testing.T) {
 			rx[(f-2*txFrames)/rxFrames].Push(f * frameSize)
 		}
 		look := func() {
+			for i := range lent {
+				if !slices.Equal(lent[i], was[i]) {
+					t.Fatalf("seed %d, %s: Alloc returned %v, and the slice now says %v", seed, op, was[i], lent[i])
+				}
+			}
 			where := map[uint64]string{}
 			put := func(place string, f uint64) {
 				if where[f] != "" {
@@ -156,7 +164,9 @@ func TestMixedUseKeepsEveryFrame(t *testing.T) {
 				}
 			case 2:
 				op = fmt.Sprintf("step %d, Alloc", step)
-				own(q.Alloc(rnd.Intn(12)))
+				lent[i] = q.Alloc(rnd.Intn(12))
+				was[i] = slices.Clone(lent[i])
+				own(lent[i])
 			case 3, 4:
 				op = fmt.Sprintf("step %d, Transmit", step)
 				var ds []packetio.Desc

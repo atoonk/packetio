@@ -285,6 +285,10 @@ type Tx struct {
 	inFlight atomic.Int64
 	joined   []*Tx // with this one, or nil; see Join
 
+	// own is what AllocOwn returns. It is not descs, because the caller may
+	// still be using what Alloc returned.
+	own []packetio.Desc
+
 	// held is frames of other queues that Complete found finished, until
 	// Reclaim hands them over. It never outgrows the depth it was made with,
 	// because these frames count against the depth too: see NumFreeSlots.
@@ -302,6 +306,7 @@ func NewTx(cfg Config) (*Tx, error) {
 		return nil, err
 	}
 	t.held = fifo.New[uint64](cfg.Depth)
+	t.own = make([]packetio.Desc, 0, cap(t.descs))
 	return t, nil
 }
 
@@ -310,13 +315,14 @@ func NewTx(cfg Config) (*Tx, error) {
 //
 // It never returns more than there is room for in the ring. The driver may still
 // take fewer, and the rest is then the caller's.
-func (t *Tx) Alloc(n int) []packetio.Desc { return t.alloc(n, (*pool.Frames).Pop) }
+func (t *Tx) Alloc(n int) []packetio.Desc { return t.alloc(n, (*pool.Frames).Pop, &t.descs) }
 
 // AllocOwn is Alloc for a batch whose descriptors the caller never sees. Those
-// frames do not come out of Reclaim.
-func (t *Tx) AllocOwn(n int) []packetio.Desc { return t.alloc(n, (*pool.Frames).PopOwn) }
+// frames do not come out of Reclaim, and the last slice Alloc returned stays as it
+// is.
+func (t *Tx) AllocOwn(n int) []packetio.Desc { return t.alloc(n, (*pool.Frames).PopOwn, &t.own) }
 
-func (t *Tx) alloc(n int, pop func(*pool.Frames, int, []uint64) []uint64) []packetio.Desc {
+func (t *Tx) alloc(n int, pop func(*pool.Frames, int, []uint64) []uint64, scratch *[]packetio.Desc) []packetio.Desc {
 	if t.closed.Load() || n <= 0 || t.dead.Load() != nil {
 		return nil
 	}
@@ -335,11 +341,12 @@ func (t *Tx) alloc(n int, pop func(*pool.Frames, int, []uint64) []uint64) []pack
 		n = have
 	}
 	t.addrs = pop(t.pool, n, t.addrs[:0])
-	t.descs = t.descs[:0]
+	descs := (*scratch)[:0]
 	for _, frame := range t.addrs {
-		t.descs = append(t.descs, packetio.Desc{Addr: frame + t.dataStart})
+		descs = append(descs, packetio.Desc{Addr: frame + t.dataStart})
 	}
-	return t.descs
+	*scratch = descs
+	return descs
 }
 
 // Transmit hands descriptors to the driver and returns how many it took, always

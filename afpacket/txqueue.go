@@ -81,11 +81,13 @@ type TxQueue struct {
 	// not need.
 	msgsChained bool
 
-	// descs and addrs are Alloc's scratch, reused by every call; pending holds
-	// the frames the kernel has taken but nobody has asked for yet. The first
-	// held of them are frames of other queues that Complete has been past, and
-	// that only Reclaim may give out.
+	// descs is what Alloc returned last and own is SendFunc's batch; they are
+	// apart because the caller may still be using the first. addrs is scratch
+	// for both. pending holds the frames the kernel has taken but nobody has
+	// asked for yet. The first held of them are frames of other queues that
+	// Complete has been past, and that only Reclaim may give out.
 	descs   []packetio.Desc
+	own     []packetio.Desc
 	addrs   []uint64
 	pending []packetio.Desc
 	held    int
@@ -144,21 +146,22 @@ func (q *TxQueue) Region() packetio.Region { return q.region }
 
 // Alloc takes up to n frames from this queue's pool, never more than the
 // pending list has room for. The returned slice is reused by the next call.
-func (q *TxQueue) Alloc(n int) []packetio.Desc { return q.take(n, (*pool.Frames).Pop) }
+func (q *TxQueue) Alloc(n int) []packetio.Desc { return q.take(n, (*pool.Frames).Pop, &q.descs) }
 
-func (q *TxQueue) take(n int, pop func(*pool.Frames, int, []uint64) []uint64) []packetio.Desc {
+func (q *TxQueue) take(n int, pop func(*pool.Frames, int, []uint64) []uint64, scratch *[]packetio.Desc) []packetio.Desc {
 	if q.closed.Load() {
 		return nil
 	}
 	q.addrs = pop(q.pool, min(n, q.NumFreeSlots()), q.addrs[:0])
-	q.descs = q.descs[:0]
+	descs := (*scratch)[:0]
 	for _, a := range q.addrs {
 		// The same headroom Receive gives, for the same two reasons; see
 		// frameHeadroom. Free and Complete round down with pool.Base, so a
 		// frame goes home whole regardless of the offset it was used at.
-		q.descs = append(q.descs, packetio.Desc{Addr: a + frameHeadroom})
+		descs = append(descs, packetio.Desc{Addr: a + frameHeadroom})
 	}
-	return q.descs
+	*scratch = descs
+	return descs
 }
 
 // Transmit sends descs and returns how many the kernel accepted, always a
@@ -417,7 +420,7 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 	}
 	q.Complete(count + q.NumInFlight())
 
-	descs := q.take(count, (*pool.Frames).PopOwn)
+	descs := q.take(count, (*pool.Frames).PopOwn, &q.own)
 	if len(descs) == 0 {
 		return 0, nil
 	}
