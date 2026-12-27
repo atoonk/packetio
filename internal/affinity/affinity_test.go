@@ -44,6 +44,22 @@ func TestParseCPUList(t *testing.T) {
 	}
 }
 
+// usableCPU is a processor this process may run on, which need not be the first.
+func usableCPU(t *testing.T) int {
+	t.Helper()
+	var set unix.CPUSet
+	if err := unix.SchedGetaffinity(0, &set); err != nil {
+		t.Skip(err)
+	}
+	for c := 0; c < maxCPU; c++ {
+		if set.IsSet(c) {
+			return c
+		}
+	}
+	t.Skip("no processor to use")
+	return 0
+}
+
 // An explicit list is used as given, and nonsense in it is refused at Open
 // rather than on the first packet.
 func TestExplicitPlacementIsChecked(t *testing.T) {
@@ -67,11 +83,12 @@ func TestExplicitPlacementIsChecked(t *testing.T) {
 			break
 		}
 	}
-	p, err := New("lo", []int{0})
+	cpu := usableCPU(t)
+	p, err := New("lo", []int{cpu})
 	if err != nil {
-		t.Fatalf("processor 0: %v", err)
+		t.Fatalf("processor %d: %v", cpu, err)
 	}
-	if len(p.cpus) != 1 || p.cpus[0] != 0 {
+	if len(p.cpus) != 1 || p.cpus[0] != cpu {
 		t.Errorf("explicit list became %v", p.cpus)
 	}
 }
@@ -182,7 +199,7 @@ func TestPinGivesEachWorkerItsOwn(t *testing.T) {
 // Running out of processors is an error the caller can see, not a silent
 // stampede onto one core.
 func TestPinRunsOut(t *testing.T) {
-	p, err := New("lo", []int{0})
+	p, err := New("lo", []int{usableCPU(t)})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -186,8 +186,11 @@ uint16_t pio_tx_burst(uint16_t port, uint16_t q, uint64_t *mbufs, uint16_t n);
  * transmit burst and nowhere else, so a queue that has stopped sending never
  * gets its last frames back. rte_eth_tx_done_cleanup is the intended answer and
  * mlx5 does not implement it; rte_eth_tx_descriptor_status runs the handler as
- * a side effect and is the fallback. */
-void pio_tx_poke(uint16_t port, uint16_t q);
+ * a side effect and is the fallback. It is also what a driver gets on which the
+ * intended one may not be called. On a few drivers a burst of no packets does it.
+ * TxCleanupWorks and TxEmptyBurstHelps in device.go say which is which. */
+enum { PIO_POKE_STATUS, PIO_POKE_CLEANUP, PIO_POKE_BURST };
+void pio_tx_poke(uint16_t port, uint16_t q, int how);
 
 /* ------------------------------------------------------------- the steering */
 

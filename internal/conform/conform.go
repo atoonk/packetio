@@ -79,10 +79,12 @@ func Run(t *testing.T, open OpenFunc) {
 	t.Run("FramesAreConserved", func(t *testing.T) { framesConserved(t, open) })
 	t.Run("SendFuncBadLengthAbandonsTheBatch", func(t *testing.T) { sendFuncBadLength(t, open) })
 	t.Run("SendFuncZeroLengthStops", func(t *testing.T) { sendFuncZero(t, open) })
+	t.Run("SendFuncLeavesAllocsSliceAlone", func(t *testing.T) { sendFuncBesideAlloc(t, open) })
 	t.Run("ForeignDescriptorIsRefused", func(t *testing.T) { foreignDesc(t, open) })
 	t.Run("TransmitRefusesADescriptorOutsideAFrame", func(t *testing.T) { transmitBadDesc(t, open) })
 	t.Run("TransmitTakesAPrefix", func(t *testing.T) { transmitPrefix(t, open) })
 	t.Run("ReclaimHandsFramesBack", func(t *testing.T) { reclaimWorks(t, open) })
+	t.Run("ForwardedFramesAndSendFunc", func(t *testing.T) { mixedUse(t, open) })
 	t.Run("CloseTwice", func(t *testing.T) { closeTwice(t, open) })
 	t.Run("MethodsAfterCloseAreSafe", func(t *testing.T) { afterClose(t, open) })
 	t.Run("CapabilitiesAreSelfConsistent", func(t *testing.T) { capabilities(t, open) })
@@ -224,6 +226,64 @@ func sendFuncZero(t *testing.T, open OpenFunc) {
 	// Every frame is accounted for: free, or still owned by the NIC. On a
 	// backend whose transmit is asynchronous the completion may not have
 	// arrived yet, and insisting on "all free" would be a race, not a check.
+	if got := settle(q); got != before {
+		t.Errorf("frames unaccounted for: %d free plus in flight, want %d", got, before)
+	}
+}
+
+// sendFuncBesideAlloc keeps what Alloc returned, as the interface allows until
+// the next Alloc, across every way SendFunc can end. The slice has to name the
+// same frames after it, with what the caller wrote in them.
+func sendFuncBesideAlloc(t *testing.T, open OpenFunc) {
+	d := device(t, open)
+	q := d.TxQueue(0)
+	r := q.Region()
+	before := q.NumFreeFrames()
+
+	mine := q.Alloc(4)
+	if len(mine) == 0 {
+		t.Fatal("Alloc returned nothing from a full pool")
+	}
+	for i := range mine {
+		mine[i].Len = 64
+		for j, b := 0, r.Writable(mine[i]); j < 64; j++ {
+			b[j] = 0xa0 + byte(i)
+		}
+	}
+	want := append([]packetio.Desc(nil), mine...)
+	for _, c := range []struct {
+		name string
+		end  func(i int, frame []byte) int // what the builder returns
+	}{
+		{"a whole batch", func(int, []byte) int { return 64 }},
+		{"a batch that stops early", func(i int, _ []byte) int { return 64 * (1 - i/2) }},
+		{"a batch of nothing", func(int, []byte) int { return 0 }},
+		{"a batch that is given up", func(i int, b []byte) int {
+			if i == 2 {
+				return len(b) + 1
+			}
+			return 64
+		}},
+	} {
+		q.SendFunc(3, func(i int, b []byte) int {
+			for j := range b[:64] {
+				b[j] = 0xff
+			}
+			return c.end(i, b)
+		})
+		q.Complete(1 << 20)
+		for i := range want {
+			if mine[i] != want[i] {
+				t.Fatalf("after %s: descriptor %d is %+v, and was %+v", c.name, i, mine[i], want[i])
+			}
+			for j, b := range r.Frame(mine[i]) {
+				if b != 0xa0+byte(i) {
+					t.Fatalf("after %s: byte %d of frame %d is %#x: SendFunc wrote in the caller's frame", c.name, j, i, b)
+				}
+			}
+		}
+	}
+	q.Free(mine)
 	if got := settle(q); got != before {
 		t.Errorf("frames unaccounted for: %d free plus in flight, want %d", got, before)
 	}
@@ -397,6 +457,78 @@ func reclaimWorks(t *testing.T, open OpenFunc) {
 	}
 	// They are ours now, so they go back by hand.
 	q.Free(back)
+}
+
+// mixedUse checks that received frames sent on a queue come back through
+// Reclaim when the queue is also used with SendFunc, whose clean-up sees them
+// first, and that the caller gets no frame of SendFunc's.
+func mixedUse(t *testing.T, open OpenFunc) {
+	d := device(t, open)
+	if caps := d.Capabilities(); !caps.SharedRegion || !caps.HandsBackFrames {
+		t.Skip("this backend cannot forward without a copy")
+	}
+	if d.NumRxQueues() == 0 {
+		t.Skip("device has no receive queue")
+	}
+	tx, rx := d.TxQueue(0), d.RxQueue(0)
+	size := uint64(tx.Region().FrameSize())
+	rx.Fill(rx.NumFreeFillSlots())
+	build := func(_ int, b []byte) int {
+		for i := range b[:64] {
+			b[i] = 0xff
+		}
+		return 64
+	}
+
+	// Packets have to come from somewhere; on a loopback these do.
+	var got []packetio.Desc
+	for i := 0; i < 50 && len(got) == 0; i++ {
+		tx.SendFunc(16, build)
+		rx.Poll(10 * time.Millisecond)
+		got = append(got, rx.Receive(16)...)
+	}
+	if len(got) == 0 {
+		t.Skip("no packets arrive here")
+	}
+	free := tx.NumFreeFrames() + tx.NumInFlight()
+
+	frames := map[uint64]bool{}
+	for i := range got {
+		got[i].Len = 64
+	}
+	n := tx.Transmit(got)
+	rx.Recycle(got[n:])
+	for _, dd := range got[:n] {
+		frames[dd.Addr/size] = true
+	}
+	var back []packetio.Desc
+	for i := 0; i < 200 && tx.NumInFlight() > 0; i++ {
+		if i < 20 {
+			tx.SendFunc(16, build)
+			tx.Complete(4)
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+		if i%3 == 2 {
+			back = tx.Reclaim(1+i, back)
+		}
+	}
+	if tx.NumInFlight() > 0 && len(back) < n {
+		t.Skip("the driver still has the frames, which some do until more are sent")
+	}
+	if len(back) != n {
+		t.Errorf("%d of %d received frames came back", len(back), n)
+	}
+	for _, dd := range back {
+		if !frames[dd.Addr/size] {
+			t.Errorf("%#x came back, and the caller did not send it", dd.Addr)
+		}
+		delete(frames, dd.Addr/size)
+	}
+	rx.Recycle(back)
+	if now := tx.NumFreeFrames() + tx.NumInFlight(); now != free {
+		t.Errorf("the transmit queue has %d frames, and had %d", now, free)
+	}
 }
 
 // closeWakesPoller checks that Close can be called while another goroutine is

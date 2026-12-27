@@ -25,6 +25,7 @@ import (
 // that are not. The calls come one after another, as a queue's owner makes them,
 // so this says nothing about calls that race. One transmit queue sends frames of its own (Complete), the other
 // forwards received ones (Reclaim). After every call all frames are counted.
+// TestMixedUseKeepsEveryFrame does both on one queue.
 
 var (
 	ownershipSeeds = flag.Int("ownership.seeds", 40, "random runs of TestEveryFrameHasOneOwner")
@@ -229,7 +230,7 @@ func (w *world) send(q *Tx, ds []packetio.Desc) int {
 
 func (w *world) reclaim() {
 	before := len(w.reclaimed)
-	w.reclaimed = w.fwd.Reclaim(w.rnd.Intn(40), w.reclaimed)
+	w.reclaimed, _ = w.fwd.Reclaim(w.rnd.Intn(40), w.reclaimed)
 	w.n.reclaimed += len(w.reclaimed) - before
 }
 
@@ -369,8 +370,9 @@ func (w *world) closeAndCheck() {
 	w.own.Close()
 	w.fwd.Close()
 	w.deliver()
+	_, reclaimed := w.fwd.Reclaim(8, nil)
 	if n := w.rx.Fill(8) + len(w.rx.Receive(8)) + len(w.own.Alloc(8)) + w.own.Complete(8) +
-		len(w.fwd.Reclaim(8, nil)) + w.fwd.Transmit(w.check(w.got)); n != 0 {
+		reclaimed + w.fwd.Transmit(w.check(w.got)); n != 0 {
 		w.t.Fatalf("closed queues still moved %d frames", n)
 	}
 	if _, err := w.own.TransmitOffload(nil, nil); !errors.Is(err, packetio.ErrClosed) {

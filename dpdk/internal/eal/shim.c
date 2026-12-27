@@ -559,7 +559,7 @@ int pio_tx_queue_setup(uint16_t port, uint16_t q, uint16_t desc, int socket,
 	 * one core: 41.6 Mpps at the default, 58.7 with the threshold at half
 	 * the ring, which lets a full batch through. It also halves what an
 	 * idle queue holds, and that matters here because nothing can ask
-	 * this driver for its frames back (see pio_tx_poke).
+	 * this driver for its frames back (see TxCleanupWorks).
 	 */
 	if (rte_eth_dev_info_get(port, &info) == 0 && info.driver_name &&
 	    strcmp(info.driver_name, "net_iavf") == 0 && desc >= 128) {
@@ -567,6 +567,16 @@ int pio_tx_queue_setup(uint16_t port, uint16_t q, uint16_t desc, int socket,
 		conf.tx_free_thresh = desc / 2;
 		cp = &conf;
 	}
+	/* virtio frees transmitted buffers inside a burst too, and mostly just as
+	 * many as that burst has no room for. A queue offers no more packets than
+	 * fit its depth, so with a ring of that depth the burst always has room
+	 * and frees nothing, until one last packet frees one buffer: a full queue
+	 * went on one packet at a time. With a ring 64 smaller than the depth
+	 * there is a batch left to offer, and it frees a batch.
+	 */
+	if (rte_eth_dev_info_get(port, &info) == 0 && info.driver_name &&
+	    strncmp(info.driver_name, "net_virtio", 10) == 0 && desc >= 128)
+		desc -= 64;
 	int rc = rte_eth_tx_queue_setup(port, q, desc, socket, cp);
 	if (rc != 0)
 		return failf(err, errlen, "transmit queue %u of %u descriptors: %d (%s)",
@@ -677,43 +687,13 @@ uint16_t pio_tx_burst(uint16_t port, uint16_t q, uint64_t *mbufs, uint16_t n)
 	return rte_eth_tx_burst(port, q, (struct rte_mbuf **)mbufs, n);
 }
 
-/* Whether rte_eth_tx_done_cleanup may be called on a port: 0 not yet asked,
- * 1 yes, 2 no. Asked once per port, on the first poke.
- *
- * The one driver it may not be called on is iavf. Its cleanup walks the
- * software ring as 16-byte scalar entries whatever the transmit path is, and
- * the vector paths lay the ring out as 8-byte entries: the call frees mbufs
- * the driver still owns and clears every other entry, and the next transmit
- * burst follows a null pointer. Its sibling ice refuses the call with ENOTSUP
- * when a vector path is in use; iavf has no such check, in DPDK 25.11 or since.
- *
- * So an idle iavf queue keeps its last frames until the next burst or Close.
- * Nothing is lost by that: the driver frees them in its own burst once fewer
- * than tx_free_thresh descriptors are left, which is before the ring is full.
- */
-static uint8_t tx_cleanup_ok[RTE_MAX_ETHPORTS];
-
-static int tx_cleanup_allowed(uint16_t port)
+void pio_tx_poke(uint16_t port, uint16_t q, int how)
 {
-	struct rte_eth_dev_info info;
-
-	if (port >= RTE_MAX_ETHPORTS)
-		return 0;
-	if (tx_cleanup_ok[port] == 0) {
-		int ok = 1;
-
-		if (rte_eth_dev_info_get(port, &info) == 0 && info.driver_name &&
-		    strcmp(info.driver_name, "net_iavf") == 0)
-			ok = 0;
-		tx_cleanup_ok[port] = ok ? 1 : 2;
+	if (how == PIO_POKE_BURST) {
+		rte_eth_tx_burst(port, q, NULL, 0);
+		return;
 	}
-	return tx_cleanup_ok[port] == 1;
-}
-
-void pio_tx_poke(uint16_t port, uint16_t q)
-{
-	if (!tx_cleanup_allowed(port) ||
-	    rte_eth_tx_done_cleanup(port, q, 0) == -ENOTSUP)
+	if (how != PIO_POKE_CLEANUP || rte_eth_tx_done_cleanup(port, q, 0) == -ENOTSUP)
 		rte_eth_tx_descriptor_status(port, q, 0);
 }
 

@@ -31,12 +31,19 @@ type TxQueue struct {
 	dvqs  []*dv.TxQueue
 	rings []*ring.Tx
 	next  int // the ring the next Transmit goes to
-	pool  *pool.Frames
 
-	// Scratch slices reused by Alloc and Complete, so neither allocates.
-	alloc    []packetio.Desc
-	addrs    []uint64
-	released []packetio.Desc
+	// The ring Complete and Reclaim begin with. After a call that did all it was
+	// asked to, the next begins one ring further on, or a busy ring would keep the
+	// others waiting for ever.
+	completeAt, reclaimAt int
+
+	pool *pool.Frames
+
+	// Scratch slices, so that nothing is allocated per batch. SendFunc has one of
+	// its own: the caller may still be using what Alloc returned.
+	alloc []packetio.Desc
+	own   []packetio.Desc
+	addrs []uint64
 
 	// Stalls, counted here rather than in the ring because this is where a
 	// packet is turned away: the ring never sees a batch that Alloc could not
@@ -63,6 +70,9 @@ type TxQueue struct {
 	// another goroutine is in a method here, and a plain bool read against a
 	// plain bool write is a race whatever the compiler emits.
 	closed atomic.Bool
+	// stopped says that the hardware queues are gone, so what was on its way is
+	// finished. gone says that the device is closed.
+	stopped, gone atomic.Bool
 }
 
 func (d *Device) newTxQueue(index, firstFrame, frames, rings, inlineLen int, multiPacket, mpwPointer bool) (*TxQueue, error) {
@@ -115,11 +125,11 @@ func (d *Device) newTxQueue(index, firstFrame, frames, rings, inlineLen int, mul
 	// Sized from what one ring can actually hold rather than from the depth
 	// asked for: the provider rounds a queue up, and a scratch slice that has
 	// to grow would allocate on the packet path. One ring's worth is enough,
-	// because Alloc and Complete work against one ring at a time.
+	// because Alloc works against one ring at a time.
 	capacity := q.rings[0].Capacity()
 	q.alloc = make([]packetio.Desc, 0, capacity)
+	q.own = make([]packetio.Desc, 0, capacity)
 	q.addrs = make([]uint64, 0, capacity)
-	q.released = make([]packetio.Desc, 0, capacity)
 	return q, nil
 }
 
@@ -165,17 +175,20 @@ func (q *TxQueue) autoPin() (int, error) {
 
 // Alloc takes up to n frames from the queue's free list.
 //
-// It never returns more than the following Transmit could accept, so a caller
-// that transmits everything it allocated cannot leak a frame. The returned
-// slice belongs to the queue and is reused by the next call.
-func (q *TxQueue) Alloc(n int) []packetio.Desc {
+// It returns no more than the ring the next Transmit uses has room for, as far as
+// that can be known before the lengths are. Transmit may still take fewer; the
+// rest is the caller's to send again or to Free. The returned slice belongs to the
+// queue and is reused by the next call.
+func (q *TxQueue) Alloc(n int) []packetio.Desc { return q.take(n, (*pool.Frames).Pop, &q.alloc) }
+
+func (q *TxQueue) take(n int, pop func(*pool.Frames, int, []uint64) []uint64, scratch *[]packetio.Desc) []packetio.Desc {
 	if q.closed.Load() || n <= 0 {
 		return nil
 	}
 	q.autoPin()
 	// Clamped against the ring the next Transmit will use, not the sum over
-	// every ring: Alloc promises never to return more than the following
-	// Transmit can accept, and the following Transmit goes to one ring.
+	// every ring: a batch goes to one ring, and what that has no room for the
+	// caller would only have to give back.
 	if free := q.rings[q.next].FreeSlots(); n > free {
 		if free == 0 {
 			q.stalls.ringFull++
@@ -193,12 +206,13 @@ func (q *TxQueue) Alloc(n int) []packetio.Desc {
 		n = have
 	}
 
-	q.addrs = q.pool.Pop(n, q.addrs[:0])
-	q.alloc = q.alloc[:0]
+	q.addrs = pop(q.pool, n, q.addrs[:0])
+	descs := (*scratch)[:0]
 	for _, addr := range q.addrs {
-		q.alloc = append(q.alloc, packetio.Desc{Addr: addr})
+		descs = append(descs, packetio.Desc{Addr: addr})
 	}
-	return q.alloc
+	*scratch = descs
+	return descs
 }
 
 // syncStalls publishes the stall counts. It runs only when a batch was turned
@@ -231,40 +245,68 @@ func (q *TxQueue) Transmit(descs []packetio.Desc) int {
 	return n
 }
 
-// Complete reclaims up to max frames the NIC has finished with, returning them
-// to the free list, and reports how many.
+// returning reports whether finished frames can be handed back. After Close they
+// all are, because the hardware queues are gone, and it tells the rings so. That
+// is done here and not in Close because the rings belong to this goroutine.
+//
+// If the hardware would not let go of a queue, Close has said so, and the NIC may
+// still be reading its frames.
+func (q *TxQueue) returning() bool {
+	if !q.closed.Load() {
+		return true
+	}
+	if q.gone.Load() || !q.stopped.Load() {
+		return false
+	}
+	for _, r := range q.rings {
+		r.Abandon()
+	}
+	return true
+}
+
+// Complete deals with up to max frames the NIC has finished with, and reports how
+// many. This queue's own go to the free list. Those of another queue are held
+// until Reclaim, because that queue may be driven by another goroutine.
+//
+// The NIC reports a batch at a time, and a batch is never split: the last one may
+// take this past max. The same goes for Reclaim.
 func (q *TxQueue) Complete(max int) int {
-	if q.closed.Load() {
+	if !q.returning() {
 		return 0
 	}
-	total := 0
-	for _, r := range q.rings {
-		if total >= max {
-			break
+	total, at := 0, q.completeAt
+	for i := 0; i < len(q.rings) && total < max; i++ {
+		total += q.rings[at].Return(max-total, q.pool)
+		if at++; at == len(q.rings) {
+			at = 0
 		}
-		q.released = r.Complete(max-total, q.released[:0])
-		for _, d := range q.released {
-			q.pool.Push(q.pool.Base(d.Addr))
-		}
-		total += len(q.released)
+	}
+	if total >= max {
+		q.completeAt = at
 	}
 	return total
 }
 
 // Reclaim takes up to max frames the NIC has finished with and appends them to
 // out. They are the caller's: this is how a frame that came from a receive
-// queue gets back to it.
+// queue gets back to it. What SendFunc sent the caller never had, so that goes to
+// the free list, and counts towards max as well. It works until the device is
+// closed, also after Close.
 func (q *TxQueue) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
-	if q.closed.Load() {
+	if !q.returning() {
 		return out
 	}
-	before := len(out)
-	for _, r := range q.rings {
-		got := len(out) - before
-		if got >= max {
-			break
+	at := q.reclaimAt
+	for i := 0; i < len(q.rings) && max > 0; i++ {
+		var n int
+		out, n = q.rings[at].Reclaim(max, q.pool, out)
+		max -= n
+		if at++; at == len(q.rings) {
+			at = 0
 		}
-		out = r.Complete(max-got, out)
+	}
+	if max <= 0 {
+		q.reclaimAt = at
 	}
 	return out
 }
@@ -276,9 +318,10 @@ func (q *TxQueue) Free(descs []packetio.Desc) {
 	}
 }
 
-// NumCompleted is how many frames Complete could reclaim right now.
+// NumCompleted is how many frames Complete could deal with right now. Those it
+// already holds for Reclaim are not among them.
 func (q *TxQueue) NumCompleted() int {
-	if q.closed.Load() {
+	if !q.returning() {
 		return 0
 	}
 	n := 0
@@ -288,12 +331,12 @@ func (q *TxQueue) NumCompleted() int {
 	return n
 }
 
-// NumInFlight is how many frames the NIC currently owns, over every ring this
-// queue drives.
+// NumInFlight is how many frames were sent and not handed back yet, over every
+// ring this queue drives: those the NIC has, and those held for Reclaim.
 func (q *TxQueue) NumInFlight() int {
 	n := 0
 	for _, r := range q.rings {
-		n += r.InFlight()
+		n += r.InFlight() + r.NumHeld()
 	}
 	return n
 }
@@ -330,7 +373,7 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 
 	q.Complete(count + q.NumInFlight())
 
-	descs := q.Alloc(count)
+	descs := q.take(count, (*pool.Frames).PopOwn, &q.own)
 	if len(descs) == 0 {
 		return 0, nil
 	}
@@ -390,7 +433,7 @@ func (q *TxQueue) Stats() (packetio.TxStats, error) {
 			"pool_rejected": q.pool.Rejected(),
 		},
 	}
-	var badDesc uint64
+	var badDesc, held uint64
 	for _, r := range q.rings {
 		s := &r.Stats
 		st.Packets += s.Packets.Load()
@@ -401,6 +444,7 @@ func (q *TxQueue) Stats() (packetio.TxStats, error) {
 		st.RingFull += s.RingFull.Load()
 		st.Errors += s.Errors.Load()
 		badDesc += s.BadDesc.Load()
+		held += uint64(r.NumHeld())
 		if err := r.Failed(); err != nil {
 			st.Backend["last_syndrome"] = uint64(err.Syndrome)
 			st.Backend["last_vendor_syndrome"] = uint64(err.VendorSyndrome)
@@ -409,6 +453,9 @@ func (q *TxQueue) Stats() (packetio.TxStats, error) {
 	// Descriptors refused because they did not name bytes inside one frame. A
 	// bug above this layer, and never zero-cost to ignore.
 	st.Backend["bad_desc"] = badDesc
+	// Frames of other queues that have been sent and wait for Reclaim. They take
+	// up room, so a number that stays high means that nobody calls it.
+	st.Backend["held"] = held
 	// What the NIC still owns, from the counters rather than from the queue's
 	// own indices, which belong to the goroutine driving it.
 	if st.Packets >= st.Completed {
@@ -454,8 +501,9 @@ func (q *TxQueue) failedInfo() *wqe.ErrorInfo {
 	return nil
 }
 
-// Close releases the queue. Use Device.Close to shut down a whole device;
-// closing one queue of a device that is still open is only for tests.
+// Close releases the hardware queue and sends nothing more. The frames that were
+// on their way are then finished, and Reclaim and Complete still hand them back.
+// Use Device.Close to shut down a whole device.
 func (q *TxQueue) Close() error { return q.close() }
 
 func (q *TxQueue) close() error {
@@ -469,5 +517,6 @@ func (q *TxQueue) close() error {
 		}
 	}
 	q.dvqs = nil
+	q.stopped.Store(first == nil)
 	return first
 }

@@ -608,7 +608,36 @@ func (m *Mempool) Free() {
 type Queue struct {
 	Port  Port
 	Index uint16
+
+	// TxCleanup says that Poke may call rte_eth_tx_done_cleanup; see
+	// TxCleanupWorks.
+	TxCleanup bool
+
+	// TxEmptyBurst says that Poke is to send a burst of nothing; see
+	// TxEmptyBurstHelps.
+	TxEmptyBurst bool
 }
+
+// TxCleanupWorks reports whether rte_eth_tx_done_cleanup may be called on a port
+// of this driver.
+//
+// The one driver it may not be called on is iavf. Its cleanup walks the
+// software ring as 16-byte scalar entries whatever the transmit path is, and
+// the vector paths lay the ring out as 8-byte entries: the call frees mbufs
+// the driver still owns and clears every other entry, and the next transmit
+// burst follows a null pointer. Its sibling ice refuses the call with ENOTSUP
+// when a vector path is in use; iavf has no such check, in DPDK 25.11 or since.
+//
+// So an idle iavf queue keeps its last frames until the next burst or Close.
+// Nothing is lost by that: the driver frees them in its own burst once fewer
+// than tx_free_thresh descriptors are left, which is before the ring is full.
+func TxCleanupWorks(driver string) bool { return driver != "net_iavf" }
+
+// TxEmptyBurstHelps reports whether this driver frees finished frames in a burst
+// of no packets, and in no other way we may ask for. bnxt does: it has no cleanup
+// call. The vector paths of ixgbe, i40e, ice and iavf, and virtio, do nothing at
+// all in an empty burst.
+func TxEmptyBurstHelps(driver string) bool { return driver == "net_bnxt" }
 
 // TxBurst hands mbuf addresses to the driver and returns how many it took.
 func (q Queue) TxBurst(mbufs []uint64) int {
@@ -629,7 +658,16 @@ func (q Queue) RxBurst(out []uint64) int {
 }
 
 // Poke asks the driver to look at its transmit completions.
-func (q Queue) Poke() { C.pio_tx_poke(C.uint16_t(q.Port), C.uint16_t(q.Index)) }
+func (q Queue) Poke() {
+	how := C.int(C.PIO_POKE_STATUS)
+	switch {
+	case q.TxEmptyBurst:
+		how = C.PIO_POKE_BURST
+	case q.TxCleanup:
+		how = C.PIO_POKE_CLEANUP
+	}
+	C.pio_tx_poke(C.uint16_t(q.Port), C.uint16_t(q.Index), how)
+}
 
 // ----------------------------------------------------------------- steering
 

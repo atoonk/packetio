@@ -209,12 +209,10 @@ func buildForwarder(routes []route, src net.HardwareAddr) (*forwarder, error) {
 
 func run(c config, vlan, dstPort int, promisc bool, noHuge int) error {
 	txQueues := c.queues * c.txPerWorker
-	frames := nextPow2(c.queues*c.rxDepth*2 + txQueues*c.txDepth*2)
 
 	opts := []dpdk.Option{
 		dpdk.WithRxQueues(c.queues), dpdk.WithTxQueues(txQueues),
 		dpdk.WithRxDepth(c.rxDepth), dpdk.WithTxDepth(c.txDepth),
-		dpdk.WithFrames(frames),
 	}
 	var m []packetio.Match
 	if vlan > 0 {
@@ -448,12 +446,4 @@ func upDown(b bool) string {
 		return "up"
 	}
 	return "down"
-}
-
-func nextPow2(n int) int {
-	p := 1
-	for p < n {
-		p <<= 1
-	}
-	return p
 }

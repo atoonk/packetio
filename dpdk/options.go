@@ -167,10 +167,35 @@ func WithTxDepth(n int) Option { return func(c *config) { c.txDepth = n } }
 // WithRxDepth sets how many buffers a receive queue may have outstanding.
 func WithRxDepth(n int) Option { return func(c *config) { c.rxDepth = n } }
 
-// WithFrames sets how many frames the region holds, shared out between the
-// queues.
-// Open refuses a count the queues cannot work in rather than silently
-// raising it.
+// WithFrames sets how many frames the region holds.
+//
+// Without it every transmit ring gets at least twice its depth, and every receive
+// queue twice its depth or
+//
+//	fill = receive depth + spare + transmit depth x rings per queue x fed
+//
+// if that is more. fed is how many transmit queues it feeds, taken to be the
+// transmit queues divided by the receive queues, rounded up, and spare is 64, or
+// the receive depth where that is less. So one busy receive queue can fill every
+// ring it sends its frames on, which some drivers need before they give any back.
+// That holds up to 2097152 frames, the most a device can have. If Info().Frames
+// says so many, the receive queues may have fewer, and sending received frames on
+// without a copy can stop for good. Use fewer or shallower queues then, or copy.
+//
+// A program that sends one receive queue's frames on more transmit queues than
+// that has to ask for more, or it can stop for good. What is left over is shared by
+// all queues alike, so it is not enough to add the difference once:
+//
+//	frames = Info().Frames without this option
+//	         + (transmit queues x rings per queue + receive queues) x missing
+//	missing = transmit depth x rings per queue x (queues really fed - fed)
+//
+// Open refuses a count the queues cannot work in rather than silently raising it:
+// each ring and receive queue needs its depth and 64 more, or twice its depth where
+// that is less. That is what it takes to open the device, to send, to receive and
+// to forward by copying. To send received frames on without a copy, the receive
+// queues need fill frames each. A program that keeps received frames for a while
+// needs those too.
 func WithFrames(n int) Option {
 	return func(c *config) { c.frames, c.framesSet = n, true }
 }
@@ -215,6 +240,12 @@ func WithPromiscuous() Option { return func(c *config) { c.promisc = true } }
 // WithChecksumOffload asks the NIC to verify checksums on receive and compute
 // them on transmit, where it can. What it actually took is in
 // [packetio.Capabilities].
+//
+// Do not use it for packets you send yet. Drivers expect part of the UDP or TCP
+// checksum to be in the packet already, which this backend neither writes nor
+// checks, and a fragment gets a checksum it must not have, so packets can go out
+// with a wrong one. Leave the option out, and send packets whose checksums are
+// complete.
 func WithChecksumOffload() Option { return func(c *config) { c.checksums = true } }
 
 // WithTSO asks the NIC to cut super-frames into MTU-sized segments, so one

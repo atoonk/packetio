@@ -81,14 +81,21 @@ type TxQueue struct {
 	// not need.
 	msgsChained bool
 
-	// descs and addrs are Alloc's scratch, reused by every call; pending holds
-	// the frames the kernel has taken but nobody has asked for yet.
+	// descs is what Alloc returned last and own is SendFunc's batch; they are
+	// apart because the caller may still be using the first. addrs is scratch
+	// for both. pending holds the frames the kernel has taken but nobody has
+	// asked for yet. The first held of them are frames of other queues that
+	// Complete has been past, and that only Reclaim may give out.
 	descs   []packetio.Desc
+	own     []packetio.Desc
 	addrs   []uint64
 	pending []packetio.Desc
-	// pendingN mirrors len(pending) for Stats, which reads it from a
-	// monitoring goroutine while the owner grows and shrinks the list.
+	held    int
+	// pendingN and heldN mirror len(pending)-held and held for Stats, which
+	// reads them from a monitoring goroutine while the owner grows and shrinks
+	// the list.
 	pendingN atomic.Int64
+	heldN    atomic.Int64
 
 	// The counters are atomics because Stats reads them from a monitoring
 	// goroutine while the queue's own goroutine drives it. The owner adds
@@ -139,19 +146,22 @@ func (q *TxQueue) Region() packetio.Region { return q.region }
 
 // Alloc takes up to n frames from this queue's pool, never more than the
 // pending list has room for. The returned slice is reused by the next call.
-func (q *TxQueue) Alloc(n int) []packetio.Desc {
+func (q *TxQueue) Alloc(n int) []packetio.Desc { return q.take(n, (*pool.Frames).Pop, &q.descs) }
+
+func (q *TxQueue) take(n int, pop func(*pool.Frames, int, []uint64) []uint64, scratch *[]packetio.Desc) []packetio.Desc {
 	if q.closed.Load() {
 		return nil
 	}
-	q.addrs = q.pool.Pop(min(n, q.NumFreeSlots()), q.addrs[:0])
-	q.descs = q.descs[:0]
+	q.addrs = pop(q.pool, min(n, q.NumFreeSlots()), q.addrs[:0])
+	descs := (*scratch)[:0]
 	for _, a := range q.addrs {
 		// The same headroom Receive gives, for the same two reasons; see
 		// frameHeadroom. Free and Complete round down with pool.Base, so a
 		// frame goes home whole regardless of the offset it was used at.
-		q.descs = append(q.descs, packetio.Desc{Addr: a + frameHeadroom})
+		descs = append(descs, packetio.Desc{Addr: a + frameHeadroom})
 	}
-	return q.descs
+	*scratch = descs
+	return descs
 }
 
 // Transmit sends descs and returns how many the kernel accepted, always a
@@ -297,7 +307,7 @@ func (q *TxQueue) transmit(descs []packetio.Desc, offs []packetio.Offload) (int,
 			// below zero by the unsigned subtraction.
 			q.sent.Add(uint64(sent))
 			q.pending = append(q.pending, batch[:sent]...)
-			q.pendingN.Store(int64(len(q.pending)))
+			q.publishPending()
 			total += sent
 			if sent < n {
 				// The kernel stopped short: a full device queue or a fatal
@@ -410,7 +420,7 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 	}
 	q.Complete(count + q.NumInFlight())
 
-	descs := q.Alloc(count)
+	descs := q.take(count, (*pool.Frames).PopOwn, &q.own)
 	if len(descs) == 0 {
 		return 0, nil
 	}
@@ -439,38 +449,56 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 	return sent, nil
 }
 
-// Complete returns up to max sent frames to this queue's pool and reports how
-// many. Frames that came from a receive queue must go back through Reclaim
-// instead; this pool refuses them.
+// Complete deals with up to max sent frames and reports how many. This queue's
+// own go back to its pool. Those of another queue stay on the pending list until
+// Reclaim, because that queue may be driven by another goroutine.
 func (q *TxQueue) Complete(max int) int {
-	n := min(max, len(q.pending))
+	n := min(max, len(q.pending)-q.held)
 	if n <= 0 {
 		return 0
 	}
-	for _, d := range q.pending[:n] {
-		q.pool.Push(q.pool.Base(d.Addr))
+	from := q.held
+	for _, d := range q.pending[from : from+n] {
+		if frame := q.pool.Base(d.Addr); q.pool.Owns(frame) {
+			q.pool.Push(frame)
+			continue
+		}
+		q.pending[q.held] = d
+		q.held++
 	}
-	q.drop(n)
+	q.pending = q.pending[:q.held+copy(q.pending[q.held:], q.pending[from+n:])]
+	q.publishPending()
 	return n
 }
 
-// Reclaim hands up to max sent frames to the caller instead of returning them
-// to this queue's pool, for frames that belong to a receive queue.
+// Reclaim hands up to max sent frames to the caller instead: frames of other
+// queues, and those the caller allocated here. The ones SendFunc sent it never
+// had, so they go back to the pool, and count towards max as well.
 func (q *TxQueue) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
 	n := min(max, len(q.pending))
 	if n <= 0 {
 		return out
 	}
-	out = append(out, q.pending[:n]...)
-	q.drop(n)
+	if !q.pool.TellsApart() {
+		out = append(out, q.pending[:n]...)
+	} else {
+		for _, d := range q.pending[:n] {
+			if frame := q.pool.Base(d.Addr); q.pool.Owns(frame) && !q.pool.Lent(frame) {
+				q.pool.Push(frame)
+				continue
+			}
+			out = append(out, d)
+		}
+	}
+	q.pending = q.pending[:copy(q.pending, q.pending[n:])]
+	q.held -= min(q.held, n)
+	q.publishPending()
 	return out
 }
 
-// drop removes the first n frames from the pending list, keeping its order and
-// its backing array. Read them before calling it.
-func (q *TxQueue) drop(n int) {
-	q.pending = q.pending[:copy(q.pending, q.pending[n:])]
-	q.pendingN.Store(int64(len(q.pending)))
+func (q *TxQueue) publishPending() {
+	q.pendingN.Store(int64(len(q.pending) - q.held))
+	q.heldN.Store(int64(q.held))
 }
 
 // Free returns frames to the pool without transmitting them. A frame this pool
@@ -481,12 +509,13 @@ func (q *TxQueue) Free(descs []packetio.Desc) {
 	}
 }
 
-// NumCompleted is how many frames Complete or Reclaim would hand back now.
-func (q *TxQueue) NumCompleted() int { return len(q.pending) }
+// NumCompleted is how many frames Complete would deal with now. Those it holds
+// for Reclaim are not among them.
+func (q *TxQueue) NumCompleted() int { return len(q.pending) - q.held }
 
-// NumInFlight is the same number. sendmmsg is synchronous, so everything the
-// kernel took is already on the wire and merely waiting to be handed back;
-// there is no moment when the NIC owns a frame this queue does not.
+// NumInFlight is that and the held frames. sendmmsg is synchronous, so
+// everything the kernel took is already on the wire and merely waiting to be
+// handed back; there is no moment when the NIC owns a frame this queue does not.
 func (q *TxQueue) NumInFlight() int { return len(q.pending) }
 
 // NumFreeSlots is how many more frames Transmit will accept before the pending
@@ -499,7 +528,8 @@ func (q *TxQueue) NumFreeFrames() int { return q.pool.Len() }
 // Stats reports this queue's counters. Backend holds "rejected_descs", the
 // descriptors refused before the syscall, and "pool_rejected", frames the
 // pool refused as foreign or surplus; either being non-zero is a bug in the
-// caller.
+// caller. "held" is how many sent frames of other queues wait for Reclaim: they
+// take up room, so a number that stays high means that nobody calls it.
 //
 // Packets counts frames, not wire packets: a packet sent as a chain counts
 // once per frame, and a TransmitGather packet once per segment. That is the
@@ -516,6 +546,7 @@ func (q *TxQueue) Stats() (packetio.TxStats, error) {
 		Backend: map[string]uint64{
 			"rejected_descs": q.rejected.Load(),
 			"pool_rejected":  q.pool.Rejected(),
+			"held":           uint64(q.heldN.Load()),
 		},
 	}, nil
 }
@@ -525,7 +556,8 @@ func (q *TxQueue) Stats() (packetio.TxStats, error) {
 // an interface that has gone away.
 func (q *TxQueue) LastErrno() int32 { return q.errno.Load() }
 
-// Close stops the queue. The socket belongs to the Device and is closed there.
+// Close stops the queue: it sends nothing more. Reclaim and Complete still hand
+// back what was sent. The socket belongs to the Device and is closed there.
 func (q *TxQueue) Close() error {
 	q.closed.Store(true)
 	return nil
@@ -655,7 +687,7 @@ func (q *TxQueue) transmitChained(descs []packetio.Desc, offs []packetio.Offload
 		q.bytes.Add(bytes)
 		q.sent.Add(uint64(sentDescs))
 		q.pending = append(q.pending, rest[:sentDescs]...)
-		q.pendingN.Store(int64(len(q.pending)))
+		q.publishPending()
 		total += sentDescs
 
 		if sentMsgs < len(q.chainLens) {

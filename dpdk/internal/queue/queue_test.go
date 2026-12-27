@@ -250,7 +250,7 @@ func TestForwardedFramesGoHomeNotToTheSender(t *testing.T) {
 	// The frames must come back through the transmitting queue's Reclaim and
 	// go home to the receive queue. Complete here would put them on the
 	// transmit pool, where the receive queue could never find them.
-	back := tx.Reclaim(1024, nil)
+	back, _ := tx.Reclaim(1024, nil)
 	if len(back) != 16 {
 		t.Fatalf("Reclaim handed back %d frames, want 16", len(back))
 	}
@@ -288,12 +288,12 @@ func TestFramesAreConservedOverManyCycles(t *testing.T) {
 		descs := rx.Receive(4)
 		sent := tx.Transmit(descs)
 		rx.Recycle(descs[sent:])
-		back = tx.Reclaim(1024, back[:0])
+		back, _ = tx.Reclaim(1024, back[:0])
 		rx.Recycle(back)
 	}
 	// Drain everything still with the driver, then count.
 	for i := 0; i < 100 && tx.NumInFlight() > 0; i++ {
-		back = tx.Reclaim(1024, back[:0])
+		back, _ = tx.Reclaim(1024, back[:0])
 		rx.Recycle(back)
 	}
 
@@ -399,32 +399,37 @@ func TestReceiveReportsLengthAndChecksums(t *testing.T) {
 	}
 	q.Recycle(got)
 
-	// The two cases packetio distinguishes: a good IP header on its own, and a
-	// good header with a good payload. A forwarder trusts the first and skips
-	// verifying the header; only the second says anything about the payload.
-	for _, c := range []struct {
+	// Each checksum has four states, in two bits. Only good is good: with both
+	// bits set the driver says that the data was verified and the checksum in
+	// the packet is not right. A forwarder trusts a good IP header and skips
+	// verifying it; only a good payload on top says anything about that.
+	type state struct {
 		name  string
 		flags uint64
-		want  uint32
-	}{
-		{"header only", mbuf.RxIPChecksumGood, packetio.OptL3ChecksumOK},
-		{"header and payload", mbuf.RxIPChecksumGood | mbuf.RxL4ChecksumGood,
-			packetio.OptL3ChecksumOK | packetio.OptChecksumOK},
-		{"payload without header", mbuf.RxL4ChecksumGood, 0},
-	} {
-		t.Run(c.name, func(t *testing.T) {
+	}
+	ip := []state{{"unknown", 0}, {"bad", mbuf.RxIPChecksumBad}, {"good", mbuf.RxIPChecksumGood}, {"none", mbuf.RxIPChecksumMask}}
+	l4 := []state{{"unknown", 0}, {"bad", mbuf.RxL4ChecksumBad}, {"good", mbuf.RxL4ChecksumGood}, {"none", mbuf.RxL4ChecksumMask}}
+	for _, i := range ip {
+		for _, l := range l4 {
 			q.Fill(q.NumFreeFillSlots())
-			r.pmd.rxOlFlags = c.flags
+			r.pmd.rxOlFlags = i.flags | l.flags
 			r.pmd.deliver(pkt)
 			got := q.Receive(4)
 			if len(got) != 1 {
 				t.Fatalf("received %d packets", len(got))
 			}
-			if got[0].Options != c.want {
-				t.Errorf("Options = %#x, want %#x", got[0].Options, c.want)
+			want := uint32(0)
+			if i.name == "good" {
+				want |= packetio.OptL3ChecksumOK
+				if l.name == "good" {
+					want |= packetio.OptChecksumOK
+				}
+			}
+			if got[0].Options != want {
+				t.Errorf("IP %s, L4 %s: Options = %#x, want %#x", i.name, l.name, got[0].Options, want)
 			}
 			q.Recycle(got)
-		})
+		}
 	}
 }
 
@@ -500,19 +505,31 @@ func TestClosedQueueDoesNothing(t *testing.T) {
 	for i := range descs {
 		descs[i].Len = 64
 	}
+	// Two have come back, on a ring that belongs to the device and may be gone
+	// after Close.
+	if n := tx.Transmit(descs[:2]); n != 2 {
+		t.Fatalf("sent %d of 2", n)
+	}
+	r.pmd.release()
+	if n := tx.NumCompleted(); n != 2 {
+		t.Fatalf("NumCompleted is %d of 2", n)
+	}
 	tx.Close()
 	rx.Close()
 
+	if n := tx.NumCompleted(); n != 0 {
+		t.Errorf("NumCompleted after Close is %d", n)
+	}
 	if got := tx.Alloc(4); got != nil {
 		t.Errorf("Alloc after Close returned %d descriptors", len(got))
 	}
-	if n := tx.Transmit(descs); n != 0 {
+	if n := tx.Transmit(descs[2:]); n != 0 {
 		t.Errorf("Transmit after Close sent %d", n)
 	}
 	if n := tx.Complete(16); n != 0 {
 		t.Errorf("Complete after Close returned %d", n)
 	}
-	if got := tx.Reclaim(16, nil); len(got) != 0 {
+	if got, _ := tx.Reclaim(16, nil); len(got) != 0 {
 		t.Errorf("Reclaim after Close returned %d", len(got))
 	}
 	if n := tx.NumFreeSlots(); n != 0 {

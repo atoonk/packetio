@@ -184,27 +184,11 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 			"and %d is the most this backend opens", cfg.txQueues, rings, cfg.txQueues*rings, maxQueues)
 	}
 
-	// The frames have to cover every queue's ring twice over, or a queue can
-	// never reach the depth it was given.
-	queues := cfg.txQueues*rings + cfg.rxQueues
-	need := cfg.txQueues*rings*cfg.txDepth + cfg.rxQueues*cfg.rxDepth
-	if cfg.framesSet {
-		// The caller chose the count; refuse one the queues cannot work in
-		// rather than silently multiplying a bound they set -- the same
-		// contract as mlx5's WithFrames.
-		if cfg.frames < need {
-			return nil, fmt.Errorf("dpdk: %d frames is not enough for %d transmit rings of %d "+
-				"and %d receive queues of %d; at least %d are needed",
-				cfg.frames, cfg.txQueues*rings, cfg.txDepth, cfg.rxQueues, cfg.rxDepth, need)
-		}
-	} else if cfg.frames < 2*need {
-		cfg.frames = nextPow2(2 * need)
+	frames, counts, err := shareFrames(cfg, rings)
+	if err != nil {
+		return nil, err
 	}
-	if cfg.frames > maxFrames {
-		return nil, fmt.Errorf("dpdk: %d transmit queues of %d and %d receive queues of %d "+
-			"need %d frames, more than this backend reserves",
-			cfg.txQueues, cfg.txDepth, cfg.rxQueues, cfg.rxDepth, 2*need)
-	}
+	cfg.frames = frames
 
 	if err := eal.Init(eal.Args{
 		Devices:  []string{devargs},
@@ -333,36 +317,23 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 	}
 
 	// Each queue owns a disjoint run of frames and a mempool over exactly
-	// those, so no two free lists can ever name the same frame. The division
-	// is rarely exact, so the first frames%queues queues take one frame more:
-	// every frame in the region has exactly one owner, with none left at the
-	// end belonging to nobody.
-	perQueue := cfg.frames / max(queues, 1)
-	leftover := cfg.frames % max(queues, 1)
-	take := func() int {
-		if leftover > 0 {
-			leftover--
-			return perQueue + 1
-		}
-		return perQueue
-	}
+	// those, so no two free lists can ever name the same frame, and every
+	// frame in the region has an owner.
 	first := 0
 	for i := 0; i < cfg.txQueues; i++ {
-		starts := make([]int, rings)
-		counts := make([]int, rings)
-		for r := 0; r < rings; r++ {
-			counts[r] = take()
+		starts, mine := make([]int, rings), counts[i*rings:(i+1)*rings]
+		for r := range mine {
 			starts[r] = first
-			first += counts[r]
+			first += mine[r]
 		}
-		q, err := d.newTxQueue(i, starts, counts)
+		q, err := d.newTxQueue(i, starts, mine)
 		if err != nil {
 			return nil, fmt.Errorf("dpdk: transmit queue %d: %w", i, err)
 		}
 		d.tx = append(d.tx, q)
 	}
 	for i := 0; i < cfg.rxQueues; i++ {
-		n := take()
+		n := counts[cfg.txQueues*rings+i]
 		q, err := d.newRxQueue(i, first, n)
 		if err != nil {
 			return nil, fmt.Errorf("dpdk: receive queue %d: %w", i, err)
@@ -438,7 +409,7 @@ func (d *Device) newTxQueue(index int, starts, counts []int) (*TxQueue, error) {
 	for r := range starts {
 		pmdIdx := index*len(starts) + r
 		mp, err := eal.NewMempool(fmt.Sprintf("piotx%d_%d_%d", d.port, index, r), d.region,
-			starts[r], counts[r], d.cfg.frameSize, ringSize(counts[r]), d.info.Socket)
+			starts[r], counts[r], d.cfg.frameSize, ringSize(max(counts[r], d.cfg.txDepth)), d.info.Socket)
 		if err != nil {
 			return nil, err
 		}
@@ -452,7 +423,8 @@ func (d *Device) newTxQueue(index int, starts, counts []int) (*TxQueue, error) {
 		q, err := queue.NewTx(queue.Config{
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 			PoolVA: mp.VA, FirstFrame: starts[r], Frames: counts[r], Depth: d.cfg.txDepth,
-			Returned: mp.Returned, PMD: eal.Queue{Port: d.port, Index: uint16(pmdIdx)},
+			Returned: mp.Returned, PMD: eal.Queue{Port: d.port, Index: uint16(pmdIdx),
+				TxCleanup: eal.TxCleanupWorks(d.info.Driver), TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver)},
 			Checksums: d.txChecksums, TSO: d.tso,
 		})
 		if err != nil {
@@ -461,6 +433,7 @@ func (d *Device) newTxQueue(index int, starts, counts []int) (*TxQueue, error) {
 		tq.qs = append(tq.qs, q)
 		tq.pools = append(tq.pools, mp)
 	}
+	queue.Join(tq.qs)
 	return tq, nil
 }
 
@@ -507,15 +480,14 @@ func (d *Device) checkLayout(mp *eal.Mempool) error {
 	return nil
 }
 
-// ringSize is how many addresses a queue's rings must hold, rounded up to a
-// power of two.
+// ringSize is how many addresses a queue's rings hold, rounded up to a power of
+// two. n is the most that can be in one at once, and one that does not fit is a
+// frame lost for good.
 //
-// It is sized from the queue's whole frame count rather than from its ring
-// depth, because populating the mempool hands every object to the returned ring
-// at once. Sized from the depth it overflowed on every Open -- 2048 drops for a
-// 4096-frame queue -- and a drop there is a frame lost for good. The counter
-// said so plainly, which is why it exists.
-func ringSize(frames int) int { return nextPow2(frames) }
+// For a receive queue that is its own frames: populating the mempool hands them
+// all to the returned ring. A transmit ring needs room for its depth as well,
+// because it also gets back the frames of other queues it sent.
+func ringSize(n int) int { return nextPow2(n) }
 
 // Info describes the open device.
 func (d *Device) Info() Info { return d.info }

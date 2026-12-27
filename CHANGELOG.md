@@ -1,5 +1,143 @@
 # Changelog
 
+## v0.1.18
+
+**dpdk, afpacket, mlx5: a transmit queue gives back every frame it was lent.** A
+program that forwards sends a receive queue's frames on a transmit queue and gets
+them back with `Reclaim`. If it also called `Complete` or `SendFunc` on that
+transmit queue, those frames were lost: they were offered to the wrong free list,
+which refused them, and in time the receive queue had none left. The other way
+round, `Reclaim` handed out frames that `SendFunc` had sent, and a program that
+recycled them to its receive queue lost those too. Now both ways of sending work
+on one queue:
+
+- `Complete` and `SendFunc` keep the frames of other queues until you call
+  `Reclaim`.
+- `Reclaim` returns the frames you sent, and never those of `SendFunc`. They
+  count towards `max`, so it can return fewer than `max`, or none, while there are
+  more. `NumInFlight` says whether there are.
+- `Reclaim` returns kept frames oldest first within each ring, and takes the
+  rings in turn, so a busy receive queue does not keep the frames of another
+  waiting. Across rings there is no order. If you forward from several receive
+  queues, find the queue a frame belongs to by its address, not by the order in
+  which you sent.
+- Kept frames take up room in the ring, and count in `NumInFlight` but not in
+  `NumCompleted`. **A program that forwards and never calls `Reclaim` now stops
+  sending**, where it used to lose its frames. `Stats().Backend["held"]` is the
+  number of kept frames.
+- After `Close` on one transmit queue, `Reclaim` and `Complete` still return what
+  it has, until the device is closed.
+
+A transmit queue used in only one of these ways, forwarding with `Reclaim` or
+sending the program's own packets, did not lose frames this way. AF_XDP does not
+support forwarding like this, and has not changed.
+
+**dpdk, afpacket, mlx5: `SendFunc` leaves what `Alloc` returned alone.** Both used
+one array for their descriptors. After an `Alloc` and a `SendFunc`, the slice from
+`Alloc` named the frames `SendFunc` had just sent. A program that then sent or
+freed that slice gave away frames the NIC was still reading, and lost its own.
+
+**dpdk: a frame sent through another ring comes back to its own.** With several
+rings behind one `TxQueue`, a batch goes to the next ring whatever ring its
+frames are from. So frames went out by a ring they did not belong to when a
+caller sent the rest of a batch again after a short `Transmit`, sent one
+allocation in two parts, or called `Alloc` twice before `Transmit`. `Complete`
+then offered them to the wrong free list, which refused them: they were lost,
+and in time the queue had none left. The counters showed it only as refused
+frames. It needs more than one ring: `WithRingsPerQueue`, or a Mellanox card
+opened with two or more transmit queues and no receive queue, which gets four.
+`SendFunc` was never affected. `Free` already found the right ring, and now
+`Complete` does as well.
+
+**mlx5: frames sent before a refused descriptor come back.** `Transmit` stops at a
+descriptor that does not name bytes in one frame, and sends what is before it.
+The NIC was not asked to report that part, so its frames stayed with the NIC
+until the queue sent something else. A program that waited for them first waited
+for ever. It has been so since the first release, for cards and options with which
+a queue entry holds one packet.
+
+**dpdk: a checksum the driver calls "none" is no longer reported as good.** DPDK
+gives a received checksum one of four states in two bits, and only one bit was
+looked at, so "the data was verified, but the checksum in the packet is not
+right" counted as good. Of the drivers in DPDK 23.11 only `net_tap` could reach
+this, for UDP over IPv4 without a checksum: such a packet had `OptChecksumOK`,
+and now has only `OptL3ChecksumOK`. virtio, vhost and hinic also use that state,
+but never together with a good IP header, without which neither option is set.
+
+**dpdk: queues of different depths get the frames they need.** `Open` gave every
+queue the same number of frames, whatever its depth. A receive queue of 4096
+next to seven transmit queues of 256 got 2048, half of what its ring holds: some
+drivers then refuse to start, and others start with a ring they can never fill.
+A transmit queue had the opposite problem. The ring its finished frames come
+back through was sized for its own frames, not for its depth, so a forwarder that
+sent more of a receive queue's frames than that lost the rest, and the queue
+failed with `ErrQueueFailed`.
+
+Now a transmit ring gets at least twice its depth. A receive queue does too, or
+gets as many frames as it takes to fill its own ring and every transmit ring it
+feeds, with 64 to spare, if that is more. Some drivers give nothing back from
+a full ring until they are sent another packet, so with fewer a program that
+forwards without copying can stop for good. This takes the transmit queues to be
+divided evenly over the receive queues. It holds up to 2097152 frames, the most a
+device can have: if `Info().Frames` says so many, sending received frames on
+without a copy can still stop.
+
+**Without `WithFrames`, and below that limit, no queue gets fewer frames than
+before, and some devices take more memory.** With the default depths, one hardware
+ring per transmit queue, and as many receive as transmit queues it is 1.6% more at
+most: 4160 frames for one of each, where it was 4096. With receive queues much
+shallower than the transmit rings it can be several times as much, for example
+751040 frames and not 65536 with 43 receive queues of 256 beside one transmit
+queue with four rings of 4096. If `Open` finds too little memory then,
+`WithFrames` with the old number brings back the old size.
+
+With `WithFrames` you set the total. **`Open` now refuses some counts it used to
+take**, and says how many are needed, where `spare(depth)` is 64 or the depth, if
+that is less:
+
+    transmit queues x rings per queue x (transmit depth + spare(transmit depth))
+      + receive queues x (receive depth + spare(receive depth))
+
+That is enough to open the device, to send, to receive, and to forward by copying.
+It is not enough to send received frames on without a copy, or for a program
+that keeps frames for a while: see `WithFrames` for that.
+
+**dpdk: a full transmit queue asks its driver again.** virtio gives finished frames
+back only when it is sent another packet and needs the room. With a ring as large
+as the depth asked for, or larger, nothing more was offered to it once the ring had
+filled up, and the queue never sent again. Now a full queue offers one packet, and
+`NumFreeSlots` says 1 then. The driver may refuse it. The ring virtio is given is
+also 64 smaller than the depth on queues of 128 or more, so that it goes on in whole
+batches and not one packet at a time. On bnxt, whose driver has no call for it, an idle
+queue's last frames are now asked for with an empty burst; that is untested on a
+card.
+
+**dpdk: a ring without free frames does not stop the others.** With several rings
+behind one `TxQueue`, `Alloc` only looked at the ring whose turn it was. A program
+that allocated twice before it sent could use up one ring's frames, and `Alloc`
+then returned nothing for good, although the next ring had plenty.
+
+**dpdk: `Receive` of fewer than eight packets works with every driver.** Many
+drivers receive in groups of 4 or 8 and gave nothing at all to a caller that asked
+for less than a group. The queue now asks for eight and keeps the rest for the next
+call.
+
+**dpdk, mlx5: finished frames go back to the pool as a batch.** A program
+that receives, copies and sends with the dpdk backend needs about 50 instructions a
+packet less than with v0.1.17, counted with a driver that does nothing.
+
+**dpdk: each queue knows whether its driver is iavf.** Asking that driver for an
+idle queue's last frames corrupts its ring, so it is not asked. The answer was
+kept by port number, also after the device was closed, so a port number used
+again for a different driver could get the wrong one.
+
+**Known problem: checksum offload for sending, in the dpdk backend.** With
+`WithChecksumOffload` or `WithTSO`, packets can go out with a wrong UDP or TCP
+checksum. Drivers expect part of it to be in the packet already, which this
+backend neither writes nor checks, and fragments get a checksum they must not
+have. It has always been so. Until it is fixed, leave these options out and send
+packets whose checksums are complete.
+
 ## v0.1.17
 
 **dpdk: `Poll` reports a receive queue that has failed.** It reported no packets,

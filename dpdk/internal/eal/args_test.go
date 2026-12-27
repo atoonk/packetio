@@ -13,3 +13,25 @@ func TestArgsExtraReachesArgv(t *testing.T) {
 		t.Fatalf("argv = %q; the extra argument did not reach it", got)
 	}
 }
+
+func TestTxEmptyBurstHelps(t *testing.T) {
+	for driver, want := range map[string]bool{"net_bnxt": true, "net_virtio": false, "net_ixgbe": false, "mlx5_pci": false, "": false} {
+		if TxEmptyBurstHelps(driver) != want {
+			t.Errorf("%q: %v", driver, !want)
+		}
+	}
+}
+
+// On iavf the call corrupts the driver's ring, so the answer must not depend on
+// anything but the name; every other driver needs it to get its last frames
+// back.
+func TestTxCleanupWorks(t *testing.T) {
+	for driver, want := range map[string]bool{
+		"net_iavf": false, "net_ice": true, "net_ixgbe": true, "net_ixgbe_vf": true,
+		"net_i40e": true, "net_null": true, "mlx5_pci": true, "": true,
+	} {
+		if TxCleanupWorks(driver) != want {
+			t.Errorf("%q: %v", driver, !want)
+		}
+	}
+}

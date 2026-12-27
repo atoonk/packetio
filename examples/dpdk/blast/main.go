@@ -169,13 +169,12 @@ func run(c config, dm, sm string, vlan, outer int, si, di string, dport, flows, 
 		return err
 	}
 
-	frames := c.frames
-	if frames == 0 {
-		frames = nextPow2(c.queues * c.depth * 2)
-	}
 	opts := []dpdk.Option{
 		dpdk.WithTxQueues(c.queues), dpdk.WithRxQueues(0),
-		dpdk.WithTxDepth(c.depth), dpdk.WithFrames(frames),
+		dpdk.WithTxDepth(c.depth),
+	}
+	if c.frames > 0 {
+		opts = append(opts, dpdk.WithFrames(c.frames))
 	}
 	if c.frameSz > 0 {
 		opts = append(opts, dpdk.WithFrameSize(c.frameSz))
@@ -387,12 +386,4 @@ func upDown(b bool) string {
 		return "up"
 	}
 	return "down"
-}
-
-func nextPow2(n int) int {
-	p := 1
-	for p < n {
-		p <<= 1
-	}
-	return p
 }

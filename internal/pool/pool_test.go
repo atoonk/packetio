@@ -233,3 +233,72 @@ func TestPushPopManyRounds(t *testing.T) {
 		t.Errorf("rejected=%d over 50 clean rounds, want 0", n)
 	}
 }
+
+// Lent tells the frames of Pop from those of PopOwn, also for frames that were
+// out before PopOwn was first called, and forgets when a frame comes back.
+func TestLent(t *testing.T) {
+	const size, count = 2048, 130
+	p := New(7, count, size)
+	early := p.Pop(3, nil)
+	for _, a := range early {
+		if !p.Lent(a) {
+			t.Errorf("%#x is not lent, and nothing else can be yet", a)
+		}
+	}
+	own := p.PopOwn(60, nil)
+	late := p.Pop(66, nil)
+	check := func(what string, addrs []uint64, want bool) {
+		t.Helper()
+		for _, a := range addrs {
+			if p.Lent(a) != want {
+				t.Errorf("%s: Lent(%#x) is %v", what, a, !want)
+			}
+		}
+	}
+	check("early", early, true)
+	check("own", own, false)
+	check("late", late, true)
+	if p.lentN != 69 {
+		t.Errorf("%d are lent, want 69", p.lentN)
+	}
+
+	// Each comes back and goes out the other way.
+	for _, list := range [][]uint64{early, own, late} {
+		for _, a := range list {
+			p.Push(a)
+		}
+	}
+	if p.lentN != 0 {
+		t.Errorf("%d are lent, and all are free", p.lentN)
+	}
+	check("everything", p.PopOwn(count, nil), false)
+	if p.Rejected() != 0 {
+		t.Errorf("refused %d", p.Rejected())
+	}
+}
+
+func TestPopAppendsAndLendsOnlyItsOwn(t *testing.T) {
+	p := New(0, 8, 64)
+	dst := p.PopOwn(2, nil)
+	dst = p.Pop(20, dst)
+	if len(dst) != 8 || p.Lent(dst[0]) || p.Lent(dst[1]) || !p.Lent(dst[2]) || !p.Lent(dst[7]) || p.lentN != 6 {
+		t.Errorf("got %d frames, %d of them lent", len(dst), p.lentN)
+	}
+	if got := p.Pop(1, dst); len(got) != 8 || p.lentN != 6 {
+		t.Errorf("an empty pool gave %d frames, and %d are lent", len(got)-8, p.lentN)
+	}
+}
+
+// Telling frames apart allocates once, and nothing after that.
+func TestPopOwnDoesNotKeepAllocating(t *testing.T) {
+	p := New(0, 256, 2048)
+	dst := make([]uint64, 0, 256)
+	p.PopOwn(0, dst)
+	if n := testing.AllocsPerRun(100, func() {
+		for _, a := range p.Pop(32, p.PopOwn(32, dst)) {
+			p.Push(a)
+		}
+	}); n != 0 {
+		t.Errorf("%v allocations a round", n)
+	}
+}

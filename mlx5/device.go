@@ -748,6 +748,7 @@ func (d *Device) Close() error {
 	}
 	d.rx = nil
 	for _, q := range d.tx {
+		q.gone.Store(true)
 		if err := q.close(); err != nil {
 			errs = append(errs, err)
 		}
