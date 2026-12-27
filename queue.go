@@ -205,7 +205,9 @@ type RxQueue interface {
 	Poll(timeout time.Duration) (int, error)
 
 	// Receive takes up to max received packets and returns their descriptors.
-	// The returned slice is owned by the queue and is reused by the next call.
+	// The returned slice is owned by the queue and is reused by the next receive,
+	// of whatever kind: ReceiveOffload and ReceiveTimestamps too. No other call
+	// changes it, not even Poll or NumReceived.
 	//
 	// The frames belong to the caller until Recycle, and belong to it alone:
 	// no later Receive, no Fill, nothing the queue does in between writes to

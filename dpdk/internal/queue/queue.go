@@ -841,6 +841,7 @@ type RxStats struct {
 type Rx struct {
 	base
 	outstanding atomic.Int64
+	apart       []packetio.Desc // for ReceiveApart
 	Stats       RxStats
 }
 
@@ -853,6 +854,7 @@ func NewRx(cfg Config) (*Rx, error) {
 	if err := initBase(&q.base, cfg); err != nil {
 		return nil, err
 	}
+	q.apart = make([]packetio.Desc, 0, cap(q.descs))
 	return q, nil
 }
 
@@ -933,7 +935,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 		max = len(q.burst)
 	}
 	// What is left for the loop below: every mbuf, or with a Receiver those that
-	// C would not describe.
+	// C would not describe. C has moved them to the front of q.burst.
 	var left []uint64
 	bytes, taken := uint64(0), 0
 	q.descs = q.descs[:0]
@@ -973,6 +975,15 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 		q.Stats.Batches.Add(1)
 	}
 	return q.descs
+}
+
+// ReceiveApart is Receive for a caller who only looks what there is. The slice is
+// another one, so what Receive returned stays as it is.
+func (q *Rx) ReceiveApart(max int) []packetio.Desc {
+	q.descs, q.apart = q.apart, q.descs
+	got := q.Receive(max)
+	q.descs, q.apart = q.apart, q.descs
+	return got
 }
 
 // describe is the descriptor of a received packet, or false when the packet is

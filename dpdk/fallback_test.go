@@ -134,6 +134,43 @@ func TestDifferentDistancesInOneProcess(t *testing.T) {
 	}
 }
 
+// Where memory is short because other devices took the wider distance, the error
+// says what to do. Without such a device it does not blame them.
+func TestNoMemoryBesideSpreadDevices(t *testing.T) {
+	needNull(t)
+	openNull := func(i int) (*dpdk.Device, error) {
+		return dpdk.Open(fmt.Sprintf("net_null%d", i), dpdk.WithoutHugePages(256), dpdk.WithFrames(1027),
+			dpdk.WithTxDepth(128), dpdk.WithRxDepth(128), dpdk.WithoutAffinity())
+	}
+	short := func(on bool) {
+		dpdk.FailAt(t, func(step string, _ int) error {
+			if on && step == "reserve" {
+				return errors.New("no memory")
+			}
+			return nil
+		})
+	}
+	fails := func(when string, hint bool) {
+		t.Helper()
+		short(true)
+		defer short(false)
+		_, err := openNull(1)
+		if err == nil || !strings.Contains(err.Error(), "no memory") || strings.Contains(err.Error(), "WithPowerOfTwoFrames") != hint {
+			t.Errorf("%s: %v", when, err)
+		}
+	}
+	fails("alone", false)
+	d, err := openNull(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fails("beside a spread device", true)
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	fails("after it has closed", false)
+}
+
 // A link that goes down takes nothing with it: SendFunc goes on returning, no
 // frame is lost, and the port closes and opens again.
 func TestLinkDownLosesNoFrame(t *testing.T) {

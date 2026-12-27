@@ -34,11 +34,14 @@ the distance:
 - To find the end of a frame with a shift or a mask is wrong. The slice can come
   out too short and panic, on packets longer than 64 bytes. Code that makes a
   packet longer in place, for a VLAN tag say, can drop packets of 61 to 64 bytes
-  instead, and say nothing.
+  instead, and say nothing. For some frames the room comes out too large, and
+  code that fills it writes into the next frame.
 - To find the number of a frame with a shift or a mask can silently calculate
   the wrong frame number.
 - To divide by `Info().FrameSize`, by the number given to `WithFrameSize` or by a
   constant can do so too.
+- To take `Region.FrameSize()` as the largest packet is wrong: the device refuses
+  such packets. Use `Capabilities().MaxFrameSize`.
 
 Use `Region.Writable(d)` for the room a packet has; it finds the frame without a
 division. Use `d.Addr / uint64(region.FrameSize())` for the number of a frame.
@@ -60,15 +63,23 @@ The cost is memory: 1.6% more with 4096-byte frames, 3.1% with 2048, 12.5% with
 itself, so of several ports the first take the new distance and the last may
 find too little left and fail to open: reserve that much more.
 
-Devices using physical I/O addresses (IOVA PA) and `net_af_xdp` keep the old
-distance, and so do Mellanox cards and arm64 until it has been tried there.
-`Open` also falls back to it where the new one fails: when the memory or a
-queue's mempool cannot be had, when the check of the finished mempools finds a
-buffer out of place, or when the driver refuses to set up a queue. A port that
-cannot be configured or started is an error, as before. `Info().Stride` reports
-the distance and `Info().StrideReason` why it is the old one;
-`examples/dpdk/info` prints both. `Open` now checks every mbuf of every queue,
-and does so before it sets up the first queue, where it used to check a sample.
+Devices using physical I/O addresses (IOVA PA), or for which DPDK does not say
+which they use, and `net_af_xdp` keep the old distance, and so do Mellanox cards
+and arm64 until it has been tried there. `Open` also falls back to it where the
+new one fails: when the memory or a queue's mempool cannot be had, when the
+check of the finished mempools finds a buffer out of place, or when the driver
+refuses to set up a queue. A port that cannot be configured or started is an
+error, as before. `Info().Stride` reports the distance and `Info().StrideReason`
+why it is the old one; `examples/dpdk/info` prints both. `Open` now checks every
+mbuf of every queue, and does so before it sets up the first queue, where it
+used to check a sample.
+
+**dpdk: `Poll` and `NumReceived` leave alone what `Receive` returned.** They take
+packets from the driver to see whether there are any, and did so in the slice an
+earlier `Receive` had returned. A program that called one of them before
+`Recycle` then gave back the new packets twice, and lost the frames of the first
+batch. It has been so in earlier releases too. Now the slice stays as it is until
+the next `Receive`.
 
 **dpdk: a busy ixgbe transmit queue can take more batches of 32 whole.** The
 driver frees transmitted buffers only inside a burst, 32 at a time, and only

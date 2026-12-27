@@ -15,6 +15,7 @@ package conform
 import (
 	"errors"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -748,6 +749,15 @@ func rxBatchesCounted(t *testing.T, open OpenFunc) {
 	for time.Now().Before(deadline) {
 		descs := rx.Receive(64)
 		if len(descs) > 0 {
+			// They are the caller's, and looking for more does not change that.
+			was := slices.Clone(descs)
+			if _, err := rx.Poll(0); err != nil {
+				t.Fatalf("Poll: %v", err)
+			}
+			rx.NumReceived()
+			if !slices.Equal(descs, was) {
+				t.Fatal("Poll or NumReceived changed what Receive had returned")
+			}
 			rx.Recycle(descs)
 		}
 		rx.Fill(rx.NumFreeFillSlots())

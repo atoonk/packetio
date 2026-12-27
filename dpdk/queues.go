@@ -504,7 +504,7 @@ func (q *RxQueue) pollOnce() (n int, closed bool) {
 	if q.closed.Load() {
 		return 0, true
 	}
-	got := q.q.Receive(pollBatch)
+	got := q.q.ReceiveApart(pollBatch)
 	if len(got) > 0 {
 		q.stash = append(q.stash, got...)
 	}

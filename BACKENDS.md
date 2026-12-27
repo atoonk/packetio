@@ -105,7 +105,9 @@ life of the device, so an address stays an address. This is what lets a
 forwarder carry received frames through whatever it does next instead of
 copying them out first, and it is the reason `Fill` draws only on frames the
 pool holds. Breaking it does not produce an error anywhere: it produces a
-packet that changes while somebody is reading it.
+packet that changes while somebody is reading it. The slice of descriptors is
+the caller's as well, until the next `Receive`: `Poll` and `NumReceived` must
+not write to it.
 
 **Region.Frame and Region.Writable return nil** for a descriptor that is not
 inside the region. They do not panic. Code written against one backend has to
