@@ -6,6 +6,7 @@ import (
 
 	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
+	"github.com/atoonk/packetio/internal/fifo"
 	"github.com/atoonk/packetio/internal/pool"
 )
 
@@ -119,6 +120,7 @@ type base struct {
 	frameMask uint64
 	dataStart uint64
 	bufStart  uint64
+	mbufVA    uint64 // where the driver knows the mbuf of the region's first frame
 
 	// scratch reused by every call so nothing allocates per batch.
 	addrs []uint64
@@ -156,6 +158,7 @@ func initBase(b *base, cfg Config) error {
 	b.frameMask = uint64(l.FrameSize - 1)
 	b.dataStart = uint64(l.DataStart())
 	b.bufStart = uint64(l.ObjHeader + l.MbufSize)
+	b.mbufVA = cfg.RegionVA + uint64(l.ObjHeader)
 	n := cfg.Depth
 	b.addrs = make([]uint64, 0, n)
 	b.descs = make([]packetio.Desc, 0, n)
@@ -277,9 +280,19 @@ type TxStats struct {
 // Tx is one transmit queue.
 type Tx struct {
 	base
+	// inFlight is how many frames the driver took and reclaim has not seen
+	// come back.
 	inFlight atomic.Int64
 	joined   []*Tx // with this one, or nil; see Join
-	Stats    TxStats
+
+	// held is frames of other queues that Complete found finished, until
+	// Reclaim hands them over. It never outgrows the depth it was made with,
+	// because these frames count against the depth too: see NumFreeSlots.
+	// heldN is its length, for Stats.
+	held  fifo.Queue[uint64]
+	heldN atomic.Int64
+
+	Stats TxStats
 }
 
 // NewTx builds a transmit queue over one slice of the region.
@@ -288,15 +301,22 @@ func NewTx(cfg Config) (*Tx, error) {
 	if err := initBase(&t.base, cfg); err != nil {
 		return nil, err
 	}
+	t.held = fifo.New[uint64](cfg.Depth)
 	return t, nil
 }
 
 // Alloc takes up to n frames from the free list and returns descriptors naming
 // the packet area of each, with the headroom already reserved.
 //
-// It never returns more than the following Transmit could accept, so a caller
-// that transmits everything it allocated cannot leak a frame.
-func (t *Tx) Alloc(n int) []packetio.Desc {
+// It never returns more than there is room for in the ring. The driver may still
+// take fewer, and the rest is then the caller's.
+func (t *Tx) Alloc(n int) []packetio.Desc { return t.alloc(n, (*pool.Frames).Pop) }
+
+// AllocOwn is Alloc for a batch whose descriptors the caller never sees. Those
+// frames do not come out of Reclaim.
+func (t *Tx) AllocOwn(n int) []packetio.Desc { return t.alloc(n, (*pool.Frames).PopOwn) }
+
+func (t *Tx) alloc(n int, pop func(*pool.Frames, int, []uint64) []uint64) []packetio.Desc {
 	if t.closed.Load() || n <= 0 || t.dead.Load() != nil {
 		return nil
 	}
@@ -314,7 +334,7 @@ func (t *Tx) Alloc(n int) []packetio.Desc {
 		}
 		n = have
 	}
-	t.addrs = t.pool.Pop(n, t.addrs[:0])
+	t.addrs = pop(t.pool, n, t.addrs[:0])
 	t.descs = t.descs[:0]
 	for _, frame := range t.addrs {
 		t.descs = append(t.descs, packetio.Desc{Addr: frame + t.dataStart})
@@ -509,23 +529,37 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload) (int, erro
 	return sent, nil
 }
 
-// NumFreeSlots is how many more frames the driver's ring can accept.
+// NumFreeSlots is how many more frames Transmit will take.
+//
+// Frames held for Reclaim count as well as those the driver has. The ring may
+// have room, but a caller who never asks for the frames back would otherwise
+// send until every other queue had none left.
 func (t *Tx) NumFreeSlots() int {
 	if t.closed.Load() {
 		return 0
 	}
-	if n := t.cfg.Depth - int(t.inFlight.Load()); n > 0 {
+	if n := t.cfg.Depth - int(t.inFlight.Load()) - t.held.Len(); n > 0 {
 		return n
 	}
 	return 0
 }
 
-// NumInFlight is how many frames the driver currently owns.
-func (t *Tx) NumInFlight() int { return int(t.inFlight.Load()) }
+// NumInFlight is how many frames were sent and have not been handed back:
+// those the driver has, and those held for Reclaim.
+func (t *Tx) NumInFlight() int { return int(t.inFlight.Load() + t.heldN.Load()) }
 
-// NumCompleted is how many frames are waiting to be handed back right now,
-// without asking the driver for more.
-func (t *Tx) NumCompleted() int { return t.cfg.Returned.Len() }
+// NumHeld is how many finished frames of other queues wait for Reclaim.
+func (t *Tx) NumHeld() int { return int(t.heldN.Load()) }
+
+// NumCompleted is how many finished frames Complete would deal with right now,
+// without asking the driver for more. It has already dealt with those it holds.
+// Once the queue is closed the ring they come back on may be gone.
+func (t *Tx) NumCompleted() int {
+	if t.closed.Load() {
+		return 0
+	}
+	return t.cfg.Returned.Len()
+}
 
 // Join tells queues that one TxQueue drives about each other. A batch is dealt
 // to one of them after the other, so a frame may be sent by a queue it does not
@@ -541,47 +575,94 @@ func Join(qs []*Tx) {
 	}
 }
 
-// home is the queue a frame came from. One that belongs to none of the joined
-// queues is this queue's to refuse, and to count.
+// home is the queue a frame belongs to: this one, or one of those joined to it.
+// It is nil for a frame of any other queue.
 func (t *Tx) home(frame uint64) *Tx {
-	if t.joined == nil || t.Owns(frame) {
+	if t.pool.Owns(frame) {
 		return t
 	}
 	for _, q := range t.joined {
-		if q.Owns(frame) {
+		if q.pool.Owns(frame) {
 			return q
 		}
 	}
-	return t
+	return nil
 }
 
-// Complete returns up to max finished frames to the free list they came from,
-// which is this queue's unless it is joined to others, and reports how many.
-func (t *Tx) Complete(max int) int {
-	n := 0
-	t.reclaim(max, func(frame uint64) {
-		t.home(frame).pool.Push(frame)
-		n++
-	})
-	return n
-}
-
-// Reclaim is Complete for frames that belong somewhere else: it hands them to
-// the caller instead of returning them here.
+// Complete deals with up to max frames the driver has finished with, and
+// reports how many there were.
 //
-// This is what a forwarder uses. The frame came from a receive queue's pool, so
-// putting it on this queue's free list would starve that receive queue and
-// alias the frame into the wrong pool -- the one bug in a forwarder that no
-// counter on the wire shows.
-func (t *Tx) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
-	t.reclaim(max, func(frame uint64) {
-		out = append(out, packetio.Desc{Addr: frame + t.dataStart})
-	})
-	return out
+// A frame goes back to the free list it came from. One that belongs to another
+// queue is held for Reclaim: that queue may be driven by another goroutine, so
+// its free list is not for this one to touch.
+func (t *Tx) Complete(max int) int {
+	n := t.ready(max)
+	if n == 0 {
+		return 0
+	}
+	t.addrs = t.cfg.Returned.Pop(n, t.addrs[:0])
+	if t.pool.PushAll(t.addrs, t.mbufVA) {
+		// All this queue's own, and none that Reclaim would give the caller.
+		t.completed(n)
+		return n
+	}
+	frames := t.frames(t.addrs)
+	for _, frame := range frames {
+		if q := t.home(frame); q != nil {
+			q.pool.Push(frame)
+		} else {
+			t.hold(frame)
+		}
+	}
+	t.heldN.Store(int64(t.held.Len()))
+	return len(frames)
 }
 
-// reclaim drains what the driver has freed, asking it once if there is nothing
-// there and something is outstanding.
+func (t *Tx) hold(frame uint64) {
+	if !t.held.Push(frame) {
+		// More frames came back than were sent.
+		t.fail(fmt.Errorf("%w: the driver freed more frames than it was given",
+			packetio.ErrQueueFailed))
+	}
+}
+
+// Reclaim hands finished frames to the caller instead: those held for it, and
+// then up to max in all from the driver. It returns out with them appended, and
+// how many frames it dealt with.
+//
+// This is what a forwarder uses. The frame came from a receive queue's pool, and
+// only the caller knows which and may touch it. Frames the caller allocated here
+// it gets back too. Those SendFunc sent it never had, so they go to the free
+// list, and max counts them like any other.
+func (t *Tx) Reclaim(max int, out []packetio.Desc) ([]packetio.Desc, int) {
+	if t.closed.Load() || max <= 0 {
+		return out, 0
+	}
+	// The oldest first, or a queue that sends without a pause would keep the
+	// frames of another from ever coming back.
+	n := min(max, t.held.Len())
+	if n > 0 {
+		for i := 0; i < n; i++ {
+			out = append(out, packetio.Desc{Addr: t.held.Pop() + t.dataStart})
+		}
+		t.heldN.Store(int64(t.held.Len()))
+	}
+	frames := t.finished(max - n)
+	// SendFunc only sends a ring's own frames on that ring, so there is nobody
+	// else to ask about.
+	mixed := t.pool.TellsApart()
+	for _, frame := range frames {
+		if mixed && t.pool.Owns(frame) && !t.pool.Lent(frame) {
+			t.pool.Push(frame)
+			continue
+		}
+		out = append(out, packetio.Desc{Addr: frame + t.dataStart})
+	}
+	return out, n + len(frames)
+}
+
+// ready is how many frames, up to max, the driver has freed. It asks the driver
+// once if there are none and something is outstanding.
 //
 // The ask is the whole reason this is not a simple drain. A PMD only looks at
 // its completions inside a transmit burst, so a queue that has just sent its
@@ -589,24 +670,39 @@ func (t *Tx) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
 // with microseconds ago. One call fixes that, and it happens only when the
 // queue is otherwise idle -- a busy queue always finds the previous burst's
 // completions already waiting and never pays for it.
-func (t *Tx) reclaim(max int, give func(frame uint64)) {
+func (t *Tx) ready(max int) int {
 	if t.closed.Load() || max <= 0 {
-		return
+		return 0
 	}
 	if t.cfg.Returned.Len() == 0 && t.inFlight.Load() > 0 {
 		t.cfg.PMD.Poke()
 		t.Stats.Pokes.Add(1)
 	}
-	n := t.cfg.Returned.Len()
-	if n > max {
-		n = max
-	}
+	return min(t.cfg.Returned.Len(), max)
+}
+
+// completed counts frames that came back from the driver.
+func (t *Tx) completed(n int) {
+	t.inFlight.Add(-int64(n))
+	t.Stats.Completed.Add(uint64(n))
+}
+
+// finished takes up to max frames the driver has freed off the returned ring. The
+// slice is reused by the next call.
+func (t *Tx) finished(max int) []uint64 {
+	n := t.ready(max)
 	if n == 0 {
-		return
+		return nil
 	}
 	t.addrs = t.cfg.Returned.Pop(n, t.addrs[:0])
-	completed := 0
-	for _, va := range t.addrs {
+	return t.frames(t.addrs)
+}
+
+// frames turns the addresses of mbufs that came back into the frames they are in,
+// in place, and counts them.
+func (t *Tx) frames(vas []uint64) []uint64 {
+	frames := vas[:0]
+	for _, va := range vas {
 		off, ok := t.offsetOfVA(va)
 		if !ok {
 			// An address from outside this region: the driver freed something
@@ -619,16 +715,16 @@ func (t *Tx) reclaim(max int, give func(frame uint64)) {
 				packetio.ErrQueueFailed, va))
 			continue
 		}
-		completed++
-		give(t.frameOf(uint64(off)))
+		frames = append(frames, t.frameOf(uint64(off)))
 	}
-	if completed > 0 {
-		t.inFlight.Add(-int64(completed))
-		t.Stats.Completed.Add(uint64(completed))
+	if len(frames) > 0 {
+		t.completed(len(frames))
 	}
+	return frames
 }
 
-// Free returns frames to the free list without transmitting them.
+// Free returns this queue's frames to the free list without transmitting them. A
+// frame of another queue is refused and counted.
 func (t *Tx) Free(descs []packetio.Desc) {
 	for _, d := range descs {
 		t.pool.Push(t.pool.Base(d.Addr))
@@ -867,11 +963,7 @@ func (q *Rx) checkChain(head uint64) (int, error) {
 }
 
 // Recycle returns received frames to the free list.
-func (q *Rx) Recycle(descs []packetio.Desc) {
-	for _, d := range descs {
-		q.pool.Push(q.pool.Base(d.Addr))
-	}
-}
+func (q *Rx) Recycle(descs []packetio.Desc) { q.pool.Recycle(descs) }
 
 // DrainReturned takes back frames the driver freed on this queue's pool rather
 // than delivering them, which is what happens to the buffers still in its ring

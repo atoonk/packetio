@@ -250,7 +250,7 @@ func TestForwardedFramesGoHomeNotToTheSender(t *testing.T) {
 	// The frames must come back through the transmitting queue's Reclaim and
 	// go home to the receive queue. Complete here would put them on the
 	// transmit pool, where the receive queue could never find them.
-	back := tx.Reclaim(1024, nil)
+	back, _ := tx.Reclaim(1024, nil)
 	if len(back) != 16 {
 		t.Fatalf("Reclaim handed back %d frames, want 16", len(back))
 	}
@@ -288,12 +288,12 @@ func TestFramesAreConservedOverManyCycles(t *testing.T) {
 		descs := rx.Receive(4)
 		sent := tx.Transmit(descs)
 		rx.Recycle(descs[sent:])
-		back = tx.Reclaim(1024, back[:0])
+		back, _ = tx.Reclaim(1024, back[:0])
 		rx.Recycle(back)
 	}
 	// Drain everything still with the driver, then count.
 	for i := 0; i < 100 && tx.NumInFlight() > 0; i++ {
-		back = tx.Reclaim(1024, back[:0])
+		back, _ = tx.Reclaim(1024, back[:0])
 		rx.Recycle(back)
 	}
 
@@ -505,19 +505,31 @@ func TestClosedQueueDoesNothing(t *testing.T) {
 	for i := range descs {
 		descs[i].Len = 64
 	}
+	// Two have come back, on a ring that belongs to the device and may be gone
+	// after Close.
+	if n := tx.Transmit(descs[:2]); n != 2 {
+		t.Fatalf("sent %d of 2", n)
+	}
+	r.pmd.release()
+	if n := tx.NumCompleted(); n != 2 {
+		t.Fatalf("NumCompleted is %d of 2", n)
+	}
 	tx.Close()
 	rx.Close()
 
+	if n := tx.NumCompleted(); n != 0 {
+		t.Errorf("NumCompleted after Close is %d", n)
+	}
 	if got := tx.Alloc(4); got != nil {
 		t.Errorf("Alloc after Close returned %d descriptors", len(got))
 	}
-	if n := tx.Transmit(descs); n != 0 {
+	if n := tx.Transmit(descs[2:]); n != 0 {
 		t.Errorf("Transmit after Close sent %d", n)
 	}
 	if n := tx.Complete(16); n != 0 {
 		t.Errorf("Complete after Close returned %d", n)
 	}
-	if got := tx.Reclaim(16, nil); len(got) != 0 {
+	if got, _ := tx.Reclaim(16, nil); len(got) != 0 {
 		t.Errorf("Reclaim after Close returned %d", len(got))
 	}
 	if n := tx.NumFreeSlots(); n != 0 {

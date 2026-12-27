@@ -56,18 +56,20 @@ func TestRestOfABatchComesBackToItsOwnQueue(t *testing.T) {
 	allHome(t, qs, 32)
 }
 
-// A frame of none of the queues is refused and counted, as without Join.
-func TestJoinedQueuesRefuseAStrangersFrame(t *testing.T) {
+// A frame of none of the queues is held for the caller.
+func TestJoinedQueuesHoldAStrangersFrame(t *testing.T) {
 	r, qs := joinedRig(t, 2, 8, 8)
 	r.pmd.compThresh = 0
-	qs[1].Transmit([]packetio.Desc{{Addr: uint64(16*r.l.FrameSize) + qs[1].dataStart, Len: 60}})
+	sent := packetio.Desc{Addr: uint64(16*r.l.FrameSize) + qs[1].dataStart, Len: 60}
+	qs[1].Transmit([]packetio.Desc{sent})
 	r.pmd.completions()
 	if n := qs[1].Complete(8); n != 1 {
 		t.Fatalf("%d completed", n)
 	}
-	if a, b := qs[0].PoolRejected(), qs[1].PoolRejected(); a != 0 || b != 1 {
-		t.Errorf("refused %d and %d, want 0 and 1", a, b)
+	if back, n := qs[1].Reclaim(8, nil); n != 1 || len(back) != 1 || back[0].Addr != sent.Addr {
+		t.Errorf("got back %+v", back)
 	}
+	allHome(t, qs, 8)
 }
 
 // Whatever order batches are allocated, sent, sent again, freed and completed

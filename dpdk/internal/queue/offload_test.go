@@ -283,7 +283,7 @@ func TestOffloadRefusalConservesFrames(t *testing.T) {
 			// fewer once frames are in flight; this test is about the frames,
 			// not about the allocation.
 			q.Free(descs)
-			back = q.Reclaim(1024, back[:0])
+			back, _ = q.Reclaim(1024, back[:0])
 			q.Free(back)
 			continue
 		}
@@ -295,13 +295,13 @@ func TestOffloadRefusalConservesFrames(t *testing.T) {
 		offs[2] = packetio.Offload{Flags: packetio.OffloadNeedsCsum, CsumStart: 9}
 		n, _ := q.TransmitOffload(descs, offs)
 		q.Free(descs[n:])
-		back = q.Reclaim(1024, back[:0])
+		back, _ = q.Reclaim(1024, back[:0])
 		q.Free(back)
 	}
 	// Drain what is still with the driver before counting: a frame in flight
 	// is accounted for, not lost, and this test is about the ones that are not.
 	for i := 0; i < 100 && q.NumInFlight() > 0; i++ {
-		back = q.Reclaim(1024, back[:0])
+		back, _ = q.Reclaim(1024, back[:0])
 		q.Free(back)
 	}
 	if got := q.NumInFlight(); got != 0 {

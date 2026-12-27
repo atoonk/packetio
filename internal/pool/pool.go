@@ -4,6 +4,8 @@ package pool
 import (
 	"math/bits"
 	"sync/atomic"
+
+	"github.com/atoonk/packetio"
 )
 
 // Frames is a LIFO free list of frame offsets for one direction of one queue.
@@ -30,6 +32,12 @@ type Frames struct {
 	// refusal path alone, which a healthy queue never takes, so this costs
 	// nothing on the packet path.
 	rejected atomic.Uint64
+
+	// lent has a bit for every frame whose descriptor the caller has or sent,
+	// and lentN is how many bits are set. It is nil until PopOwn is first
+	// called: before that, every frame that is out was handed to the caller.
+	lent  []uint64
+	lentN int
 
 	// in records which frames are on the free list, one bit each. It is only
 	// allocated in a checked build; see check_on.go for why it is not always
@@ -64,14 +72,36 @@ func (p *Frames) Len() int { return len(p.free) }
 // FrameSize is the size of one frame.
 func (p *Frames) FrameSize() int { return p.frameSize }
 
-// Owns reports whether addr falls inside a frame of this pool. It is for
-// assertions and tests, not for the packet path.
+// Owns reports whether addr falls inside a frame of this pool.
 func (p *Frames) Owns(addr uint64) bool { return addr >= p.base && addr < p.end }
 
 // Pop removes up to n frames and appends their offsets to dst, returning the
 // grown slice. It appends fewer than n when fewer are free, and allocates
 // nothing when dst has the capacity.
 func (p *Frames) Pop(n int, dst []uint64) []uint64 {
+	before := len(p.free)
+	dst = p.pop(n, dst)
+	if p.lent != nil {
+		p.lend(dst[len(dst)-(before-len(p.free)):])
+	}
+	return dst
+}
+
+// PopOwn is Pop for frames the queue fills and sends by itself, as SendFunc
+// does. The caller never gets a descriptor for one, so when it has been sent it
+// must not come out of Reclaim either; Lent is how the queue tells.
+//
+// A queue pays for telling them apart only if it hands out frames in both ways:
+// one that never calls this has no bits to keep, and one that calls nothing else
+// has none set.
+func (p *Frames) PopOwn(n int, dst []uint64) []uint64 {
+	if p.lent == nil {
+		p.startLending()
+	}
+	return p.pop(n, dst)
+}
+
+func (p *Frames) pop(n int, dst []uint64) []uint64 {
 	if n > len(p.free) {
 		n = len(p.free)
 	}
@@ -83,6 +113,51 @@ func (p *Frames) Pop(n int, dst []uint64) []uint64 {
 	dst = append(dst, p.free[start:]...)
 	p.free = p.free[:start]
 	return dst
+}
+
+// Lent reports whether this frame, which has to be one of this pool and not
+// free, was handed out by Pop rather than by PopOwn.
+func (p *Frames) Lent(addr uint64) bool {
+	if p.lent == nil {
+		return true
+	}
+	i := p.index(addr)
+	return p.lent[i>>6]&(1<<(i&63)) != 0
+}
+
+// TellsApart reports whether PopOwn was ever called. If not, Lent is true for
+// every frame that is out.
+func (p *Frames) TellsApart() bool { return p.lent != nil }
+
+// startLending begins to keep the lent bits. Every frame that is out now came
+// from Pop.
+func (p *Frames) startLending() {
+	count := cap(p.free)
+	p.lent = make([]uint64, (count+63)/64)
+	for i := 0; i < count; i++ {
+		p.lent[i>>6] |= 1 << (i & 63)
+	}
+	p.lentN = count
+	for _, addr := range p.free {
+		p.takeBack(addr)
+	}
+}
+
+func (p *Frames) lend(addrs []uint64) {
+	for _, addr := range addrs {
+		i := p.index(addr)
+		p.lent[i>>6] |= 1 << (i & 63)
+	}
+	p.lentN += len(addrs)
+}
+
+// takeBack clears a frame's lent bit, if it is set.
+func (p *Frames) takeBack(addr uint64) {
+	i := p.index(addr)
+	if bit := uint64(1) << (i & 63); p.lent[i>>6]&bit != 0 {
+		p.lent[i>>6] &^= bit
+		p.lentN--
+	}
 }
 
 // index is which frame of this pool addr is, counted from the pool's base.
@@ -106,8 +181,10 @@ func (p *Frames) index(addr uint64) uint64 {
 // returning a frame twice or to the wrong queue, and every one would otherwise
 // hand a frame to two owners -- the corruption that is invisible in every other
 // counter. A shift and a mask; not worth leaving out.
+// For a batch, PushAll, PushDescs and Recycle do the same at a fraction of the
+// cost.
 func (p *Frames) Push(addr uint64) {
-	if addr < p.base || addr >= p.end || addr&p.frameMask != 0 || len(p.free) >= cap(p.free) {
+	if !p.Owns(addr) || addr&p.frameMask != 0 || len(p.free) >= cap(p.free) {
 		p.rejected.Add(1)
 		return
 	}
@@ -117,7 +194,63 @@ func (p *Frames) Push(addr uint64) {
 		p.rejected.Add(1)
 		return
 	}
+	if p.lentN != 0 {
+		p.takeBack(addr)
+	}
 	p.free = append(p.free, addr)
+}
+
+// PushAll is Push for a whole batch, where nothing has to be looked at frame by
+// frame but the address: each is origin and the start of a frame. It returns false,
+// and has done nothing, unless all of them are frames of this pool that may simply
+// go back. The caller then takes them one at a time.
+func (p *Frames) PushAll(addrs []uint64, origin uint64) bool {
+	n := len(p.free)
+	if Checked() || p.lentN != 0 || len(addrs) > cap(p.free)-n {
+		return false
+	}
+	free := p.free[n : n+len(addrs)]
+	origin += p.base
+	size, mask := p.end-p.base, p.frameMask
+	for i, addr := range addrs {
+		at := addr - origin
+		if at >= size || at&mask != 0 {
+			return false
+		}
+		free[i] = at + p.base
+	}
+	p.free = p.free[:n+len(addrs)]
+	return true
+}
+
+// PushDescs is PushAll for the frames that descriptors point into.
+func (p *Frames) PushDescs(descs []packetio.Desc) bool {
+	n := len(p.free)
+	if Checked() || p.lentN != 0 || len(descs) > cap(p.free)-n {
+		return false
+	}
+	free := p.free[n : n+len(descs)]
+	base, size := p.base, p.end-p.base
+	for i := range descs {
+		at := p.Base(descs[i].Addr)
+		if at-base >= size {
+			return false
+		}
+		free[i] = at
+	}
+	p.free = p.free[:n+len(descs)]
+	return true
+}
+
+// Recycle returns the frames that descriptors point into, and refuses those Push
+// would.
+func (p *Frames) Recycle(descs []packetio.Desc) {
+	if p.PushDescs(descs) {
+		return
+	}
+	for _, d := range descs {
+		p.Push(p.Base(d.Addr))
+	}
 }
 
 // Rejected is how many pushes were refused: foreign, unaligned, already free,
