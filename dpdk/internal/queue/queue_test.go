@@ -399,32 +399,37 @@ func TestReceiveReportsLengthAndChecksums(t *testing.T) {
 	}
 	q.Recycle(got)
 
-	// The two cases packetio distinguishes: a good IP header on its own, and a
-	// good header with a good payload. A forwarder trusts the first and skips
-	// verifying the header; only the second says anything about the payload.
-	for _, c := range []struct {
+	// Each checksum has four states, in two bits. Only good is good: with both
+	// bits set the driver says that the data was verified and the checksum in
+	// the packet is not right. A forwarder trusts a good IP header and skips
+	// verifying it; only a good payload on top says anything about that.
+	type state struct {
 		name  string
 		flags uint64
-		want  uint32
-	}{
-		{"header only", mbuf.RxIPChecksumGood, packetio.OptL3ChecksumOK},
-		{"header and payload", mbuf.RxIPChecksumGood | mbuf.RxL4ChecksumGood,
-			packetio.OptL3ChecksumOK | packetio.OptChecksumOK},
-		{"payload without header", mbuf.RxL4ChecksumGood, 0},
-	} {
-		t.Run(c.name, func(t *testing.T) {
+	}
+	ip := []state{{"unknown", 0}, {"bad", mbuf.RxIPChecksumBad}, {"good", mbuf.RxIPChecksumGood}, {"none", mbuf.RxIPChecksumMask}}
+	l4 := []state{{"unknown", 0}, {"bad", mbuf.RxL4ChecksumBad}, {"good", mbuf.RxL4ChecksumGood}, {"none", mbuf.RxL4ChecksumMask}}
+	for _, i := range ip {
+		for _, l := range l4 {
 			q.Fill(q.NumFreeFillSlots())
-			r.pmd.rxOlFlags = c.flags
+			r.pmd.rxOlFlags = i.flags | l.flags
 			r.pmd.deliver(pkt)
 			got := q.Receive(4)
 			if len(got) != 1 {
 				t.Fatalf("received %d packets", len(got))
 			}
-			if got[0].Options != c.want {
-				t.Errorf("Options = %#x, want %#x", got[0].Options, c.want)
+			want := uint32(0)
+			if i.name == "good" {
+				want |= packetio.OptL3ChecksumOK
+				if l.name == "good" {
+					want |= packetio.OptChecksumOK
+				}
+			}
+			if got[0].Options != want {
+				t.Errorf("IP %s, L4 %s: Options = %#x, want %#x", i.name, l.name, got[0].Options, want)
 			}
 			q.Recycle(got)
-		})
+		}
 	}
 }
 

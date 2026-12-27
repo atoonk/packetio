@@ -791,9 +791,9 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 			q.pool.Push(frame)
 			continue
 		}
-		if flags&mbuf.RxIPChecksumGood != 0 {
+		if flags&mbuf.RxIPChecksumMask == mbuf.RxIPChecksumGood {
 			d.Options |= packetio.OptL3ChecksumOK
-			if flags&mbuf.RxL4ChecksumGood != 0 {
+			if flags&mbuf.RxL4ChecksumMask == mbuf.RxL4ChecksumGood {
 				d.Options |= packetio.OptChecksumOK
 			}
 		}

@@ -14,6 +14,14 @@ opened with two or more transmit queues and no receive queue, which gets four.
 `SendFunc` was never affected. `Free` already found the right ring, and now
 `Complete` does as well.
 
+**dpdk: a checksum the driver calls "none" is no longer reported as good.** DPDK
+gives a received checksum one of four states in two bits, and only one bit was
+looked at, so "the data was verified, but the checksum in the packet is not
+right" counted as good. Of the drivers in DPDK 23.11 only `net_tap` could reach
+this, for UDP over IPv4 without a checksum: such a packet had `OptChecksumOK`,
+and now has only `OptL3ChecksumOK`. virtio, vhost and hinic also use that state,
+but never together with a good IP header, without which neither option is set.
+
 ## v0.1.17
 
 **dpdk: `Poll` reports a receive queue that has failed.** It reported no packets,

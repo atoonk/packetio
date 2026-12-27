@@ -51,6 +51,7 @@ func TestOffloadFlagsMatchTheInstalledHeaders(t *testing.T) {
 		"TxUDPChecksum": mbuf.TxUDPChecksum, "TxL4Mask": mbuf.TxL4Mask,
 		"TxTCPSeg":         mbuf.TxTCPSeg,
 		"RxIPChecksumGood": mbuf.RxIPChecksumGood, "RxL4ChecksumGood": mbuf.RxL4ChecksumGood,
+		"RxIPChecksumMask": mbuf.RxIPChecksumMask, "RxL4ChecksumMask": mbuf.RxL4ChecksumMask,
 		"RxIPChecksumBad": mbuf.RxIPChecksumBad, "RxL4ChecksumBad": mbuf.RxL4ChecksumBad,
 	}
 	h := Headers()

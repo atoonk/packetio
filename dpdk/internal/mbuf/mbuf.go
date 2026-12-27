@@ -71,11 +71,15 @@ func Offsets() map[string]int {
 	}
 }
 
-// Receive flags worth naming, from rte_mbuf_core.h. A backend that reports a
-// checksum result to packetio needs exactly these two.
+// Receive flags worth naming, from rte_mbuf_core.h. The state of a checksum is
+// two bits: neither for unknown, one each for bad and good, and both for "the
+// data was verified, but the checksum in the packet is not right". So a checksum
+// is good only if the bits under the mask are exactly the good one.
 const (
-	RxIPChecksumGood uint64 = 1 << 7 // RTE_MBUF_F_RX_IP_CKSUM_GOOD
-	RxL4ChecksumGood uint64 = 1 << 8 // RTE_MBUF_F_RX_L4_CKSUM_GOOD
+	RxIPChecksumGood uint64 = 1 << 7      // RTE_MBUF_F_RX_IP_CKSUM_GOOD
+	RxIPChecksumMask uint64 = 1<<4 | 1<<7 // RTE_MBUF_F_RX_IP_CKSUM_MASK
+	RxL4ChecksumGood uint64 = 1 << 8      // RTE_MBUF_F_RX_L4_CKSUM_GOOD
+	RxL4ChecksumMask uint64 = 1<<3 | 1<<8 // RTE_MBUF_F_RX_L4_CKSUM_MASK
 )
 
 // Headroom is RTE_PKTMBUF_HEADROOM, the bytes a driver leaves in front of a

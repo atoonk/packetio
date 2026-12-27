@@ -113,6 +113,8 @@ func Headers() HeaderLayout {
 			"RxIPChecksumGood": C.RTE_MBUF_F_RX_IP_CKSUM_GOOD,
 			"RxL4ChecksumGood": C.RTE_MBUF_F_RX_L4_CKSUM_GOOD,
 			"RxIPChecksumBad":  C.RTE_MBUF_F_RX_IP_CKSUM_BAD,
+			"RxIPChecksumMask": C.RTE_MBUF_F_RX_IP_CKSUM_MASK,
+			"RxL4ChecksumMask": C.RTE_MBUF_F_RX_L4_CKSUM_MASK,
 			"RxL4ChecksumBad":  C.RTE_MBUF_F_RX_L4_CKSUM_BAD,
 		},
 		TxOffloadMasks: map[string]uint64{
