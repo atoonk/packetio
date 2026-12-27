@@ -79,38 +79,71 @@ static int pio_mp_enqueue(struct rte_mempool *mp, void *const *obj, unsigned n)
 {
 	struct pio_pool *p = mp->pool_config;
 	struct pio_ring *r = &p->returned;
+	uint64_t *buf = r->buf;
+	const uint32_t mask = r->mask, tail = r->tail;
+	const uint32_t room = mask + 1 - (tail - r->head);
+	const unsigned take = RTE_MIN(n, room);
 	unsigned i;
 
-	for (i = 0; i < n; i++) {
-		if (r->tail - r->head > r->mask) {
-			/* Losing an mbuf here loses a frame for good. The ring
-			 * is sized from the queue depth so this cannot happen;
-			 * counting it is how we would find out if it did. */
-			__atomic_fetch_add(&p->drops, n - i, __ATOMIC_RELAXED);
-			return -ENOBUFS;
-		}
-		r->buf[r->tail & r->mask] = (uint64_t)(uintptr_t)obj[i];
-		r->tail++;
+	for (i = 0; i < take; i++)
+		buf[(tail + i) & mask] = (uint64_t)(uintptr_t)obj[i];
+	r->tail = tail + take;
+	if (unlikely(take < n)) {
+		/* Losing an mbuf here loses a frame for good. The ring is sized
+		 * from the queue depth so this cannot happen; counting it is
+		 * how we would find out if it did. */
+		__atomic_fetch_add(&p->drops, n - take, __ATOMIC_RELAXED);
+		return -ENOBUFS;
 	}
 	return 0;
 }
 
+/* pio_rx_reset puts an mbuf into the state the driver needs to receive into it:
+ * mbuf.ResetRx, which says why it is these fields. It has to happen to every
+ * buffer: the frame may have been sent on another queue, which left that
+ * queue's pool in it, or have come out of a chain. */
+static inline void pio_rx_reset(struct rte_mbuf *m, struct rte_mempool *mp)
+{
+	const uint16_t word[4] = { RTE_PKTMBUF_HEADROOM, 1, 1, RTE_MBUF_PORT_INVALID };
+
+	memcpy(&m->rearm_data, word, sizeof(word));
+	m->pool = mp;
+	m->next = NULL;
+}
+
+/* The buffers are made ready here rather than when Go posts them: the driver
+ * reads and writes the same mbufs next. */
 static int pio_mp_dequeue(struct rte_mempool *mp, void **obj, unsigned n)
 {
 	struct pio_pool *p = mp->pool_config;
 	struct pio_ring *r = &p->supply;
+	const uint64_t *buf = r->buf;
+	const uint32_t mask = r->mask, head = r->head;
 	unsigned i;
 
 	/* All or nothing, as the mempool API promises the driver. */
-	if (r->tail - r->head < n) {
+	if (r->tail - head < n) {
 		__atomic_fetch_add(&p->empty, 1, __ATOMIC_RELAXED);
 		return -ENOENT;
 	}
 	for (i = 0; i < n; i++) {
-		obj[i] = (void *)(uintptr_t)r->buf[r->head & r->mask];
-		r->head++;
+		struct rte_mbuf *m = (struct rte_mbuf *)(uintptr_t)buf[(head + i) & mask];
+
+		pio_rx_reset(m, mp);
+		obj[i] = m;
 	}
+	r->head = head + n;
 	return 0;
+}
+
+int pio_mempool_take(uint64_t mp, uint64_t *out, uint32_t n)
+{
+	return rte_mempool_get_bulk((struct rte_mempool *)(uintptr_t)mp, (void **)out, n);
+}
+
+int pio_mempool_give(uint64_t mp, const uint64_t *in, uint32_t n)
+{
+	return rte_mempool_ops_enqueue_bulk((struct rte_mempool *)(uintptr_t)mp, (void *const *)in, n);
 }
 
 static unsigned pio_mp_get_count(const struct rte_mempool *mp)

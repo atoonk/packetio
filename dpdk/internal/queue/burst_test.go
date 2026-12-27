@@ -34,6 +34,7 @@ func newRigC(t testing.TB, frames int) *rig {
 	r.sender = func(r *rig, poolVA uint64) DescSender {
 		return &fakeSender{burst.NewTx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, poolVA), r.pmd}
 	}
+	r.resets = true
 	r.receiver = func(r *rig) DescReceiver {
 		return &fakeReceiver{burst.NewRx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l), r.pmd}
 	}

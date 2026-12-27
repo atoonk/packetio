@@ -44,6 +44,10 @@ struct pio_pool {
 	uint64_t empty;   /* bulk gets the supply could not satisfy */
 };
 
+/* What a driver does with a mempool, for tests. 0, or a negative errno. */
+int pio_mempool_take(uint64_t mp, uint64_t *out, uint32_t n);
+int pio_mempool_give(uint64_t mp, const uint64_t *in, uint32_t n);
+
 /* What a device can do, filled in by pio_dev_info. */
 struct pio_dev_info {
 	char     driver[64];

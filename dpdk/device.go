@@ -470,7 +470,7 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 	q, err := queue.NewRx(queue.Config{
 		Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 		PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.rxDepth,
-		Supply: s.pool.Supply, Returned: s.pool.Returned,
+		Supply: s.pool.Supply, Returned: s.pool.Returned, SupplyResets: true,
 		PMD: pmd,
 		Receiver: burst.NewRx(uint16(pmd.Port), pmd.Index, d.region.VA,
 			len(d.region.Bytes), d.layout),

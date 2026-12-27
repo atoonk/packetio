@@ -105,6 +105,11 @@ type Config struct {
 	Supply   *Ring
 	Returned *Ring
 
+	// SupplyResets says that whoever takes a buffer from the supply for the
+	// driver makes its mbuf ready first, as the real mempool does. Otherwise
+	// Fill does.
+	SupplyResets bool
+
 	// Checksums says the device took transmit checksum offload, so plain
 	// Transmit should ask the NIC to compute them, and TSO that it took
 	// segmentation. Both are what the device actually accepted at configure
@@ -1012,11 +1017,6 @@ func (q *Rx) Fill(n int) int {
 	if q.closed.Load() || n <= 0 || q.dead.Load() != nil {
 		return 0
 	}
-	// Deliberately not clamped against the supply's room here. The ring is the
-	// one authority on what it will take, and duplicating that test above it
-	// made the path below -- giving back what it refused -- unreachable, which
-	// is to say untestable. Asking for more than fits costs a few pool pushes
-	// and only happens when a caller ignores NumFreeFillSlots.
 	if have := q.pool.Len(); n > have {
 		if have == 0 {
 			q.Stats.PoolEmpty.Add(1)
@@ -1028,6 +1028,14 @@ func (q *Rx) Fill(n int) int {
 		return 0
 	}
 
+	if q.cfg.SupplyResets {
+		return q.fillPlain(n)
+	}
+	// Deliberately not clamped against the supply's room here. The ring is the
+	// one authority on what it will take, and duplicating that test above it
+	// made the path below -- giving back what it refused -- unreachable, which
+	// is to say untestable. Asking for more than fits costs a few pool pushes
+	// and only happens when a caller ignores NumFreeFillSlots.
 	q.addrs = q.pool.Pop(n, q.addrs[:0])
 	q.mbufs = q.mbufs[:0]
 	for _, frame := range q.addrs {
@@ -1044,6 +1052,26 @@ func (q *Rx) Fill(n int) int {
 	q.outstanding.Add(int64(posted))
 	q.Stats.Filled.Add(uint64(posted))
 	return posted
+}
+
+// fillPlain is Fill where the mbufs are made ready as the driver takes them. n
+// frames are free.
+func (q *Rx) fillPlain(n int) int {
+	n = min(n, q.cfg.Supply.Room())
+	bias := q.mbufVA
+	frames := q.pool.Top(n)
+	for len(frames) > 0 { // twice where the ring wraps
+		room := q.cfg.Supply.back(len(frames))
+		for i := range room {
+			room[i] = frames[i] + bias
+		}
+		q.cfg.Supply.add(len(room))
+		frames = frames[len(room):]
+	}
+	q.pool.Drop(n)
+	q.outstanding.Add(int64(n))
+	q.Stats.Filled.Add(uint64(n))
+	return n
 }
 
 // NumFreeFillSlots is how many more frames the supply will accept.

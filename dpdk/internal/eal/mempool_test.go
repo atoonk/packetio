@@ -3,8 +3,11 @@
 package eal
 
 import (
+	"bytes"
+	"math/rand"
 	"os"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -152,5 +155,77 @@ func TestCheckRefusesAWrongPool(t *testing.T) {
 			m.Free()
 		}
 		r.Free()
+	}
+}
+
+// The driver gets buffers from the real mempool in the order Go posted them,
+// each as mbuf.ResetRx leaves it whatever was in it, all or none, and gives them
+// back in order. Nothing else in the mbuf may change.
+func TestMempoolHandsOutCleanMbufs(t *testing.T) {
+	start(t)
+	const frames, ring = 40, 64
+	l := layoutOf(4096, gaps()[len(gaps())-1])
+	r, err := ReserveRegion("pio_test_region", frames*l.Stride, l.FrameSize, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Free()
+	m, err := NewMempool("piotest", r, l, 0, frames, ring, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Free()
+	rnd := rand.New(rand.NewSource(1))
+	for round := 0; round < 200; round++ { // the rings wrap many times
+		n := 1 + rnd.Intn(frames)
+		var vas []uint64
+		want := map[uint64][]byte{}
+		for _, f := range rnd.Perm(frames)[:n] {
+			at := l.MbufOffset(f * l.Stride)
+			rnd.Read(r.Bytes[at+16 : at+mbuf.Size])
+			w := bytes.Clone(r.Bytes[at : at+mbuf.Size])
+			mbuf.ResetRx(w, 0, mbuf.Headroom, m.VA)
+			vas = append(vas, r.VA+uint64(at))
+			want[r.VA+uint64(at)] = w
+		}
+		m.Supply.Push(vas)
+		if _, ok := m.Take(n + 1); ok || m.Supply.Len() != n {
+			t.Fatalf("round %d: %d buffers from %d, %d left", round, n+1, n, m.Supply.Len())
+		}
+		k := rnd.Intn(n)
+		var got []uint64
+		for _, part := range []int{k, n - k} {
+			if part == 0 {
+				continue
+			}
+			p, ok := m.Take(part)
+			if !ok {
+				t.Fatalf("round %d: could not take %d", round, part)
+			}
+			got = append(got, p...)
+		}
+		if !slices.Equal(got, vas) || m.Supply.Len() != 0 {
+			t.Fatalf("round %d: other buffers than were posted", round)
+		}
+		for _, va := range vas {
+			at := va - r.VA
+			if !bytes.Equal(r.Bytes[at:at+mbuf.Size], want[va]) {
+				t.Fatalf("round %d: an mbuf is\n% x, want\n% x", round, r.Bytes[at:at+mbuf.Size], want[va])
+			}
+		}
+		if !m.Give(got) || !slices.Equal(m.Returned.Pop(ring, nil), got) {
+			t.Fatalf("round %d: did not come back as given", round)
+		}
+	}
+	// More than fit: what fits stays, and the rest is counted.
+	one := make([]uint64, 50)
+	for i := range one {
+		one[i] = r.VA + uint64(l.MbufOffset(0)) + uint64(i)
+	}
+	if !m.Give(one) || m.Give(one) || m.Returned.Len() != ring || m.Drops() != 36 {
+		t.Errorf("%d in the ring, %d dropped", m.Returned.Len(), m.Drops())
+	}
+	if got := m.Returned.Pop(ring, nil); !slices.Equal(got, append(slices.Clone(one), one[:14]...)) {
+		t.Error("the ones that fitted are not the first")
 	}
 }

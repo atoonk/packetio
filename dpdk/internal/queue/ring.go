@@ -127,6 +127,16 @@ func (r *Ring) front(n int) []uint64 {
 // drop removes n addresses from the front.
 func (r *Ring) drop(n int) { *r.head += uint32(n) }
 
+// back is room for up to n addresses at the end, which count as there from add
+// on. It is fewer than there is room for where the ring wraps.
+func (r *Ring) back(n int) []uint64 {
+	at := int(*r.tail & r.mask)
+	return r.buf[at:min(at+n, len(r.buf))]
+}
+
+// add makes the first n of what back gave part of the ring.
+func (r *Ring) add(n int) { *r.tail += uint32(n) }
+
 // PopBulk removes exactly n addresses into dst, or none at all, and reports
 // whether it did.
 //

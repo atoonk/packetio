@@ -322,3 +322,26 @@ func (t *Tx) lastMbufs(n int) []uint64 {
 	}
 	return t.mbufs[:n]
 }
+
+// One frame of another queue in a batch costs that frame alone, and is counted.
+func TestRecycleRefusesOneFrameOfAnother(t *testing.T) {
+	r := newRigC(t, 48)
+	q := r.rx(t, poolA, 0, 32, 32)
+	q.Fill(8)
+	vas := make([]uint64, 8)
+	if !q.cfg.Supply.PopBulk(vas, 8) {
+		t.Fatal("the supply is short")
+	}
+	free := q.NumFreeFrames()
+	descs := make([]packetio.Desc, 0, 9)
+	for i, va := range vas {
+		if i == 3 {
+			descs = append(descs, packetio.Desc{Addr: uint64(40 * q.l.Stride), Len: 60})
+		}
+		descs = append(descs, packetio.Desc{Addr: va - r.regionVA + 256, Len: 60})
+	}
+	q.Recycle(descs)
+	if q.NumFreeFrames() != free+8 || q.PoolRejected() != 1 {
+		t.Errorf("%d of 8 came back, %d refused, want 8 and 1", q.NumFreeFrames()-free, q.PoolRejected())
+	}
+}
