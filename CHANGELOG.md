@@ -40,6 +40,13 @@ opened with two or more transmit queues and no receive queue, which gets four.
 `SendFunc` was never affected. `Free` already found the right ring, and now
 `Complete` does as well.
 
+**mlx5: frames sent before a refused descriptor come back.** `Transmit` stops at a
+descriptor that does not name bytes in one frame, and sends what is before it.
+The NIC was not asked to report that part, so its frames stayed with the NIC
+until the queue sent something else. A program that waited for them first waited
+for ever. It has been so since the first release, for cards and options with which
+a queue entry holds one packet.
+
 **dpdk: a checksum the driver calls "none" is no longer reported as good.** DPDK
 gives a received checksum one of four states in two bits, and only one bit was
 looked at, so "the data was verified, but the checksum in the packet is not

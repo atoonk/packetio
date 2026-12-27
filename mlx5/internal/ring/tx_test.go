@@ -1081,6 +1081,47 @@ func TestPostMultiRefusesDescriptorsOutsideOneFrame(t *testing.T) {
 	}
 }
 
+// What a batch that ended early did send comes back, also when nothing is sent
+// after it: the last entry the NIC was given has to ask for a completion.
+func TestFramesBeforeARefusedDescriptorComeBack(t *testing.T) {
+	for name, o := range map[string]rigOpts{
+		"ordinary":      {},
+		"signalled":     {signalEvery: 2},
+		"copied":        {multiPacket: true, mpwMaxLen: 256},
+		"pointers":      {multiPacket: true, mpwPointer: true},
+		"inline header": {inlineLen: wqe.EthL2InlineHeaderSize},
+	} {
+		for good := 1; good <= 4; good++ {
+			o.frames, o.frameSize, o.blocks, o.cqEntries = 64, 2048, 64, 64
+			r := newRig(t, o)
+			var descs []packetio.Desc
+			for i := 0; i < good; i++ {
+				descs = append(descs, r.desc(i, 64))
+			}
+			descs = append(descs, packetio.Desc{Addr: 2048, Len: 0}, r.desc(9, 64))
+			if n := r.post(descs); n != good {
+				t.Fatalf("%s: sent %d of %d", name, n, good)
+			}
+			r.nic.Poll()
+			if n := r.tx.Completable(); n != good {
+				t.Errorf("%s: %d of %d frames are finished", name, n, good)
+			}
+			if got := r.complete(64); len(got) != good || r.tx.InFlight() != 0 {
+				t.Errorf("%s: %d of %d frames came back", name, len(got), good)
+			}
+			// The next batch is unharmed.
+			if n := r.post([]packetio.Desc{r.desc(10, 64), r.desc(11, 64)}); n != 2 {
+				t.Fatalf("%s: sent %d of 2", name, n)
+			}
+			r.nic.Poll()
+			if got := r.complete(64); len(got) != 2 {
+				t.Errorf("%s: %d of 2 frames came back after that", name, len(got))
+			}
+			r.checkNIC()
+		}
+	}
+}
+
 // Pointer entries: several packets behind one control segment, none of them
 // copied. The model reads each through its data segment, so a wrong address or
 // key would fail here, and the ownership rules are exactly those of the

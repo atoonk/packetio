@@ -524,6 +524,13 @@ func (t *Tx) Post(descs []packetio.Desc) int {
 		return 0
 	}
 	n = posted
+	if t.sinceSignal != 0 {
+		// A refused descriptor ended the batch, so the entry meant to ask for the
+		// completion was never written. Without one these frames stay with the NIC
+		// until something else is sent.
+		t.setSignaled(lastIdx)
+		t.sinceSignal = 0
+	}
 
 	// One doorbell for the whole batch. Everything written above becomes
 	// visible to the device here, and not before.

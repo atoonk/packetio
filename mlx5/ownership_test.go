@@ -184,6 +184,9 @@ func TestMixedUseKeepsEveryFrame(t *testing.T) {
 					}
 				}
 				rnd.Shuffle(len(ds), func(i, j int) { ds[i], ds[j] = ds[j], ds[i] })
+				if len(ds) > 0 && rnd.Intn(4) == 0 {
+					ds[rnd.Intn(len(ds))].Len = size + 1 // the batch ends there
+				}
 				room := q.NumFreeSlots()
 				n := q.Transmit(ds)
 				if n > room {
