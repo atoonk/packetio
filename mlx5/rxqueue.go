@@ -286,11 +286,7 @@ func (q *RxQueue) Receive(max int) []packetio.Desc {
 }
 
 // Recycle returns received frames to the pool.
-func (q *RxQueue) Recycle(descs []packetio.Desc) {
-	for _, d := range descs {
-		q.pool.Push(q.pool.Base(d.Addr))
-	}
-}
+func (q *RxQueue) Recycle(descs []packetio.Desc) { q.pool.Recycle(descs) }
 
 // NumFreeFillSlots is how many more frames the queue can hold.
 func (q *RxQueue) NumFreeFillSlots() int {

@@ -142,7 +142,8 @@ func (n *TxNIC) Poll() {
 		limit = n.consumed + uint32(n.BlocksPerPoll)
 	}
 
-	for n.consumed != limit {
+	// An entry of several blocks may take it past the limit.
+	for int32(limit-n.consumed) > 0 {
 		if n.stop {
 			n.stop = false
 			return

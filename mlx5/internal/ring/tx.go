@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/internal/fifo"
 	"github.com/atoonk/packetio/mlx5/internal/arch"
 	"github.com/atoonk/packetio/mlx5/internal/wqe"
 )
@@ -216,6 +217,13 @@ type Tx struct {
 	signalEvery uint32
 	sinceSignal uint32
 
+	// held is finished frames of other queues, waiting for Reclaim; heldN is
+	// their number, for Stats. finished is scratch. See return.go.
+	held      fifo.Queue[packetio.Desc]
+	heldN     atomic.Int64
+	finished  []packetio.Desc
+	abandoned bool
+
 	// failed is set once the hardware reports a failure. It is atomic because
 	// a monitoring goroutine reads it while the queue's own goroutine writes
 	// it; everything else here belongs to the one goroutine that owns the
@@ -307,6 +315,7 @@ func NewTx(cfg TxConfig) (*Tx, error) {
 		maxBBs:      sender.MaxBBs(),
 		slots:       make([]slot, slots),
 		slotMask:    slots - 1,
+		finished:    make([]packetio.Desc, 0, slots),
 		frames:      make([][]byte, 0, wqe.MaxDS),
 		paddrs:      make([]uint64, 0, wqe.MaxDS),
 		meta:        make([]entryMeta, sq.BBs()),
@@ -401,9 +410,8 @@ func (t *Tx) FreeSlots() int {
 		// carry no packet, and Post fills one entry at a time, so the room is
 		// counted in entries: as many full ones as fit, then whatever a
 		// partial one can still hold. Counting packets instead would promise
-		// the headers' worth of room that is not there, and Alloc's guarantee
-		// -- everything it offers, the next Transmit takes -- rests on this
-		// staying pessimistic.
+		// the headers' worth of room that is not there, and a caller would have
+		// to give back frames it had already filled.
 		var byBlocks uint64
 		if t.mpw.Pointer() {
 			const perEntry = wqe.MaxDS - 2 // packets behind one header
@@ -416,7 +424,7 @@ func (t *Tx) FreeSlots() int {
 			perPacket := (4 + uint64(t.mpw.MaxLen()) + wqe.Octoword - 1) / wqe.Octoword
 			byBlocks = uint64(free) * (wqe.WQEBB / wqe.Octoword) / perPacket
 		}
-		bySlots := uint64(uint32(len(t.slots)) - (t.slotTail - t.slotHead))
+		bySlots := uint64(t.room())
 		if byBlocks > bySlots {
 			byBlocks = bySlots
 		}
@@ -424,7 +432,11 @@ func (t *Tx) FreeSlots() int {
 	}
 	// An entry may turn out to be smaller than the largest one, but the room
 	// has to be reserved before the packet is looked at.
-	return int(free / t.maxBBs)
+	n := free / t.maxBBs
+	if room := t.room(); n > room {
+		n = room
+	}
+	return int(n)
 }
 
 // Capacity is the most packets that can be outstanding at once.
@@ -685,6 +697,15 @@ func (t *Tx) Complete(max int, out []packetio.Desc) []packetio.Desc {
 	if max <= 0 {
 		return out
 	}
+	if t.abandoned {
+		for ; max > 0 && t.slotHead != t.slotTail; max-- {
+			out = append(out, t.slots[t.slotHead&t.slotMask])
+			t.slotHead++
+			t.c.completed++
+		}
+		t.publish()
+		return out
+	}
 
 	var (
 		release   uint32
@@ -775,6 +796,9 @@ func (t *Tx) Complete(max int, out []packetio.Desc) []packetio.Desc {
 // Completable is how many frames Complete could release right now. It reads the
 // completions without consuming them.
 func (t *Tx) Completable() int {
+	if t.abandoned {
+		return t.InFlight()
+	}
 	var release uint32
 	var haveAny bool
 	for i, ci := uint32(0), t.ci; i < t.cq.Entries(); i, ci = i+1, ci+1 {
