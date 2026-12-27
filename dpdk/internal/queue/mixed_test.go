@@ -101,43 +101,13 @@ func runMixed(t *testing.T, seed int64, rings int, n *mixedTally) {
 	const rxFrames = 96
 	txFrames, depth := pick(8, 40), pick(8, 32)
 	r := newRig(t, 2*rxFrames+2*rings*txFrames)
-	w := &mixedWorld{t: t, rnd: rnd, l: r.l.FrameSize, region: r.region, va: r.regionVA,
-		caller: map[uint64]packetio.Desc{}, lent: map[any]lent{}, n: n, pressed: seed%2 == 0}
-	at := 0
-	own := func(b *base) {
-		for i := 0; i < b.cfg.Frames; i++ {
-			w.origin = append(w.origin, b)
+	w := newMixedWorld(t, rnd, r, rings, rxFrames, txFrames, depth, n, func() (ring txRing) {
+		if kind := rnd.Intn(4); kind > 0 {
+			ring = txRing{depth, freeing(kind - 1)}
 		}
-		at += b.cfg.Frames
-	}
-	driver := func() *fakePMD {
-		r.pmd = newFakePMD(r.region, r.regionVA, r.l)
-		r.pmd.watch = true
-		return r.pmd
-	}
-	for i := 0; i < 2; i++ {
-		w.rxPMD = append(w.rxPMD, driver())
-		q := r.rx(t, poolA, at, rxFrames, 32)
-		w.rx = append(w.rx, q)
-		own(&q.base)
-	}
-	for i := 0; i < 2; i++ {
-		l := &logical{}
-		for j := 0; j < rings; j++ {
-			p := driver()
-			if kind := rnd.Intn(4); kind > 0 {
-				p.ring = txRing{depth, freeing(kind - 1)}
-			}
-			l.pmds = append(l.pmds, p)
-			q := r.tx(t, poolB+uint64(at)<<16, at, txFrames, depth)
-			l.qs = append(l.qs, q)
-			own(&q.base)
-		}
-		Join(l.qs)
-		w.tx = append(w.tx, l)
-	}
-	w.sent, w.waited = make([]int, len(w.origin)), make([]int, len(w.origin))
-	w.look()
+		return ring
+	})
+	w.pressed = seed%2 == 0
 
 	ops := []struct {
 		name string
@@ -187,6 +157,48 @@ func runMixed(t *testing.T, seed int64, rings int, n *mixedTally) {
 			}
 		}
 	}
+}
+
+// newMixedWorld is two receive queues and two transmit queues of some rings each,
+// and a book in which every frame is at home.
+func newMixedWorld(t *testing.T, rnd *rand.Rand, r *rig, rings, rxFrames, txFrames, depth int, n *mixedTally,
+	ring func() txRing) *mixedWorld {
+	w := &mixedWorld{t: t, rnd: rnd, l: r.l.FrameSize, region: r.region, va: r.regionVA,
+		caller: map[uint64]packetio.Desc{}, lent: map[any]lent{}, n: n}
+	at := 0
+	own := func(b *base) {
+		for i := 0; i < b.cfg.Frames; i++ {
+			w.origin = append(w.origin, b)
+		}
+		at += b.cfg.Frames
+	}
+	driver := func() *fakePMD {
+		r.pmd = newFakePMD(r.region, r.regionVA, r.l)
+		r.pmd.watch = true
+		return r.pmd
+	}
+	for i := 0; i < 2; i++ {
+		w.rxPMD = append(w.rxPMD, driver())
+		q := r.rx(t, poolA, at, rxFrames, 32)
+		w.rx = append(w.rx, q)
+		own(&q.base)
+	}
+	for i := 0; i < 2; i++ {
+		l := &logical{}
+		for j := 0; j < rings; j++ {
+			p := driver()
+			p.ring = ring()
+			l.pmds = append(l.pmds, p)
+			q := r.tx(t, poolB+uint64(at)<<16, at, txFrames, depth)
+			l.qs = append(l.qs, q)
+			own(&q.base)
+		}
+		Join(l.qs)
+		w.tx = append(w.tx, l)
+	}
+	w.sent, w.waited = make([]int, len(w.origin)), make([]int, len(w.origin))
+	w.look()
+	return w
 }
 
 func (q *logical) inFlight() (n int) {
