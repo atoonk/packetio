@@ -9,7 +9,9 @@ type TxStats struct {
 	Bytes   uint64
 
 	// Completed is how many frames the NIC has finished sending and Complete
-	// has reclaimed. Packets minus Completed is what the NIC still owns.
+	// has reclaimed. Packets minus Completed is what the NIC still owns. If the
+	// queue has failed it may own more: frames of which it is not known whether
+	// they were sent.
 	Completed uint64
 
 	// Batches is how many times a batch was published to the hardware: one
@@ -29,7 +31,7 @@ type TxStats struct {
 	PoolEmpty uint64
 
 	// Errors counts hardware or kernel errors reported for this queue:
-	// error completions on mlx5, failed kicks on AF_XDP.
+	// error completions on mlx5, failed kicks on AF_XDP, a failed queue on dpdk.
 	Errors uint64
 
 	// Backend holds counters only this backend has. Keys are lowercase and
@@ -48,9 +50,10 @@ type RxStats struct {
 	// Filled is how many frames were posted for the NIC to receive into.
 	Filled uint64
 
-	// Batches is how many calls of Receive or ReceiveInto returned packets. One
-	// call may ask the hardware several times. Packets divided by Batches is
-	// the effective receive batch size, and it is worth watching.
+	// Batches is how many times packets were taken from the hardware, whether
+	// Receive, ReceiveInto or Poll did it, also if all of them were too long.
+	// ReceiveInto may ask several times for one batch. Packets divided by Batches
+	// is the effective receive batch size, and it is worth watching.
 	//
 	// A receive loop that looks busy while taking a fraction of the offered
 	// load is usually taking it a handful of packets at a time, paying a
@@ -70,7 +73,8 @@ type RxStats struct {
 	// which is the application holding on to received frames too long.
 	PoolEmpty uint64
 
-	// Errors counts error completions and malformed descriptors.
+	// Errors counts error completions and malformed descriptors, and a failed
+	// queue on dpdk.
 	Errors uint64
 
 	// Dropped is what the NIC or kernel discarded before the application saw

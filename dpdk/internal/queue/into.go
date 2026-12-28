@@ -26,7 +26,7 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 		}
 		q.Refill()
 	}
-	if q.dead.Load() != nil || len(into) == 0 {
+	if q.failed() || len(into) == 0 {
 		if err := batch.CheckInto(mem, into); err != nil {
 			return 0, 0, err
 		}
@@ -34,21 +34,21 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 	}
 	var r count.Into
 	if q.cfg.Into != nil {
-		r = q.cfg.Into.CopyBurst(mem, into, q.burst)
+		r = q.cfg.Into.CopyBurst(mem, into, q.burst, q.NumOutstanding())
 	} else {
 		r = q.takeBurst(mem, into)
 	}
-	if r.Bad {
+	switch {
+	case r.Bad:
 		return 0, 0, batch.CheckInto(mem, into)
-	}
-	if r.Seen > 0 {
-		q.Stats.Filled.Add(uint64(r.Seen - r.Lost))
-	}
-	if r.Seen < r.Got || r.Lost > 0 {
-		q.copyRest(mem, into, &r)
-	}
-	if r.TooMany {
+	case r.TooMany:
 		q.gaveTooMany()
+	case r.Excess:
+		q.fail(errGaveMore)
+	case r.Seen < r.Got:
+		q.copyRest(mem, into, &r)
+	case r.Got > 0:
+		q.Stats.Filled.Add(uint64(r.Got))
 	}
 	if got := r.N + r.TooLong; got > 0 {
 		q.Stats.Packets.Add(uint64(got))
@@ -58,7 +58,7 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 			q.Stats.TooLong.Add(uint64(r.TooLong))
 		}
 	}
-	return r.N, r.TooLong, q.Dead()
+	return r.N, r.TooLong, q.state()
 }
 
 // takeBurst is what an IntoReceiver does, for a driver without one. It checks the entries
@@ -74,8 +74,8 @@ func (q *Rx) takeBurst(mem []byte, into []packetio.Desc) (r count.Into) {
 			break // the packets wait for the next call
 		}
 		k := q.cfg.PMD.RxBurst(q.burst[r.Got : r.Got+want])
-		if r.TooMany = k < 0 || k > want; r.TooMany {
-			break
+		if k < 0 || k > want {
+			return count.Into{TooMany: true}
 		}
 		if r.Got += k; k < want {
 			break
@@ -90,12 +90,22 @@ const (
 	smallestBurst = 8
 )
 
-// copyRest deals with the packets that C did not, in order, and gives their buffers
-// back to the driver.
+// copyRest deals with the packets that C did not, in order, and gives all the buffers of the
+// burst back to the driver: C has not given back any, because it does not know how many there
+// are in a chain. If they are more than the driver can have had, none is touched, and what C
+// has copied does not count.
 func (q *Rx) copyRest(mem []byte, into []packetio.Desc, r *count.Into) {
-	if r.Lost > 0 {
-		q.fail(fmt.Errorf("the driver delivered %d more buffers than it was given", r.Lost))
+	good := q.enough(0, q.burst[:r.Got])
+	if good && q.cfg.Supply.Room() < r.Seen {
+		q.fail(errGaveMore)
+		good = false
 	}
+	if !good {
+		*r = count.Into{}
+		return
+	}
+	q.cfg.Supply.Push(q.burst[:r.Seen])
+	q.Stats.Filled.Add(uint64(r.Seen))
 	taken := 0
 	for _, va := range q.burst[r.Seen:r.Got] {
 		d, frames, ok := q.describe(va)

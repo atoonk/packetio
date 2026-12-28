@@ -75,6 +75,12 @@ static int pio_mp_alloc(struct rte_mempool *mp)
 
 static void pio_mp_free(struct rte_mempool *mp) { (void)mp; }
 
+/* a+b, or as much as there is: a count of what was lost must not come back to zero. */
+static inline uint32_t pio_add_sat(uint32_t a, uint32_t b)
+{
+	return a + b < a ? UINT32_MAX : a + b;
+}
+
 static int pio_mp_enqueue(struct rte_mempool *mp, void *const *obj, unsigned n)
 {
 	struct pio_pool *p = mp->pool_config;
@@ -87,16 +93,13 @@ static int pio_mp_enqueue(struct rte_mempool *mp, void *const *obj, unsigned n)
 
 	for (i = 0; i < take; i++)
 		buf[(tail + i) & mask] = (uint64_t)(uintptr_t)obj[i];
+	/* The driver has freed more than it had. The queue ends when it sees this, and it
+	 * looks after it has read tail, so this goes first. */
+	if (unlikely(take < n))
+		__atomic_store_n(&r->lost, pio_add_sat(r->lost, n - take), __ATOMIC_RELAXED);
 	/* After the addresses: virtio-user frees from another thread when it reconnects. */
 	__atomic_store_n(&r->tail, tail + take, __ATOMIC_RELEASE);
-	if (unlikely(take < n)) {
-		/* Losing an mbuf here loses a frame for good. The ring is sized
-		 * from the queue depth so this cannot happen; counting it is
-		 * how we would find out if it did. */
-		__atomic_fetch_add(&p->drops, n - take, __ATOMIC_RELAXED);
-		return -ENOBUFS;
-	}
-	return 0;
+	return unlikely(take < n) ? -ENOBUFS : 0;
 }
 
 /* pio_rx_reset puts an mbuf into the state the driver needs to receive into it:

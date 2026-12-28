@@ -80,7 +80,8 @@ func failed(t *testing.T, r *rig, q *Tx, before, n, known int, err error, why st
 
 func (f *fakePMD) number(va uint64) uint64 { return binary.LittleEndian.Uint64(f.packet(va)) }
 
-// oneOwner fails if a frame is free, or waits to be, while the driver has it.
+// oneOwner fails if a frame is free, or waits to be, while the driver has it. A frame that is
+// in none of these places, or with the caller, it does not find: census does.
 func oneOwner(t *testing.T, r *rig, q *Tx) {
 	t.Helper()
 	at := map[uint64]string{}
@@ -132,7 +133,7 @@ func TestDriverThatDoesNotKeepToAPrefix(t *testing.T) {
 		}
 		refuseOdd = true
 		n, err := send(r, q, nums) // the second is the first that was refused
-		failed(t, r, q, 3*16, n, 1, err, "out of the middle of a batch of 16")
+		failed(t, r, q, 3*16, n, 0, err, "out of the middle of a batch of 16")
 		if out := len(r.pmd.holding) + 8 + q.cfg.Returned.Len(); q.NumInFlight() != out {
 			t.Errorf("%d in flight, want %d", q.NumInFlight(), out)
 		}
@@ -254,8 +255,8 @@ func TestReceiveIntoAsksForAGroup(t *testing.T) {
 	})
 }
 
-// And one that says it received more than it was asked for. What came before that in
-// the same call is good.
+// And one that says it received more than it was asked for. Nothing it brought is used, also
+// not what came before that in the same call.
 func TestDriverThatGivesTooMany(t *testing.T) {
 	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
 		for _, before := range []int{0, 32} {
@@ -283,8 +284,8 @@ func TestDriverThatGivesTooMany(t *testing.T) {
 				} else {
 					n = len(q.Receive(64))
 				}
-				if err := q.Dead(); n != before || !errors.Is(err, packetio.ErrQueueFailed) || !strings.Contains(err.Error(), "more packets than it was asked for") {
-					t.Errorf("into %v: %d packets, and the queue says %v; want %d", into, n, err, before)
+				if err := q.Dead(); n != 0 || !errors.Is(err, packetio.ErrQueueFailed) || !strings.Contains(err.Error(), "more packets than it was asked for") {
+					t.Errorf("into %v: %d packets, and the queue says %v; want %d", into, n, err, 0)
 				}
 			}
 		}
@@ -343,10 +344,11 @@ func TestDriverThatFreesWhatItDoesNotHave(t *testing.T) {
 					}
 				}
 				r.pmd.adverse = func(mbufs []uint64) int { return adverse(r.pmd, mbufs) }
-				if n, err := send(r, q, make([]uint64, 4)); n == 0 || err != nil {
+				n, err := send(r, q, make([]uint64, 4))
+				if n == 0 || (err != nil) != (name == "a later refused one") {
 					t.Fatalf("sent %d, %v", n, err)
 				}
-				n, err := send(r, q, make([]uint64, 4))
+				n, err = send(r, q, make([]uint64, 4))
 				if name := t.Name(); strings.HasSuffix(name, "/Transmit") && err == nil {
 					q.Complete(1 << 20) // which Transmit leaves to the caller
 					n, err = send(r, q, make([]uint64, 4))

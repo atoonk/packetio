@@ -175,7 +175,9 @@ Check what the link expects before blaming the card.
 **Ownership failures are fatal, by design.** An address from outside the region,
 a free that did not fit the returned ring, or a count that cannot be means the
 backend can no longer prove where every frame is. `Err` returns `ErrQueueFailed`
-from then on. Stop using the queue, close the device and open a new one.
+from then on. Stop using the queue, close the device and open a new one. The queue
+gives back no more frames, not even those it had from a receive queue, so do not wait for
+`NumInFlight` to reach zero.
 
 **A received packet has to be in the buffer the driver was given.** Driver modes that
 attach other memory instead (`mprq_en=1` on mlx5, `rx_extmbuf_enable=1` on netvsc,

@@ -73,18 +73,30 @@ type arrival struct {
 // fakeDriver is the pretend port, for the Go twin of the C loop.
 type fakeDriver struct{}
 
-func (fakeDriver) TxBurst([]uint64) int     { panic("not here") }
-func (fakeDriver) RxBurst(out []uint64) int { return fakeport.RxBurst(out) }
-func (fakeDriver) Poke(int)                 {}
+func (fakeDriver) TxBurst([]uint64) int { panic("not here") }
+func (fakeDriver) RxBurst(out []uint64) int {
+	if fakeDriverBefore != nil {
+		fakeDriverBefore()
+	}
+	return fakeport.RxBurst(out)
+}
+func (fakeDriver) Poke(int) bool { return true }
+
+// fakeDriverBefore is called before each burst.
+var fakeDriverBefore func()
 
 // watched counts what C left to Go.
 type watched struct {
 	*burst.RxInto
-	left uint64
+	left   uint64
+	before func() // called before each burst
 }
 
-func (w *watched) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64) count.Into {
-	r := w.RxInto.CopyBurst(mem, into, scratch)
+func (w *watched) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64, out int) count.Into {
+	if w.before != nil {
+		w.before()
+	}
+	r := w.RxInto.CopyBurst(mem, into, scratch, out)
 	w.left += uint64(r.Got - r.Seen)
 	return r
 }
@@ -156,8 +168,9 @@ func (x *intoRig) open() {
 	x.m.Returned.Pop(x.m.Returned.Len(), nil)
 	// The indices only ever grow, and pass 2^32 one day.
 	x.tail = 1<<32 - 200
-	supply, head, tail := x.m.Supply.Raw()
-	*head, *tail = x.tail, x.tail
+	supply, at := x.m.Supply.Raw()
+	_, returned := x.m.Returned.Raw()
+	at.Head, at.Tail = x.tail, x.tail
 	cfg := queue.Config{
 		Region: x.r.Bytes, RegionVA: x.r.VA, Layout: x.l, PoolVA: x.m.VA,
 		FirstFrame: intoFirst, Frames: intoFrames, Depth: intoDepth,
@@ -165,7 +178,7 @@ func (x *intoRig) open() {
 	}
 	if x.inC {
 		x.c = &watched{RxInto: burst.NewRxInto(fakeport.Port(), 0, x.r.VA+uint64(intoFirst*x.l.Stride),
-			intoFrames*x.l.Stride, x.l, supply, head, tail)}
+			intoFrames*x.l.Stride, x.l, supply, at, returned)}
 		cfg.Into = x.c
 	}
 	q, err := queue.NewRx(cfg)
@@ -181,9 +194,9 @@ func (x *intoRig) open() {
 func (x *intoRig) supplied() []uint64 { return inRing(x.m.Supply) }
 
 func inRing(r *queue.Ring) []uint64 {
-	buf, head, tail := r.Raw()
+	buf, at := r.Raw()
 	var all []uint64
-	for i := *head; i != *tail; i++ {
+	for i := at.Head; i != at.Tail; i++ {
 		all = append(all, buf[int(i)&(len(buf)-1)])
 	}
 	return all
@@ -476,8 +489,8 @@ func (x *intoRig) look(failed bool) {
 	if x.c != nil {
 		left = x.c.left
 	}
-	if _, _, tail := x.m.Supply.Raw(); s.Filled.Load() != uint64(*tail-x.tail) {
-		t.Fatalf("%d counted as filled, and %d were", s.Filled.Load(), *tail-x.tail)
+	if _, at := x.m.Supply.Raw(); s.Filled.Load() != uint64(at.Tail-x.tail) {
+		t.Fatalf("%d counted as filled, and %d were", s.Filled.Load(), at.Tail-x.tail)
 	}
 	got := []uint64{s.Packets.Load(), s.Bytes.Load(), s.Batches.Load(), s.Chained.Load(), s.BadLen.Load(), s.Foreign.Load(), s.TooLong.Load(), left}
 	want := []uint64{x.packets, x.bytes, x.batches, x.chained, x.badLen, x.foreign, x.tooLong, x.toGo}
@@ -836,6 +849,105 @@ func TestTheSupplyIsSharedWithAnotherThread(t *testing.T) {
 		}
 		if packets < 20000 || empty < 1000 {
 			t.Errorf("only %d packets, and the supply was empty %d times", packets, empty)
+		}
+	})
+}
+
+// A driver that has one buffer gives two, and the first is one that the caller has: a
+// receiver that puts back only as many as there is room for puts back that one. Another
+// thread takes whatever comes into the supply, as a driver does, so it is not enough to find
+// out afterwards. Nothing may be delivered either.
+func TestNothingIsUsedOfAnImpossibleBatch(t *testing.T) {
+	eachWay(t, func(t *testing.T, x *intoRig) {
+		for _, kinds := range []string{"packets", "a chain", "a buffer came back meanwhile", "a count too large", "frees that do not fit"} {
+			x.open()
+			x.take(intoFrames)
+			x.q.Fill(intoFrames)
+			x.take(intoFrames)
+			for _, va := range x.held {
+				x.write(va, 60)
+			}
+			own := 1 // what the driver keeps
+			switch kinds {
+			case "a chain", "a buffer came back meanwhile":
+				own = 2
+			case "a count too large":
+				own = 40
+			}
+			given := slices.Clone(x.held[own:])
+			for len(given) > 0 {
+				k := min(len(given), 32)
+				fakeport.Give(given[:k])
+				if got := x.q.Receive(k); len(got) != k {
+					t.Fatalf("received %d of %d: %v", len(got), k, x.q.Dead())
+				}
+				given = given[k:]
+			}
+			callers, batch := x.held[own], []uint64{x.held[own], x.held[0]}
+			x.write(callers, 60)
+			var before func()
+			switch kinds {
+			case "a chain": // the last packet has the driver's two buffers
+				a, b := int(x.held[0]-x.r.VA), int(x.held[1]-x.r.VA)
+				mbuf.SetNbSegs(x.r.Bytes, a, 2)
+				mbuf.SetNext(x.r.Bytes, a, x.held[1])
+				mbuf.SetNext(x.r.Bytes, b, 0)
+			case "a buffer came back meanwhile":
+				before = func() { x.m.Give(x.held[1:2]) }
+			case "frees that do not fit": // and then a batch that is possible is not, either
+				batch = batch[1:]
+				_, at := x.m.Returned.Raw()
+				before = func() { at.Lost = 1 }
+				defer func() { at.Lost = 0 }()
+			case "a count too large": // after 32 packets that are good
+				batch = x.held[:32]
+				fakeport.Lie(true)
+			}
+			fakeDriverBefore = before
+			if x.inC {
+				x.c.before, fakeDriverBefore = before, nil
+			}
+			if x.q.NumOutstanding() != own || x.m.Supply.Len() != 0 || x.q.NumFreeFrames() != 0 {
+				t.Fatalf("%d out, %d in the supply", x.q.NumOutstanding(), x.m.Supply.Len())
+			}
+
+			stop, taken := make(chan bool), make(chan uint64, 1)
+			go func() {
+				defer close(taken)
+				for {
+					if vas, ok := x.m.Take(1); ok {
+						taken <- vas[0]
+						return
+					}
+					select {
+					case <-stop:
+						return
+					default:
+					}
+				}
+			}()
+			fakeport.Give(batch)
+			into := x.entries(40, 256)
+			clear(x.mem)
+			was := slices.Clone(into)
+			n, tooLong, err := x.q.ReceiveInto(x.mem, into)
+			fakeDriverBefore = nil
+			fakeport.Lie(false)
+			time.Sleep(time.Millisecond)
+			close(stop)
+			for va := range taken {
+				t.Errorf("%s: the driver got the buffer at %#x, and the caller has %#x", kinds, va, callers)
+			}
+			if n != 0 || tooLong != 0 || !errors.Is(err, packetio.ErrQueueFailed) || x.q.Failures() != 1 {
+				t.Errorf("%s: %d and %d packets, %v", kinds, n, tooLong, err)
+			}
+			if x.m.Supply.Len() != 0 || x.q.NumFreeFrames() != 0 || x.q.NumOutstanding() != own {
+				t.Errorf("%s: %d in the supply, %d free, %d out", kinds, x.m.Supply.Len(), x.q.NumFreeFrames(), x.q.NumOutstanding())
+			}
+			// C sees the chain only when it has copied what is before it.
+			if chain := x.inC && kinds == "a chain"; !chain && !slices.Equal(into, was) || !chain && slices.ContainsFunc(x.mem, func(b byte) bool { return b != 0 }) {
+				t.Errorf("%s: something was copied", kinds)
+			}
 		}
 	})
 }

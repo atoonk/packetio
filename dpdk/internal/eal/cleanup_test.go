@@ -55,6 +55,10 @@ func (r *intelRing) release(i int) int {
 	return 1
 }
 
+// wrong is whether a frame was freed too early or was none, or more descriptors are free than
+// there are.
+func (r *intelRing) wrong() bool { return r.early || r.null || r.free > len(r.done)-1 }
+
 // simple is tx_done_cleanup_simple with tx_free_bufs: no offloads.
 func (r *intelRing) simple(most int) (freed int) {
 	n := len(r.done)
@@ -131,7 +135,7 @@ func TestCleanupThatMiscounts(t *testing.T) {
 						cleanup(r, most)
 					}
 				}
-				if r.early || r.null || r.free > len(r.done)-1 {
+				if r.wrong() {
 					return true, 0
 				}
 			}
@@ -139,7 +143,7 @@ func TestCleanupThatMiscounts(t *testing.T) {
 			if most, call := ask(held()); call {
 				cleanup(r, most)
 			}
-			return false, held()
+			return r.wrong(), held()
 		}
 		wrong := 0
 		for seed := range int64(200) {
@@ -153,6 +157,30 @@ func TestCleanupThatMiscounts(t *testing.T) {
 		}
 		if wrong < 20 {
 			t.Errorf("%s: asked for all, it went wrong %d times in 200, so this does not test much", name, wrong)
+		}
+	}
+}
+
+// The same for each number of frames around a multiple of 32, on a ring that has just
+// started, after the card has sent them all.
+func TestCleanupAroundAStep(t *testing.T) {
+	q := Queue{TxCleanup: true, TxCleanupPart: true}
+	for name, cleanup := range map[string]func(*intelRing, int) int{"simple": (*intelRing).simple, "full": (*intelRing).full} {
+		for _, frames := range []int{1, 30, 31, 32, 33, 62, 63, 64, 65, 95, 96, 97, 126} {
+			r := newIntelRing(128)
+			for i := range frames {
+				r.put(i + 1)
+			}
+			r.run(frames)
+			left := frames
+			for range 5 { // asking again and again must not go wrong either
+				if _, most, ok := q.poke(left); ok {
+					left -= cleanup(r, most)
+				}
+			}
+			if r.wrong() || left >= 2*step {
+				t.Errorf("%s, %d frames: wrong %v, and %d are kept", name, frames, r.wrong(), left)
+			}
 		}
 	}
 }

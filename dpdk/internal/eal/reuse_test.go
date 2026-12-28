@@ -21,7 +21,7 @@ import (
 // idleDriver is the pretend port as a transmit queue's Go half sees it.
 type idleDriver struct{ fakeDriver }
 
-func (idleDriver) Poke(int) {}
+func (idleDriver) Poke(int) bool { return true }
 
 // reusing counts the frames that C took out of the returned ring itself.
 type reusing struct {
@@ -66,10 +66,10 @@ func comeBack(t *testing.T, gap int, shared bool) {
 		t.Fatal(err)
 	}
 	defer m.Free()
-	returned, head, tail := m.Returned.Raw()
-	*head, *tail = 1<<32-5000, 1<<32-5000
+	returned, at := m.Returned.Raw()
+	at.Head, at.Tail = 1<<32-5000, 1<<32-5000
 	tx := burst.NewTx(fakeport.Port(), 0, r.VA, len(r.Bytes), l, m.VA)
-	tx.Reuse(returned, head, tail, r.VA+uint64(l.MbufOffset(frames*l.Stride)), frames*l.Stride)
+	tx.Reuse(returned, at, r.VA+uint64(l.MbufOffset(frames*l.Stride)), frames*l.Stride)
 	c := &reusing{Tx: tx}
 	q, err := queue.NewTx(queue.Config{Region: r.Bytes, RegionVA: r.VA, Layout: l, PoolVA: m.VA,
 		FirstFrame: frames, Frames: frames, Depth: depth, Returned: m.Returned, PMD: idleDriver{},
@@ -161,4 +161,108 @@ func comeBack(t *testing.T, gap int, shared bool) {
 		t.Errorf("only %d packets, %d calls with a surplus, and C took %d", sent, surplus, c.n)
 	}
 	t.Logf("%d packets in %d calls, %d with a surplus; C took %d", sent, calls, surplus, c.n)
+}
+
+// NumCompleted never counts what came with an overflow, however the two meet.
+func TestAnOverflowWhileItIsCounted(t *testing.T) {
+	start(t)
+	fakeport.Install()
+	const frames = 64
+	l := layoutOf(2048, 0)
+	r, err := ReserveRegion("pio_meet_region", frames*l.Stride, l.FrameSize, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Free()
+	m, err := NewMempool("piomeet", r, l, 0, frames, frames, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Free()
+	_, at := m.Returned.Raw()
+	tx := burst.NewTx(fakeport.Port(), 0, r.VA, len(r.Bytes), l, m.VA)
+	fakeport.Accept(frames)
+	for round := range 20000 {
+		at.Head, at.Tail, at.Lost = 0, 0, 0
+		q, err := queue.NewTx(queue.Config{Region: r.Bytes, RegionVA: r.VA, Layout: l, PoolVA: m.VA,
+			Frames: frames, Depth: frames, Returned: m.Returned, PMD: idleDriver{}, Sender: tx, Framer: tx})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakeport.Took()
+		q.SendFunc(frames, func(int, []byte) int { return 60 })
+		vas, _ := fakeport.Took()
+		m.Give(vas[:32]) // the rest and one more follow, and 32 of those 33 fit
+		more, over := append(vas[32:], vas[0]), make(chan bool)
+		go func() { m.Give(more); close(over) }()
+		for done := false; !done; {
+			select {
+			case <-over:
+				done = true
+			default:
+			}
+			if n := q.NumCompleted(); n != 0 && n != 32 {
+				t.Fatalf("round %d: %d are said to be finished", round, n)
+			}
+		}
+		if q.NumCompleted() != 0 || q.Failures() != 1 {
+			t.Fatalf("round %d: %v", round, q.Dead())
+		}
+	}
+}
+
+// A driver frees everything it has and one more, into a returned ring that has a place for
+// each frame of the queue. As many wait in the ring as are out, so only the mark that the
+// mempool leaves says that something is wrong.
+func TestAFullReturnedRingRunsOver(t *testing.T) {
+	start(t)
+	fakeport.Install()
+	const frames = 64
+	l := layoutOf(2048, 0)
+	r, err := ReserveRegion("pio_over_region", frames*l.Stride, l.FrameSize, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Free()
+	for name, call := range map[string]func(q *queue.Tx) int{
+		"NumCompleted": (*queue.Tx).NumCompleted,
+		"NumFreeSlots": (*queue.Tx).NumFreeSlots,
+		"Complete":     func(q *queue.Tx) int { return q.Complete(frames) },
+		"SendFunc":     func(q *queue.Tx) int { n, _ := q.SendFunc(1, func(int, []byte) int { return 60 }); return n },
+		"TransmitFrom": func(q *queue.Tx) int {
+			n, _ := q.TransmitFrom(make([]byte, 60), []packetio.Desc{{Len: 60}})
+			return n
+		},
+	} {
+		m, err := NewMempool("pioover", r, l, 0, frames, frames, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		returned, at := m.Returned.Raw()
+		tx := burst.NewTx(fakeport.Port(), 0, r.VA, len(r.Bytes), l, m.VA)
+		tx.Reuse(returned, at, r.VA+uint64(l.MbufOffset(0)), frames*l.Stride)
+		q, err := queue.NewTx(queue.Config{Region: r.Bytes, RegionVA: r.VA, Layout: l, PoolVA: m.VA,
+			Frames: frames, Depth: frames, Returned: m.Returned, PMD: idleDriver{}, Sender: tx, Framer: tx, Copier: tx})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakeport.Accept(frames)
+		fakeport.Took()
+		n, err := q.SendFunc(frames, func(int, []byte) int { return 60 })
+		vas, _ := fakeport.Took()
+		if n != frames || err != nil || len(vas) != frames || len(returned) != frames {
+			t.Fatalf("sent %d, %v, %d in a ring of %d", n, err, len(vas), len(returned))
+		}
+		fits := m.Give(vas)
+		if over := m.Give(vas[:1]); !fits || over || m.Drops() != 1 || m.Returned.Len() != frames {
+			t.Fatalf("%v, %v, %d lost", fits, over, m.Drops())
+		}
+		if n := call(q); n != 0 || q.Failures() != 1 || m.Returned.Len() != frames || q.NumInFlight() != frames {
+			t.Errorf("%s: %d, and the queue says %v", name, n, q.Dead())
+		}
+		if vas, _ := fakeport.Took(); len(vas) != 0 {
+			t.Errorf("%s: the driver got %d packets", name, len(vas))
+		}
+		m.Free()
+	}
 }

@@ -38,6 +38,8 @@ func TestForeignCompletionLatchesTheQueue(t *testing.T) {
 func TestForeignReceiveLatchesTheQueue(t *testing.T) {
 	r := newRig(t, 64)
 	q := r.rx(t, poolB, 0, 64, 32)
+	q.Fill(4)
+	r.pmd.take()
 	q.cfg.PMD = &oneShotPMD{va: testRegionVA + 1<<40}
 
 	if got := q.Receive(4); len(got) != 0 {
@@ -62,6 +64,8 @@ func TestForeignReturnLatchesTheQueue(t *testing.T) {
 	r := newRig(t, 64)
 	q := r.rx(t, poolB, 0, 64, 32)
 
+	q.Fill(4)
+	r.pmd.take()
 	q.cfg.Returned.PushOne(0x11)
 	if n := q.DrainReturned(); n != 0 {
 		t.Errorf("DrainReturned took back %d foreign frames", n)

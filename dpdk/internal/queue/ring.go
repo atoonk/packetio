@@ -19,6 +19,8 @@ package queue
 import (
 	"fmt"
 	"sync/atomic"
+
+	"github.com/atoonk/packetio/dpdk/internal/count"
 )
 
 // Ring is one of the two arrays that stand between the PMD and this backend's
@@ -43,8 +45,9 @@ import (
 type Ring struct {
 	buf  []uint64
 	mask uint32
-	head *uint32 // consumer: the next slot to read
-	tail *uint32 // producer: the next slot to write
+	head *uint32      // consumer: the next slot to read
+	tail *uint32      // producer: the next slot to write
+	at   *count.Index // both, and what did not fit
 }
 
 // NewRing builds a ring holding capacity addresses, which must be a power of
@@ -56,25 +59,26 @@ func NewRing(capacity int) (*Ring, error) {
 	if capacity <= 0 || capacity&(capacity-1) != 0 {
 		return nil, fmt.Errorf("dpdk: a ring of %d entries, which must be a power of two", capacity)
 	}
-	var head, tail uint32
-	return &Ring{buf: make([]uint64, capacity), mask: uint32(capacity - 1),
-		head: &head, tail: &tail}, nil
+	return NewRingOver(make([]uint64, capacity), new(count.Index))
 }
 
 // NewRingOver builds a ring over memory and indices the caller already has,
 // which is how the real backend shares one with the mempool ops in C.
-func NewRingOver(buf []uint64, head, tail *uint32) (*Ring, error) {
+func NewRingOver(buf []uint64, at *count.Index) (*Ring, error) {
 	if len(buf) == 0 || len(buf)&(len(buf)-1) != 0 {
 		return nil, fmt.Errorf("dpdk: a ring of %d entries, which must be a power of two", len(buf))
 	}
-	if head == nil || tail == nil {
+	if at == nil {
 		return nil, fmt.Errorf("dpdk: a ring without its indices")
 	}
-	return &Ring{buf: buf, mask: uint32(len(buf) - 1), head: head, tail: tail}, nil
+	return &Ring{buf: buf, mask: uint32(len(buf) - 1), head: &at.Head, tail: &at.Tail, at: at}, nil
 }
 
 // Raw is the array and the indices, for the C side.
-func (r *Ring) Raw() (buf []uint64, head, tail *uint32) { return r.buf, r.head, r.tail }
+func (r *Ring) Raw() (buf []uint64, at *count.Index) { return r.buf, r.at }
+
+// Overflowed is whether the driver has freed something that did not fit.
+func (r *Ring) Overflowed() bool { return atomic.LoadUint32(&r.at.Lost) != 0 }
 
 // Len is how many addresses are waiting. For the consumer they are there to be read.
 func (r *Ring) Len() int { return int(atomic.LoadUint32(r.tail) - atomic.LoadUint32(r.head)) }
@@ -124,10 +128,6 @@ func (r *Ring) front(n int) (a, b []uint64) { return r.pieces(*r.head, n) }
 
 // drop removes the first n addresses, which nobody reads any more.
 func (r *Ring) drop(n int) { atomic.StoreUint32(r.head, *r.head+uint32(n)) }
-
-// taken is the address that was dropped as the n-th last, if nothing has been written over
-// it.
-func (r *Ring) taken(n int) uint64 { return r.buf[(*r.head-uint32(n))&r.mask] }
 
 // back is the space for n more addresses, which is there according to Room, in two
 // pieces like front. They are in the ring from add on.

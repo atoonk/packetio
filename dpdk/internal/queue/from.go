@@ -13,7 +13,7 @@ func (t *Tx) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 	if t.closed.Load() {
 		return 0, packetio.ErrClosed
 	}
-	if err := t.Dead(); err != nil || len(from) == 0 {
+	if err := t.state(); err != nil || len(from) == 0 {
 		return 0, err
 	}
 	var n int // what is known to be sent, also if the queue fails in this call
@@ -22,7 +22,7 @@ func (t *Tx) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 	} else {
 		n = t.copyFrames(mem, from)
 	}
-	err := t.Dead()
+	err := t.state()
 	// The first entry that was not sent may be a bad one, and only then is there
 	// something to report. It does not matter why the batch ended there.
 	if err == nil && n < len(from) {
@@ -51,8 +51,7 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 	reuse := min(n, freed)
 	t.Complete(freed - reuse)
 	switch {
-	case t.dead.Load() != nil:
-		t.Complete(reuse)
+	case t.failed():
 		return 0
 	case room == 0:
 		t.Stats.RingFull.Add(1)
@@ -72,9 +71,11 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 	if reuse < n {
 		frames = t.pool.PopOwn(n-reuse, frames)
 	}
+	t.setFrontLent(reuse, false) // C takes them, and the driver may write others there
 	valid, sent, fault, ok := t.cfg.Copier.CopyFrames(mem, from, reuse, frames, work.mbufs, &t.Stats.Tx)
 	if !ok {
 		// The driver has freed something else, and Complete ends the queue for that.
+		t.setFrontLent(reuse, true)
 		for _, frame := range frames {
 			t.pool.Push(frame)
 		}
@@ -85,15 +86,10 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 	if fault != 0 {
 		t.completed(reuse)
 		gone = valid
-		sent = t.broken(fault, sent, valid, work.mbufs, func(i int) (uint64, uint32) {
-			if i < reuse {
-				return t.cfg.Returned.taken(reuse - i), from[i].Len
-			}
-			return t.mbufVA + frames[i-reuse], from[i].Len
-		})
+		sent = t.broken(fault, sent, valid, func(i int) uint32 { return from[i].Len })
 	} else {
-		t.tookBack(reuse)
 		t.lend(work.mbufs[:sent])
+		gone = t.gone(sent, valid)
 	}
 	if valid > 0 {
 		t.took(sent, valid)

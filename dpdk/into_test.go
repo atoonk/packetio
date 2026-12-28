@@ -59,11 +59,12 @@ func newFakeRx(t *testing.T, stride int) *fakeRx {
 	t.Cleanup(func() { fakeport.Give(nil); fakeport.Group(1); fakeport.BurstMax(1 << 15); m.Free(); r.Free() })
 	d := &Device{layout: l, region: r}
 	d.view = region{r.Bytes, pool.NewSpacing(stride), uint64(l.FrameSize), fakeFrames + 2*fakeFirst}
-	supply, head, tail := m.Supply.Raw()
+	supply, at := m.Supply.Raw()
+	_, returned := m.Returned.Raw()
 	rx, err := queue.NewRx(queue.Config{Region: r.Bytes, RegionVA: r.VA, Layout: l, PoolVA: m.VA,
 		FirstFrame: fakeFirst, Frames: fakeFrames, Depth: fakeDepth, Supply: m.Supply, Returned: m.Returned, SupplyResets: true, PMD: &shortDriver{},
 		Receiver: burst.NewRx(fakeport.Port(), 0, r.VA, fakeFirst*stride, fakeFrames*stride, l),
-		Into:     burst.NewRxInto(fakeport.Port(), 0, r.VA+uint64(fakeFirst*stride), fakeFrames*stride, l, supply, head, tail)})
+		Into:     burst.NewRxInto(fakeport.Port(), 0, r.VA+uint64(fakeFirst*stride), fakeFrames*stride, l, supply, at, returned)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,8 +345,8 @@ func TestReceiveIntoWithoutMemory(t *testing.T) {
 	}
 }
 
-// A driver that returns more buffers than it has been given makes the supply run
-// over. What it brought is good, and then the queue stops.
+// A driver that gives more buffers than it has gives one that is somebody else's. None of
+// the batch is delivered, none goes back to the driver, and the queue stops.
 func TestReceiveIntoWithMoreBuffersThanTheDriverHas(t *testing.T) {
 	x := newFakeRx(t, 2048)
 	x.arrive(1)
@@ -357,11 +358,12 @@ func TestReceiveIntoWithMoreBuffersThanTheDriverHas(t *testing.T) {
 	for i := range into {
 		into[i].Len = 256
 	}
+	_, at := x.m.Supply.Raw()
+	tail := at.Tail
 	n, _, err := x.q.q.ReceiveInto(mem, into)
-	if n != 64 || !errors.Is(err, packetio.ErrQueueFailed) {
-		t.Fatalf("%d, %v; want 64 and ErrQueueFailed", n, err)
+	if n != 0 || !errors.Is(err, packetio.ErrQueueFailed) || at.Tail != tail {
+		t.Fatalf("%d, %v, and %d went into the supply; want none and ErrQueueFailed", n, err, at.Tail-tail)
 	}
-	x.check(mem[:into[63].Len])
 	x.q.q.Close()
 	if n, _, err := x.q.q.ReceiveInto(mem, into); n != 0 || !errors.Is(err, packetio.ErrClosed) {
 		t.Fatalf("closed: %d, %v", n, err)
@@ -572,5 +574,69 @@ func TestPacketsThatAreTooLongAreCounted(t *testing.T) {
 	st, _ := x.q.Stats()
 	if n != 0 || long != 32 || err != nil || st.Packets != 32 || st.Backend["too_long"] != 32 || st.Errors != 0 {
 		t.Errorf("%d, %d, %v, %+v", n, long, err, st)
+	}
+}
+
+// Frees that do not fit the returned ring are found by a monitoring goroutine that asks only
+// Err or Stats, too. The queue itself has failed then, and it is counted.
+func TestErrAndStatsSeeAnOverflow(t *testing.T) {
+	type pub interface{ Err() error }
+	for _, tx := range []bool{false, true} {
+		for _, first := range []string{"Err", "Stats"} {
+			t.Run(fmt.Sprintf("tx %v, %s", tx, first), func(t *testing.T) {
+				x := newFakeRx(t, 2048)
+				dead := x.q.q.Dead
+				var q pub = x.q
+				stats := func() (errs, drops uint64) {
+					s, _ := x.q.Stats()
+					return s.Errors, s.Backend["mempool_drops"]
+				}
+				if tx { // two rings, and it is the second
+					var qs []*queue.Tx
+					for range 2 {
+						ring, _ := queue.NewRing(256)
+						one, err := queue.NewTx(queue.Config{Region: x.q.dev.region.Bytes, RegionVA: x.q.dev.region.VA, Layout: x.q.dev.layout,
+							PoolVA: x.m.VA, Frames: fakeFrames, Depth: fakeDepth, Returned: ring, PMD: &shortDriver{}})
+						if err != nil {
+							t.Fatal(err)
+						}
+						qs = append(qs, one)
+					}
+					sound, err := eal.NewMempool("piosound", x.q.dev.region, x.q.dev.layout, 0, fakeFirst, 256, -1)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { sound.Free() })
+					out := &TxQueue{dev: x.q.dev, qs: qs, pools: []*eal.Mempool{sound, x.m}}
+					q, dead = out, qs[1].Dead
+					stats = func() (errs, drops uint64) {
+						if qs[0].Dead() != nil {
+							t.Error("the other ring has failed")
+						}
+						s, _ := out.Stats()
+						return s.Errors, s.Backend["mempool_drops"]
+					}
+				}
+				if errs, drops := stats(); q.Err() != nil || errs != 0 || drops != 0 {
+					t.Fatalf("a good queue: %v, %d, %d", q.Err(), errs, drops)
+				}
+				vas, _ := x.m.Take(100)
+				for range x.m.Returned.Cap() {
+					x.m.Give(vas[:1])
+				}
+				x.m.Give(vas[:3])
+				if first == "Err" {
+					q.Err()
+				} else {
+					stats()
+				}
+				if err := dead(); !errors.Is(err, packetio.ErrQueueFailed) || q.Err() != err {
+					t.Errorf("after %s the ring says %v, and the queue %v", first, err, q.Err())
+				}
+				if errs, drops := stats(); errs != 1 || drops != 3 {
+					t.Errorf("%d errors and %d drops, want 1 and 3", errs, drops)
+				}
+			})
+		}
 	}
 }

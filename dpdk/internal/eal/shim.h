@@ -30,19 +30,18 @@
 struct pio_ring {
 	uint64_t *buf;   /* mbuf addresses; capacity is mask+1, a power of two */
 	uint32_t  mask;
-	uint32_t  pad;
 	uint32_t  head;  /* consumer reads here */
 	uint32_t  tail;  /* producer writes here */
+	uint32_t  lost;  /* frees that did not fit; from head on this is count.Index */
 };
 
 /* pio_pool is what a mempool's pool_config points at: the supply the driver
  * takes receive buffers from, and the returned ring it frees finished buffers
- * into. drops counts frees that did not fit, which must never happen -- the
- * rings are sized from the queue depth so that they cannot. */
+ * into. The rings are sized from the queue depth, so that a driver which frees only
+ * what it has never finds one full. */
 struct pio_pool {
 	struct pio_ring supply;
 	struct pio_ring returned;
-	uint64_t drops;
 	uint64_t empty;   /* bulk gets the supply could not satisfy */
 };
 

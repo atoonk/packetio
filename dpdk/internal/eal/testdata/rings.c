@@ -36,18 +36,19 @@ static void check(const uint64_t *got, uint32_t n, uint32_t first)
 /* The supply: the queue fills it and the driver takes from it. */
 static void *supply_queue(void *arg)
 {
-	struct pio_rx_into r = { .supply = (uintptr_t)p.supply.buf, .head = (uintptr_t)&p.supply.head,
-				 .tail = (uintptr_t)&p.supply.tail, .mask = SIZE - 1 };
+	struct pio_rx_into r = { .supply = (uintptr_t)p.supply.buf, .index = (uintptr_t)&p.supply.head,
+				 .returned = (uintptr_t)&p.returned.head, .mask = SIZE - 1 };
 	uint64_t some[SIZE];
 
 	for (uint32_t done = 0, turn = 0; done < COUNT; turn++) {
-		uint32_t n = RTE_MIN(batch(turn), COUNT - done), lost;
+		uint32_t n = RTE_MIN(batch(turn), COUNT - done);
 
 		for (uint32_t i = 0; i < n; i++)
 			some[i] = nth(done + i);
-		lost = pio_supply_put(&r, some, n);
-		done += n - lost;
-		if (lost == n)
+		n = RTE_MIN(n, pio_rx_budget(&r, SIZE));
+		pio_supply_put(&r, some, n);
+		done += n;
+		if (n == 0)
 			sched_yield();
 	}
 	return arg;
@@ -89,15 +90,15 @@ static void *returned_driver(void *arg)
 	void *some[SIZE];
 
 	for (uint32_t done = 0, turn = 0; done < COUNT; turn++) {
-		uint32_t n = RTE_MIN(batch(turn), COUNT - done);
-		uint64_t drops = p.drops; /* only this thread writes it */
+		uint32_t room = SIZE - (p.returned.tail - __atomic_load_n(&p.returned.head, __ATOMIC_ACQUIRE));
+		uint32_t n = RTE_MIN(RTE_MIN(batch(turn), COUNT - done), room); /* more would end the queue */
 
 		for (uint32_t i = 0; i < n; i++)
 			some[i] = (void *)(uintptr_t)nth(done + i);
-		pio_mp_enqueue(mp, some, n);
-		drops = p.drops - drops;
-		done += n - drops;
-		if (drops == n)
+		if (pio_mp_enqueue(mp, some, n) != 0)
+			exit(3);
+		done += n;
+		if (n == 0)
 			sched_yield();
 	}
 	return arg;
@@ -106,7 +107,7 @@ static void *returned_driver(void *arg)
 static void *returned_queue(void *arg)
 {
 	struct pio_tx t = { .f = { .stride = sizeof(*mbufs) }, .returned = (uintptr_t)p.returned.buf,
-			    .head = (uintptr_t)&p.returned.head, .tail = (uintptr_t)&p.returned.tail,
+			    .index = (uintptr_t)&p.returned.head,
 			    .own = nth(0), .own_len = MBUFS * sizeof(*mbufs), .mask = SIZE - 1 };
 	uint64_t some[SIZE];
 
@@ -121,6 +122,143 @@ static void *returned_queue(void *arg)
 		done += n;
 	}
 	return arg;
+}
+
+/* pio_tx_copy with a driver that finishes packets on another thread, newest first, while the
+ * next burst is under way. It frees into places that were read a moment ago, and what
+ * pio_tx_copy still reads after a burst must not be among them. The driver looks whether a
+ * packet is still as it was sent: a frame that is used too early shows, too. */
+#define DEPTH  (SIZE / 2)
+#define STRIDE 1024
+#define FRAMES (3 * DEPTH)
+
+static uint8_t *region;
+static struct rte_mbuf *wire[SIZE]; /* the driver's own ring */
+static uint32_t wire_head, wire_tail;
+static void *any[RTE_MAX_QUEUES_PER_PORT];
+
+static uint32_t *packet(struct rte_mbuf *m)
+{
+	return (uint32_t *)((uint8_t *)(m + 1) + RTE_PKTMBUF_HEADROOM);
+}
+
+static uint16_t some_burst(void *q, struct rte_mbuf **pkts, uint16_t n)
+{
+	static uint32_t turn;
+	uint32_t tail = wire_tail, room = SIZE - (tail - __atomic_load_n(&wire_head, __ATOMIC_ACQUIRE));
+	uint32_t k = ++turn % 3 ? n : turn % (n + 1);
+
+	(void)q;
+	k = RTE_MIN(k, room);
+	for (uint32_t i = 0; i < k; i++)
+		wire[(tail + i) % SIZE] = pkts[i];
+	__atomic_store_n(&wire_tail, tail + k, __ATOMIC_RELEASE);
+	return k;
+}
+
+static void *copy_driver(void *arg)
+{
+	uint32_t head = wire_head, turn = 0;
+
+	while (!__atomic_load_n(&over, __ATOMIC_RELAXED)) {
+		uint32_t n = RTE_MIN(__atomic_load_n(&wire_tail, __ATOMIC_ACQUIRE) - head, batch(turn++));
+		void *some[SIZE];
+
+		if (n == 0) {
+			sched_yield();
+			continue;
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			struct rte_mbuf *m = wire[(head + i) % SIZE];
+
+			if (*packet(m) != m->pkt_len * 7919) {
+				fprintf(stderr, "a packet changed while it was being sent\n");
+				exit(3);
+			}
+			m->port = 1; /* it is the driver's to write to */
+			some[n - 1 - i] = m;
+		}
+		head += n;
+		__atomic_store_n(&wire_head, head, __ATOMIC_RELEASE);
+		pio_mp_enqueue(mp, some, n);
+	}
+	return arg;
+}
+
+static void *copy_queue(void *arg)
+{
+	struct pio_tx t = {
+		.f = { .region = (uintptr_t)region, .region_len = FRAMES * STRIDE, .stride = STRIDE,
+		       .buf_off = sizeof(struct rte_mbuf), .buf_len = STRIDE - sizeof(struct rte_mbuf) },
+		.pool = (uintptr_t)mp, .port = RTE_MAX_ETHPORTS - 1, .most = UINT16_MAX,
+		.returned = (uintptr_t)p.returned.buf, .index = (uintptr_t)&p.returned.head, .mask = SIZE - 1,
+		.own = (uintptr_t)region, .own_len = FRAMES * STRIDE,
+	};
+	struct pio_tx_count c = { 0 };
+	uint64_t free[FRAMES], mbufs[DEPTH];
+	uint32_t nfree = FRAMES, reused = 0;
+
+	for (uint32_t i = 0; i < FRAMES; i++)
+		free[i] = i * STRIDE;
+	for (uint32_t turn = 0; c.packets < COUNT; turn++) {
+		uint32_t freed = __atomic_load_n(&p.returned.tail, __ATOMIC_ACQUIRE) - p.returned.head;
+		uint32_t n = 1 + turn % DEPTH, reuse, sent, mem[DEPTH][16];
+		uint64_t frames[DEPTH];
+		struct pio_desc from[DEPTH];
+
+		n = RTE_MIN(n, 2 * DEPTH - (uint32_t)c.in_flight + freed);
+		reuse = RTE_MIN(n, freed);
+		for (; freed > reuse; freed--) { /* what Complete does */
+			uint64_t va;
+
+			if (!pio_returned_take(&t, &va, 1))
+				exit(3);
+			free[nfree++] = va - t.f.region;
+			c.in_flight--;
+		}
+		n = RTE_MIN(n, reuse + nfree);
+		if (n == 0) {
+			sched_yield();
+			continue;
+		}
+		for (uint32_t i = reuse; i < n; i++)
+			frames[i - reuse] = free[--nfree];
+		for (uint32_t i = 0; i < n; i++) {
+			uint32_t len = 4 + (turn + i) % 60;
+
+			from[i] = (struct pio_desc){ .addr = i * sizeof(mem[0]), .len = len };
+			mem[i][0] = len * 7919;
+		}
+		sent = pio_tx_copy(&t, (uint8_t *)mem, sizeof(mem), from, reuse, frames, n, mbufs, &c);
+		if (t.fault || t.valid != n) {
+			fprintf(stderr, "a driver that did nothing wrong: fault %u, %u of %u\n", t.fault, t.valid, n);
+			exit(3);
+		}
+		reused += reuse;
+		for (uint32_t i = sent; i < n; i++)
+			free[nfree++] = mbufs[i] - t.f.region;
+	}
+	__atomic_store_n(&over, 1, __ATOMIC_RELAXED);
+	if (reused < COUNT / 4) {
+		fprintf(stderr, "only %u frames were taken from the ring\n", reused);
+		exit(3);
+	}
+	return arg;
+}
+
+static void copy(void)
+{
+	struct rte_eth_fp_ops *ops = &rte_eth_fp_ops[RTE_MAX_ETHPORTS - 1];
+	pthread_t one, two;
+
+	if (posix_memalign((void **)&region, STRIDE, FRAMES * STRIDE) != 0)
+		exit(4);
+	ops->txq.data = ops->txq.clbk = any;
+	ops->tx_pkt_burst = some_burst;
+	pthread_create(&one, NULL, copy_driver, NULL);
+	pthread_create(&two, NULL, copy_queue, NULL);
+	pthread_join(two, NULL);
+	pthread_join(one, NULL);
 }
 
 /* One ring in each run: with both in use each would order what the other forgot. */
@@ -152,6 +290,8 @@ int main(int argc, char **argv)
 		both(supply_queue, supply_driver);
 	else if (argc == 2 && strcmp(argv[1], "returned") == 0)
 		both(returned_driver, returned_queue);
+	else if (argc == 2 && strcmp(argv[1], "copy") == 0)
+		copy();
 	else
 		return 5;
 	printf("%u went through\n", COUNT);

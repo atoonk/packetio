@@ -18,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
 )
@@ -570,10 +571,15 @@ func (m *Mempool) Check() error {
 // share them without a crossing.
 func ringOver(r *C.struct_pio_ring, size int) (*queue.Ring, error) {
 	buf := unsafe.Slice((*uint64)(unsafe.Pointer(r.buf)), size)
-	return queue.NewRingOver(buf,
-		(*uint32)(unsafe.Pointer(&r.head)),
-		(*uint32)(unsafe.Pointer(&r.tail)))
+	return queue.NewRingOver(buf, (*count.Index)(unsafe.Pointer(&r.head)))
 }
+
+// The end of a pio_ring is a count.Index. If it is not, one of these is negative and does
+// not compile.
+const (
+	_ = -uint(unsafe.Offsetof(C.struct_pio_ring{}.tail) - unsafe.Offsetof(C.struct_pio_ring{}.head) ^ unsafe.Offsetof(count.Index{}.Tail))
+	_ = -uint(unsafe.Offsetof(C.struct_pio_ring{}.lost) - unsafe.Offsetof(C.struct_pio_ring{}.head) ^ unsafe.Offsetof(count.Index{}.Lost))
+)
 
 // Layout reports what the mempool library actually built, so a caller can check
 // it rather than trust it: DPDK pads between objects unless told not to, and an
@@ -600,8 +606,7 @@ func (m *Mempool) Drops() uint64 {
 	if m.pool == nil {
 		return m.lastDrops
 	}
-	// The C side adds with a relaxed atomic; this load is the other half.
-	return atomic.LoadUint64((*uint64)(unsafe.Pointer(&m.pool.drops)))
+	return uint64(atomic.LoadUint32((*uint32)(unsafe.Pointer(&m.pool.returned.lost))))
 }
 
 // Empty is how many bulk gets the supply could not satisfy.
@@ -631,7 +636,7 @@ func (m *Mempool) Free() {
 	// Read the counters and drop the pointer before the memory goes, so that
 	// a Stats racing this sees the last values rather than a freed struct.
 	if pool != nil {
-		m.lastDrops, m.lastEmpty = uint64(pool.drops), uint64(pool.empty)
+		m.lastDrops, m.lastEmpty = uint64(pool.returned.lost), uint64(pool.empty)
 	}
 	m.mp, m.pool, m.Supply, m.Returned = nil, nil, nil, nil
 	m.mu.Unlock()
@@ -749,10 +754,13 @@ func (q Queue) RxBurst(out []uint64) int {
 }
 
 // Poke asks the driver to look at its transmit completions. held is how many frames it has.
-func (q Queue) Poke(held int) {
-	if how, most, ok := q.poke(held); ok {
+// It returns whether it did: with few frames there it may not be safe.
+func (q Queue) Poke(held int) bool {
+	how, most, ok := q.poke(held)
+	if ok {
 		C.pio_tx_poke(C.uint16_t(q.Port), C.uint16_t(q.Index), C.int(how), C.uint32_t(most))
 	}
+	return ok
 }
 
 // poke is how to ask, and for how many frames at most, with 0 for all; or not to.

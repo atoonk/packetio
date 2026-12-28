@@ -154,5 +154,9 @@ type OffloadTransmitter interface {
 	// size, or offs not matching descs in length -- or ErrUnsupported when
 	// this queue was not opened with offload enabled. A full ring is not an
 	// error: it is a short return with a nil error, exactly as for Transmit.
+	//
+	// If the queue fails in this call, the error is the one Err returns, and the
+	// count is of all frames that were offered, sent or not: none of them is the
+	// caller's any more, as with Transmit.
 	TransmitOffload(descs []Desc, offs []Offload) (int, error)
 }

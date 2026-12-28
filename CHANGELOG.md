@@ -13,11 +13,11 @@ packets from the driver, copies them and hands the buffers back. Packets that `P
 packet that is outside its own frames; it fails, and `Err` says why.
 
 **dpdk: `TransmitFrom` copies and sends in one call into C.** Only when no frame has
-come back yet is the driver asked for some first, in another. It costs less than
-`SendFunc` at every batch size, because nothing is called for each packet. On a device
-opened with transmit checksum offload it is `SendFunc` underneath, and costs the same.
-As long as a queue is used for nothing but `TransmitFrom` and `SendFunc`, C also
-takes the frames the driver has freed directly.
+come back yet is the driver asked for some first, in another. It usually costs less than
+`SendFunc`, because nothing is called for each packet. On a device opened with transmit
+checksum offload it is `SendFunc` underneath, and costs the same. As long as a queue is
+used for nothing but `TransmitFrom` and `SendFunc`, C also takes the frames the driver has
+freed directly.
 
 **dpdk: `SendFunc` offers the driver the whole batch.** It used to cut a batch to
 the room it knew of. Many drivers free finished packets only when they are given
@@ -49,16 +49,25 @@ that the driver may still have. It looks for these, and for no others:
 
 - packets taken out of the middle of a batch
 - the first packet that the driver refused, but has freed
-- more frames freed than are out
+- more buffers freed or received than the driver can have
 - a count above what was asked for or offered, sending or receiving
 - an address that is not one of the queue's own buffers
 
-It does not see one frame freed twice while another is kept, or a freed packet behind the
-first refused one. A build with `-tags packetio_checked` looks for those as well.
+It compares numbers, and does not know which buffers the driver has. So it does not see
+one freed twice while another is kept, or a freed packet behind the first refused one,
+until the number is wrong. For sending, a build with `-tags packetio_checked` looks for
+those as well. Once `Transmit` has sent something, a freed frame may also be one of another
+queue of the device, because `Transmit` can send those.
 
 `SendFunc` and `TransmitFrom` then return the error and how many packets are known to be
-sent. `Transmit` returns all it was offered, because none of the frames may be used again.
-The statistics count only the packets known to be sent.
+sent. `Transmit` and `TransmitOffload` return all they were offered, because none of the
+frames may be used again. The statistics count only the packets known to be sent, and the
+failure in `Errors`.
+
+**dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
+use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before. So frames of
+receive queues can be stuck in a failed transmit queue, and `NumInFlight` stays above
+zero. Close the device and open it again.
 
 **dpdk: bonding modes 0, 2, 4 and 6 are refused by `Open`.** DPDK's driver moves refused
 packets to the end of the batch there, so a frame could be used again while it was being

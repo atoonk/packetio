@@ -383,8 +383,13 @@ func TestTransmitFromFindsAForeignFrame(t *testing.T) {
 						}
 					}
 					s := &q.Stats
-					got[i] = fmt.Sprintln(n, err != nil, errors.Is(q.Dead(), packetio.ErrQueueFailed), q.NumInFlight(), q.NumHeld(),
-						q.NumFreeFrames(), q.PoolRejected(), s.Foreign.Load(), s.Completed.Load(), s.Packets.Load(), len(r.pmd.holding))
+					// How many came back before the bad one was seen may differ.
+					if q.NumInFlight()+int(s.Completed.Load()) != back || q.NumInFlight()+q.NumFreeFrames() != own || q.NumInFlight() < back-at {
+						t.Fatalf("kind %d at %d, batch of %d: %d in flight, %d completed, %d free", kind, at, batch,
+							q.NumInFlight(), s.Completed.Load(), q.NumFreeFrames())
+					}
+					got[i] = fmt.Sprintln(n, err != nil, errors.Is(q.Dead(), packetio.ErrQueueFailed), q.NumHeld(),
+						q.PoolRejected(), s.Foreign.Load(), s.Packets.Load(), len(r.pmd.holding))
 				}
 				if got[0] != got[1] {
 					t.Fatalf("kind %d at %d, batch of %d:\nGo %sC  %s", kind, at, batch, got[0], got[1])
@@ -395,8 +400,8 @@ func TestTransmitFromFindsAForeignFrame(t *testing.T) {
 }
 
 // An address the driver frees is the mbuf of a frame or the queue is at an end. Rounded
-// down to a frame, or taken as it is, it would give that frame two owners. The frames that
-// came back with it are still good, whether they are used again at once or put away.
+// down to a frame, or taken as it is, it would give that frame two owners. Those that
+// came back with it stay where they are.
 func TestOnlyMbufsComeBack(t *testing.T) {
 	const own, back = 32, 8
 	mem := make([]byte, 60)
@@ -570,10 +575,10 @@ func TestTransmitFromWithoutFrames(t *testing.T) {
 func TestTransmitFromDoesNotAllocate(t *testing.T) {
 	q, _, _ := benchQueue(t, true, 32)
 	q.cfg.PMD.(goBurst).returned[poolA] = q.cfg.Returned
-	buf, head, tail := q.cfg.Returned.Raw()
+	buf, at := q.cfg.Returned.Raw()
 	q.cfg.Copier.(interface {
-		Reuse([]uint64, *uint32, *uint32, uint64, int)
-	}).Reuse(buf, head, tail, q.mbufVA+uint64(q.cfg.FirstFrame*q.l.Stride), q.cfg.Frames*q.l.Stride)
+		Reuse([]uint64, *count.Index, uint64, int)
+	}).Reuse(buf, at, q.mbufVA+uint64(q.cfg.FirstFrame*q.l.Stride), q.cfg.Frames*q.l.Stride)
 	mem, from := make([]byte, 60), some(32)
 	if n := testing.AllocsPerRun(1000, func() {
 		if k, _ := q.TransmitFrom(mem, from); k != 32 {

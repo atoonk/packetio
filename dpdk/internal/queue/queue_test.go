@@ -493,7 +493,7 @@ type oneShotPMD struct {
 }
 
 func (p *oneShotPMD) TxBurst(m []uint64) int { return 0 }
-func (p *oneShotPMD) Poke(int)               {}
+func (p *oneShotPMD) Poke(int) bool          { return true }
 func (p *oneShotPMD) RxBurst(out []uint64) int {
 	if p.done || len(out) == 0 {
 		return 0
@@ -504,7 +504,7 @@ func (p *oneShotPMD) RxBurst(out []uint64) int {
 }
 
 // An address the driver returns that this region does not contain must be
-// counted and dropped, never pushed onto a free list.
+// counted, never pushed onto a free list.
 func TestForeignAddressesAreRefused(t *testing.T) {
 	r := newRig(t, 64)
 	q := r.tx(t, poolA, 0, 64, 64)
@@ -517,8 +517,8 @@ func TestForeignAddressesAreRefused(t *testing.T) {
 	if got := q.Complete(1024); got != 0 {
 		t.Errorf("Complete returned %d foreign frames", got)
 	}
-	if q.Stats.Foreign.Load() != 3 {
-		t.Errorf("Foreign = %d, want 3", q.Stats.Foreign.Load())
+	if q.Stats.Foreign.Load() != 1 { // after the first nothing is looked at any more
+		t.Errorf("Foreign = %d, want 1", q.Stats.Foreign.Load())
 	}
 	if q.NumFreeFrames() != before {
 		t.Errorf("a foreign address reached the pool")
@@ -630,7 +630,7 @@ func TestConfigIsChecked(t *testing.T) {
 
 type noReceiver struct{}
 
-func (noReceiver) CopyBurst([]byte, []packetio.Desc, []uint64) (r count.Into) { return r }
+func (noReceiver) CopyBurst([]byte, []packetio.Desc, []uint64, int) (r count.Into) { return r }
 
 func mustRing(t *testing.T, n int) *Ring {
 	t.Helper()

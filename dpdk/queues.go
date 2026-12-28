@@ -178,6 +178,8 @@ func (q *TxQueue) Complete(max int) int {
 // Reclaim hands finished frames to the caller instead, for frames that belong
 // to a receive queue. What SendFunc sent goes back to the free list, and counts
 // towards max. It works until the device is closed, also after Close.
+//
+// A hardware ring that has failed gives back only what was kept before: see Err.
 func (q *TxQueue) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
 	at := q.reclaimAt
 	for i := 0; i < len(q.qs) && max > 0; i++ {
@@ -201,7 +203,8 @@ func (q *TxQueue) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
 // It implements [packetio.OffloadTransmitter]: it returns the accepted prefix,
 // and an error naming the first descriptor whose Offload was refused --
 // metadata that does not describe the packet it came with, or work this device
-// was not opened for, which is [packetio.ErrUnsupported].
+// was not opened for, which is [packetio.ErrUnsupported]. If the queue fails, the count is
+// of all frames that were offered, as with Transmit, and the error is what Err returns.
 func (q *TxQueue) TransmitOffload(descs []packetio.Desc, offs []packetio.Offload) (int, error) {
 	if q.closed.Load() {
 		return 0, packetio.ErrClosed
@@ -317,29 +320,42 @@ func (q *TxQueue) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 // region, or a free that did not fit the returned ring and was lost. The
 // hardware ring it happened on sends nothing more, but others behind the same
 // queue may. Stop using the queue, close the device and open a new one.
+//
+// Nor does that ring give anything back: its driver may still use what it says is free.
+// All frames it has, those of receive queues too, stay counted in NumInFlight until the
+// device is closed.
 func (q *TxQueue) Err() error {
 	if q.closed.Load() {
 		return packetio.ErrClosed
 	}
+	q.overflowed()
 	for _, t := range q.qs {
 		if err := t.Dead(); err != nil {
 			return err
 		}
 	}
-	for _, mp := range q.pools {
+	return nil
+}
+
+// overflowed looks whether the driver's frees did not fit a returned ring, and returns how
+// many did not. The ring that is so has failed. The mempool is asked and not the ring,
+// because another goroutine may be closing the device.
+func (q *TxQueue) overflowed() (drops uint64) {
+	for i, mp := range q.pools {
 		if d := mp.Drops(); d > 0 {
-			return fmt.Errorf("%w: %d frames were lost when the driver's frees did not fit the returned ring",
-				packetio.ErrQueueFailed, d)
+			q.qs[i].Overflowed()
+			drops += d
 		}
 	}
-	return nil
+	return drops
 }
 
 // Stats reports what this queue has done. Safe to call from a monitoring
 // goroutine while the queue's own goroutine drives it.
 func (q *TxQueue) Stats() (packetio.TxStats, error) {
 	var st packetio.TxStats
-	var badDesc, foreign, badOffload, pokes, drops, rejected, held uint64
+	var badDesc, foreign, badOffload, pokes, rejected, held, failed uint64
+	drops := q.overflowed()
 	for _, t := range q.qs {
 		s := &t.Stats
 		st.Packets += s.Packets.Load()
@@ -352,13 +368,11 @@ func (q *TxQueue) Stats() (packetio.TxStats, error) {
 		foreign += s.Foreign.Load()
 		badOffload += s.BadOffload.Load()
 		pokes += s.Pokes.Load()
+		failed += t.Failures()
 		rejected += t.PoolRejected()
 		held += uint64(t.NumHeld())
 	}
-	for _, mp := range q.pools {
-		drops += mp.Drops()
-	}
-	st.Errors = badDesc + foreign + badOffload
+	st.Errors = badDesc + badOffload + failed // a foreign address is why a queue failed
 	st.Backend = map[string]uint64{
 		"in_flight": uint64(q.NumInFlight()),
 		"rings":     uint64(len(q.qs)),
@@ -369,7 +383,7 @@ func (q *TxQueue) Stats() (packetio.TxStats, error) {
 		// Descriptors refused because they did not name bytes inside one
 		// frame's packet area. Never non-zero without a bug above.
 		"bad_desc": badDesc,
-		// Times the driver had to be asked to look at its completions.
+		// Times the driver was asked to look at its completions.
 		"pokes": pokes,
 		// Addresses the driver returned that this region does not contain,
 		// and frees that did not fit the ring. Both must be zero.
@@ -599,28 +613,36 @@ func (q *RxQueue) Err() error {
 	if q.closed.Load() {
 		return packetio.ErrClosed
 	}
-	if err := q.q.Dead(); err != nil {
-		return err
+	q.overflowed()
+	return q.q.Dead()
+}
+
+// overflowed is as for a TxQueue.
+func (q *RxQueue) overflowed() uint64 {
+	drops := q.pool.Drops()
+	if drops > 0 {
+		q.q.Overflowed()
 	}
-	if d := q.pool.Drops(); d > 0 {
-		return fmt.Errorf("%w: %d frames were lost when the driver's frees did not fit the returned ring",
-			packetio.ErrQueueFailed, d)
-	}
-	return nil
+	return drops
 }
 
 // Stats reports what this queue has done. Safe to call from a monitoring
 // goroutine while the queue's own goroutine drives it.
 func (q *RxQueue) Stats() (packetio.RxStats, error) {
+	drops := q.overflowed()
 	s := &q.q.Stats
 	chained, badLen, foreign := s.Chained.Load(), s.BadLen.Load(), s.Foreign.Load()
+	errs := chained + badLen + foreign
+	if foreign == 0 { // or that is the failure
+		errs += q.q.Failures()
+	}
 	return packetio.RxStats{
 		Packets:   s.Packets.Load(),
 		Bytes:     s.Bytes.Load(),
 		Filled:    s.Filled.Load(),
 		Batches:   s.Batches.Load(),
 		PoolEmpty: s.PoolEmpty.Load(),
-		Errors:    chained + badLen + foreign,
+		Errors:    errs,
 		Backend: map[string]uint64{
 			"outstanding": uint64(q.q.NumOutstanding()),
 			// Packets the driver reported as spanning several buffers, which
@@ -640,7 +662,7 @@ func (q *RxQueue) Stats() (packetio.RxStats, error) {
 			// Bulk gets the driver could not satisfy: the supply ran dry, and
 			// packets were dropped for want of a buffer.
 			"supply_empty":  q.pool.Empty(),
-			"mempool_drops": q.pool.Drops(),
+			"mempool_drops": drops,
 			"pool_rejected": q.q.PoolRejected(),
 		},
 	}, nil

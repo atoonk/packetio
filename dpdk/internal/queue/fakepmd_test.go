@@ -211,15 +211,16 @@ func (f *fakePMD) look(va uint64) {
 	}
 }
 
-func (f *fakePMD) Poke(held int) {
+func (f *fakePMD) Poke(held int) bool {
 	f.told = held
 	if f.ring.size > 0 {
 		if f.ring.kind == onRequest {
 			f.drop(f.wire)
 		}
-		return
+		return true
 	}
 	f.completions()
+	return true
 }
 
 // completions hands back everything the driver holds, but only once enough has
@@ -459,6 +460,9 @@ func newRig(t testing.TB, frames int) *rig {
 	return newRigAt(t, frames, func([]byte) uint64 { return testRegionVA })
 }
 
+// ringPlaces is how large a transmit queue's returned ring is.
+var ringPlaces = 1024
+
 // newRigAt is newRig with the region at an address of the caller's choosing.
 func newRigAt(t testing.TB, frames int, at func(region []byte) uint64) *rig {
 	t.Helper()
@@ -495,7 +499,7 @@ func (r *rig) tx(t testing.TB, poolVA uint64, first, n, depth int) *Tx {
 // on what the device took rather than what was asked for.
 func (r *rig) txOffload(t testing.TB, poolVA uint64, first, n, depth int, csum, tso bool) *Tx {
 	t.Helper()
-	ret, err := NewRing(1024)
+	ret, err := NewRing(ringPlaces)
 	if err != nil {
 		t.Fatal(err)
 	}

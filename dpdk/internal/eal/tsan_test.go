@@ -11,8 +11,8 @@ import (
 	"testing"
 )
 
-// TestTheRingsWithThreadSanitizer runs the C side of the two rings in a program of their
-// own, testdata/rings.c. Go's race detector does not see C, and x86 hides what is missing.
+// TestTheRingsWithThreadSanitizer runs the C side of the two rings, and pio_tx_copy on top,
+// in a program of their own, testdata/rings.c. Go's race detector does not see C, and x86 hides what is missing.
 // The same program with acquire or release taken away has to be caught, or it proves nothing.
 func TestTheRingsWithThreadSanitizer(t *testing.T) {
 	cannot := t.Skipf
@@ -48,14 +48,48 @@ func TestTheRingsWithThreadSanitizer(t *testing.T) {
 	good := build("rings")
 	noAcquire := build("acquire", "-U__ATOMIC_ACQUIRE", "-D__ATOMIC_ACQUIRE=__ATOMIC_RELAXED")
 	noRelease := build("release", "-U__ATOMIC_RELEASE", "-D__ATOMIC_RELEASE=__ATOMIC_RELAXED")
-	for _, ring := range []string{"supply", "returned"} {
+	for _, ring := range []string{"supply", "returned", "copy"} {
 		if out, err := run(good, ring); err != nil || !strings.Contains(out, "went through") {
 			t.Errorf("%s: %v\n%s", ring, err, out[:min(len(out), 4000)])
 		}
 		for how, bin := range map[string]string{"acquire": noAcquire, "release": noRelease} {
-			if out, err := run(bin, ring); err == nil || !strings.Contains(out, "data race") {
+			out, err := run(bin, ring)
+			for tries := 0; err == nil && tries < 5; tries++ { // on a busy machine the threads may hardly meet
+				out, err = run(bin, ring)
+			}
+			if err == nil || !strings.Contains(out, "data race") {
 				t.Errorf("%s: nothing was found without %s: %v\n%s", ring, how, err, out[:min(len(out), 1000)])
 			}
 		}
+	}
+}
+
+// TestAddressesWithSanitizer gives C addresses that name nothing. Both compilers know of
+// sums of pointers that the other lets pass, so each that is there gets its turn.
+func TestAddressesWithSanitizer(t *testing.T) {
+	triplet := map[string]string{"amd64": "x86_64", "arm64": "aarch64"}[runtime.GOARCH] + "-linux-gnu"
+	ran := false
+	for _, cc := range []string{"gcc", "clang"} {
+		if _, err := exec.LookPath(cc); err != nil {
+			continue
+		}
+		bin := filepath.Join(t.TempDir(), cc)
+		out, err := exec.Command(cc, "-O1", "-g", "-fsanitize=undefined", "-fno-sanitize-recover=undefined", "-fno-sanitize=alignment",
+			"-I/usr/include/dpdk", "-I/usr/include/"+triplet+"/dpdk", "-o", bin, "testdata/addresses.c",
+			"-lrte_eal", "-lrte_log", "-lrte_ethdev", "-lrte_mempool", "-lrte_mbuf", "-lrte_ring").CombinedOutput()
+		if err != nil {
+			t.Logf("%s: no program with the sanitizer: %v\n%s", cc, err, out)
+			continue
+		}
+		ran = true
+		if out, err := exec.Command(bin).CombinedOutput(); err != nil || !strings.Contains(string(out), "all were refused") {
+			t.Errorf("%s: %v\n%s", cc, err, out)
+		}
+	}
+	if !ran {
+		if os.Getenv("PACKETIO_CONFORM_REQUIRED") != "" {
+			t.Fatal("no compiler has the sanitizer")
+		}
+		t.Skip("no compiler has the sanitizer")
 	}
 }

@@ -96,6 +96,9 @@ type TxQueue interface {
 	// work again" -- and the second one looks exactly like a slow link
 	// forever. A caller that loops on Transmit should ask after a run of
 	// zeroes. Close it and open a new device; nothing revives a failed queue.
+	//
+	// Frames that a failed queue has sent may not come back before the device is
+	// closed, received ones among them, so do not wait for them.
 	Err() error
 
 	// Complete deals with frames whose transmission has finished, and reports
@@ -144,7 +147,8 @@ type TxQueue interface {
 	//
 	// It is not a way to wait for the end. Some drivers keep the last frames
 	// they sent until they are given more or the device is closed, so this may
-	// never reach zero on an idle queue. Give such a wait a time limit.
+	// never reach zero on an idle queue. Give such a wait a time limit. On a queue
+	// that has failed it may never reach zero at all.
 	NumInFlight() int
 
 	// NumFreeSlots is how many frames Transmit can offer to the NIC or its

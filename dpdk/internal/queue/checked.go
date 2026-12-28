@@ -22,22 +22,32 @@ func (t *Tx) lentFrame(va uint64) (int, bool) {
 }
 
 // lend notes what the driver took.
-func (t *Tx) lend(mbufs []uint64) {
+func (t *Tx) lend(mbufs []uint64) { t.setLent(mbufs, true) }
+
+// setLent notes that the driver has mbufs, or not any more.
+func (t *Tx) setLent(mbufs []uint64, lent bool) {
 	if !pool.Checked() {
 		return
 	}
-	if t.lent == nil {
-		t.lent = make([]bool, int(t.regionLen)/t.l.Stride)
-	}
 	for _, va := range mbufs {
 		if i, ok := t.lentFrame(va); ok {
-			t.lent[i] = true
+			t.lent[i] = lent
 		}
 	}
 }
 
+// setFrontLent is setLent for the first n mbufs in the returned ring. It is for before they
+// are taken out: afterwards the driver may write others there.
+func (t *Tx) setFrontLent(n int, lent bool) {
+	if pool.Checked() {
+		a, b := t.cfg.Returned.front(n)
+		t.setLent(a, lent)
+		t.setLent(b, lent)
+	}
+}
+
 // allLent ends the queue unless the n mbufs that wait in the returned ring are different
-// ones and the driver had them, whichever queue they belong to. What frames refuses in any
+// ones and the driver had them, whichever queue they belong to. What collect refuses in any
 // case, and has a better error for, is left to it.
 func (t *Tx) allLent(n int) bool {
 	if !pool.Checked() || n == 0 {
@@ -64,13 +74,13 @@ func (t *Tx) allLent(n int) bool {
 	return true
 }
 
-// tookBack notes the last n mbufs that were taken out of the returned ring.
-func (t *Tx) tookBack(n int) {
-	if pool.Checked() {
-		for ; n > 0; n-- {
-			if i, ok := t.lentFrame(t.cfg.Returned.taken(n)); ok {
-				t.lent[i] = false
-			}
-		}
+// gone is how many frames of a batch are not the caller's any more: the sent ones, which
+// have been counted, or all n if the driver has freed any that it refused. Only the checked
+// build looks for that.
+func (t *Tx) gone(sent, n int) int {
+	if !pool.Checked() || sent == n || t.allLent(t.cfg.Returned.Len()) {
+		return sent
 	}
+	t.Stats.InFlight.Add(int64(n - sent))
+	return n
 }

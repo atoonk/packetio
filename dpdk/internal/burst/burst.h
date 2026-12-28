@@ -28,6 +28,14 @@ struct pio_frames {
 	uint32_t buf_len;    /* which may stop short of the next frame */
 };
 
+/* Where a ring begins and ends, and how many addresses did not fit. count.Index is the
+ * same, and says who writes what. */
+struct pio_index {
+	uint32_t head;
+	uint32_t tail;
+	uint32_t lost;
+};
+
 /* pio_tx is one hardware transmit queue, and what the last pio_tx_send did. */
 struct pio_tx {
 	struct pio_frames f;
@@ -41,11 +49,10 @@ struct pio_tx {
 	uint64_t bytes;      /* in the packets it took */
 
 	/* The ring the driver frees into, as the addresses of its array and its
-	 * indices, or zero; and for pio_tx_copy the mbufs of the queue's own frames, of which the
+	 * pio_index, or zero; and for pio_tx_copy the mbufs of the queue's own frames, of which the
 	 * first is at own and the last less than own_len behind it. */
 	uint64_t returned;
-	uint64_t head;
-	uint64_t tail;
+	uint64_t index;
 	uint64_t own;
 	uint64_t own_len;
 	uint32_t mask;
@@ -54,12 +61,13 @@ struct pio_tx {
 };
 
 /* What is in fault after the next three. The driver has not taken the first packets, has
- * freed the first one that it did not take, or says that it took more than it was offered:
- * sent is then without the call in which it did. They have counted nothing of the batch,
+ * freed the first one that it did not take, says that it took more than it was offered
+ * (sent is then without the call in which it did), or has freed more than it had. They have counted nothing of the batch,
  * and none of its frames may be used again. count.Fault has the same numbers. */
 #define PIO_TX_MIXED    1
 #define PIO_TX_FREED    2
 #define PIO_TX_TOO_MANY 3
+#define PIO_TX_EXCESS   4
 
 /* pio_tx_send checks each descriptor, writes its mbuf, and offers all of them to
  * the driver in one burst. It stops at the first descriptor that does not name
@@ -127,8 +135,8 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
 struct pio_rx_into {
 	struct pio_frames f;
 	uint64_t supply;     /* the ring the driver takes buffers from: the address */
-	uint64_t head;       /* of its array and of its indices */
-	uint64_t tail;
+	uint64_t index;      /* of its array and of its pio_index */
+	uint64_t returned;   /* the pio_index of the ring it frees into */
 	uint32_t mask;
 	uint16_t port;
 	uint16_t queue;
@@ -138,18 +146,24 @@ struct pio_rx_into {
 	uint32_t seen;       /* how many of them were dealt with; the rest is for Go */
 	uint32_t n;          /* packets copied */
 	uint32_t too_long;   /* packets dropped */
-	uint32_t lost;       /* buffers the supply had no room for */
-	uint32_t too_many;   /* the driver says it gave more than it was asked for */
+	uint32_t excess;     /* the driver gave more buffers than it had; nothing else was done */
+	uint32_t too_many;   /* it says it gave more than it was asked for; the same */
 	uint64_t bytes;      /* in the packets, dropped ones too */
 };
 
 /* pio_rx_copy receives into the caller's memory: it checks all entries, takes up
  * to max packets, at most one for each, copies them, and puts their buffers back
  * at the end of the supply. It stops at the first packet that is anything but a
- * good one in a buffer of this queue's own, and touches none from there on. mbufs
- * is scratch for max addresses. No pointer is kept. */
+ * good one in a buffer of this queue's own. Then it puts none back: seen says how many it
+ * has copied, and the caller deals with all buffers. mbufs is scratch for max addresses.
+ * No pointer is kept.
+ *
+ * out is how many buffers are with the driver, in the supply or in the returned ring. If
+ * the driver gave more than it can have had of those, nothing is copied or put back: one of
+ * them is somebody else's, and it is not known which. */
 void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
-		 struct pio_desc *into, uint64_t entries, uint32_t max, uint64_t *mbufs);
+		 struct pio_desc *into, uint64_t entries, uint32_t max, uint32_t out,
+		 uint64_t *mbufs);
 
 /* The start of the frame that off is in, as pool.Spacing works it out. With a
  * reciprocal of zero it is a mask. */

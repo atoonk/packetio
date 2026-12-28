@@ -37,9 +37,13 @@ const (
 	_ = -uint(unsafe.Offsetof(count.Tx{}.Batches) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.batches))
 	_ = -uint(unsafe.Offsetof(count.Tx{}.Completed) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.completed))
 	_ = -uint(unsafe.Offsetof(count.Tx{}.InFlight) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.in_flight))
+	_ = -uint(unsafe.Sizeof(count.Index{}) ^ C.sizeof_struct_pio_index)
+	_ = -uint(unsafe.Offsetof(count.Index{}.Tail) ^ unsafe.Offsetof(C.struct_pio_index{}.tail))
+	_ = -uint(unsafe.Offsetof(count.Index{}.Lost) ^ unsafe.Offsetof(C.struct_pio_index{}.lost))
 	_ = -uint(count.Mixed ^ C.PIO_TX_MIXED)
 	_ = -uint(count.Freed ^ C.PIO_TX_FREED)
 	_ = -uint(count.TooMany ^ C.PIO_TX_TOO_MANY)
+	_ = -uint(count.Excess ^ C.PIO_TX_EXCESS)
 	_ = -uint(packetio.OptContinued ^ C.PIO_OPT_CONTINUED)
 	_ = -uint(packetio.OptChecksumOK ^ C.PIO_OPT_CHECKSUM_OK)
 	_ = -uint(packetio.OptL3ChecksumOK ^ C.PIO_OPT_L3_CHECKSUM_OK)
@@ -118,10 +122,9 @@ func (t *Tx) Most(n int) { t.c.most = C.uint32_t(n) }
 // Reuse tells the queue where the driver frees into, and CopyFrames which mbufs are the queue's
 // own: size bytes from first on, as far apart as the frames. The caller keeps the ring for
 // as long as this is used.
-func (t *Tx) Reuse(returned []uint64, head, tail *uint32, first uint64, size int) {
+func (t *Tx) Reuse(returned []uint64, at *count.Index, first uint64, size int) {
 	t.c.returned = C.uint64_t(uintptr(unsafe.Pointer(&returned[0])))
-	t.c.head = C.uint64_t(uintptr(unsafe.Pointer(head)))
-	t.c.tail = C.uint64_t(uintptr(unsafe.Pointer(tail)))
+	t.c.index = C.uint64_t(uintptr(unsafe.Pointer(at)))
 	t.c.mask = C.uint32_t(len(returned) - 1)
 	t.c.own, t.c.own_len = C.uint64_t(first), C.uint64_t(size)
 }
@@ -184,21 +187,21 @@ type RxInto struct {
 
 // NewRxInto describes a hardware queue whose own frames, and nothing else, are in
 // the size bytes at region, laid out as l. The driver takes its buffers from the
-// ring made of supply, head and tail, which the caller keeps for as long as this is
-// used.
-func NewRxInto(port, index uint16, region uint64, size int, l mbuf.Layout, supply []uint64, head, tail *uint32) *RxInto {
+// ring made of supply and at, and frees those it does not use into the ring that returned
+// is of. The caller keeps all three for as long as this is used.
+func NewRxInto(port, index uint16, region uint64, size int, l mbuf.Layout, supply []uint64, at, returned *count.Index) *RxInto {
 	return &RxInto{c: C.struct_pio_rx_into{
-		f:      framesOf(region, size, l),
-		supply: C.uint64_t(uintptr(unsafe.Pointer(&supply[0]))),
-		head:   C.uint64_t(uintptr(unsafe.Pointer(head))),
-		tail:   C.uint64_t(uintptr(unsafe.Pointer(tail))),
-		mask:   C.uint32_t(len(supply) - 1),
-		port:   C.uint16_t(port), queue: C.uint16_t(index),
+		f:        framesOf(region, size, l),
+		supply:   C.uint64_t(uintptr(unsafe.Pointer(&supply[0]))),
+		index:    C.uint64_t(uintptr(unsafe.Pointer(at))),
+		returned: C.uint64_t(uintptr(unsafe.Pointer(returned))),
+		mask:     C.uint32_t(len(supply) - 1),
+		port:     C.uint16_t(port), queue: C.uint16_t(index),
 	}}
 }
 
 // CopyBurst implements queue.IntoReceiver.
-func (r *RxInto) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64) count.Into {
+func (r *RxInto) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64, out int) count.Into {
 	if len(into) == 0 || len(scratch) == 0 {
 		return count.Into{}
 	}
@@ -207,9 +210,9 @@ func (r *RxInto) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64) c
 	}
 	C.pio_rx_copy(&r.c, (*C.uint8_t)(unsafe.Pointer(&mem[0])), C.uint64_t(len(mem)),
 		(*C.struct_pio_desc)(unsafe.Pointer(&into[0])), C.uint64_t(len(into)),
-		C.uint32_t(min(len(into), len(scratch))), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
+		C.uint32_t(min(len(into), len(scratch))), C.uint32_t(max(out, 0)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
 	return count.Into{Bad: r.c.bad != 0, Got: int(r.c.got), Seen: int(r.c.seen), N: int(r.c.n),
-		TooLong: int(r.c.too_long), Lost: int(r.c.lost), TooMany: r.c.too_many != 0, Bytes: uint64(r.c.bytes)}
+		TooLong: int(r.c.too_long), Excess: r.c.excess != 0, TooMany: r.c.too_many != 0, Bytes: uint64(r.c.bytes)}
 }
 
 // FrameOfDiffers is the first of so many frames, stride apart, whose start the C

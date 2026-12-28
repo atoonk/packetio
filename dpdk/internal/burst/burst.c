@@ -37,6 +37,22 @@ static inline uint32_t pio_tx_offer(struct pio_tx *t, uint64_t *mbufs, uint32_t 
 	return sent;
 }
 
+static inline struct pio_index *pio_at(uint64_t index)
+{
+	return (struct pio_index *)(uintptr_t)index;
+}
+
+/* Whether the driver has freed something that did not fit. Read it after the tail. */
+static inline int pio_overflowed(const struct pio_index *at)
+{
+	return __atomic_load_n(&at->lost, __ATOMIC_RELAXED) != 0;
+}
+
+static inline uint32_t pio_tx_tail(const struct pio_tx *t)
+{
+	return t->returned ? __atomic_load_n(&pio_at(t->index)->tail, __ATOMIC_ACQUIRE) : 0;
+}
+
 /* When a driver takes only some packets, the callers go on with those after the count it
  * returned: they have the frames again. It has to mean the first ones by that, and to
  * leave the others alone. Two drivers do not.
@@ -49,12 +65,8 @@ static inline uint32_t pio_tx_offer(struct pio_tx *t, uint64_t *mbufs, uint32_t 
  *
  * Opening a device keeps both from happening. If one does all the same, it is not known
  * whose the frames are, so the queue ends: PIO_TX_MIXED and PIO_TX_FREED. The same goes
- * for a driver that says it took more than it was offered: PIO_TX_TOO_MANY. Go counts
- * such a batch, because it takes a closer look: see broken in queue.go. */
-static inline uint32_t pio_tx_tail(const struct pio_tx *t)
-{
-	return t->returned ? __atomic_load_n((uint32_t *)(uintptr_t)t->tail, __ATOMIC_ACQUIRE) : 0;
-}
+ * for a driver that says it took more than it was offered, PIO_TX_TOO_MANY, or that has
+ * freed more than it had, PIO_TX_EXCESS. Go counts such a batch: see broken in queue.go. */
 
 /* Whether the driver has freed mbuf since the returned ring's tail was at before. */
 static int pio_tx_freed(const struct pio_tx *t, uint64_t mbuf, uint32_t before)
@@ -66,6 +78,16 @@ static int pio_tx_freed(const struct pio_tx *t, uint64_t mbuf, uint32_t before)
 		if (buf[(i - 1) & t->mask] == mbuf)
 			return 1;
 	return 0;
+}
+
+/* Whether more mbufs wait in the returned ring than can, or did not even fit: out were with
+ * the driver or in there before the burst, without those taken out of it since, and it took
+ * sent. */
+static inline int pio_tx_excess(const struct pio_tx *t, uint32_t out, uint32_t sent)
+{
+	const struct pio_index *at = pio_at(t->index);
+
+	return t->returned && (pio_tx_tail(t) - at->head > out + sent || pio_overflowed(at));
 }
 
 /* How far ahead mbufs are fetched. They were last written when the driver
@@ -103,11 +125,12 @@ void pio_tx_send(struct pio_tx *t, const struct pio_desc *descs, uint32_t n,
 		if (i + PIO_TX_AHEAD < n) {
 			/* A hint, so it does not matter that this descriptor
 			 * has not been checked yet. */
-			const char *next = (const char *)(uintptr_t)
-				(mbuf0 + pio_frame_of(descs[i + PIO_TX_AHEAD].addr, stride, inv));
+			uint64_t next = mbuf0 +
+				pio_frame_of(descs[i + PIO_TX_AHEAD].addr, stride, inv);
 
-			__builtin_prefetch(next, 1);
-			__builtin_prefetch(next + offsetof(struct rte_mbuf, next), 1);
+			__builtin_prefetch((const void *)(uintptr_t)next, 1);
+			__builtin_prefetch((const void *)(uintptr_t)
+					   (next + offsetof(struct rte_mbuf, next)), 1);
 		}
 
 		/* The check queue.go's descOK makes, and in the same way: it
@@ -163,6 +186,12 @@ static inline void pio_count(uint64_t *p, uint64_t n)
 	__atomic_store_n(p, __atomic_load_n(p, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
 }
 
+/* How many mbufs the driver has or has freed, as far as they are counted. */
+static inline uint32_t pio_out(const struct pio_tx_count *c)
+{
+	return (uint32_t)__atomic_load_n(&c->in_flight, __ATOMIC_RELAXED);
+}
+
 uint32_t pio_tx_frames(struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
 		       uint64_t *mbufs, uint32_t n, struct pio_tx_count *c)
 {
@@ -201,6 +230,8 @@ uint32_t pio_tx_frames(struct pio_tx *t, const uint64_t *frames, const uint32_t 
 		if (likely(!t->fault)) {
 			if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
 				t->fault = PIO_TX_FREED;
+			else if (unlikely(pio_tx_excess(t, pio_out(c), sent)))
+				t->fault = PIO_TX_EXCESS;
 			for (i = sent; i < n; i++)
 				if (unlikely(mbufs[i] != mbuf0 + frames[i]))
 					t->fault = PIO_TX_MIXED;
@@ -323,21 +354,48 @@ static inline void pio_copy(uint8_t *to, const uint8_t *from, uint32_t len)
 	memcpy(to, from, len);
 }
 
-/* Puts buffers at the end of the supply and returns how many had no room. The
+/* How many buffers the driver can have, of out that it, the supply and the returned ring
+ * have between them, and no more than the supply has room for. The returned ring is read
+ * first: a buffer that moves on meanwhile is then missing from both, and the number too
+ * large and never too small. After an overflow nothing is certain, and it is zero. Rx.enough
+ * in queue.go is the same. */
+static inline uint32_t pio_rx_budget(const struct pio_rx_into *r, uint32_t out)
+{
+	const struct pio_index *ret = pio_at(r->returned), *sup = pio_at(r->index);
+	const uint32_t back = __atomic_load_n(&ret->tail, __ATOMIC_ACQUIRE) - ret->head;
+	const int overflowed = pio_overflowed(ret);
+	const uint32_t used = sup->tail - __atomic_load_n(&sup->head, __ATOMIC_ACQUIRE);
+	const uint32_t most = RTE_MIN(r->mask + 1, out > back ? out - back : 0);
+
+	return !overflowed && most > used ? most - used : 0;
+}
+
+/* Puts n buffers at the end of the supply, which has room for them: see pio_rx_budget. The
  * driver may take from the other end on another thread, as virtio-user does when
  * it reconnects, so the addresses have to be there before the index says so. */
-static inline uint32_t pio_supply_put(struct pio_rx_into *r, const uint64_t *mbufs, uint32_t n)
+static inline void pio_supply_put(struct pio_rx_into *r, const uint64_t *mbufs, uint32_t n)
 {
 	uint64_t *buf = (uint64_t *)(uintptr_t)r->supply;
-	uint32_t *tail = (uint32_t *)(uintptr_t)r->tail;
-	const uint32_t size = r->mask + 1, end = *tail, at = end & r->mask;
-	const uint32_t used = end - __atomic_load_n((uint32_t *)(uintptr_t)r->head, __ATOMIC_ACQUIRE);
-	const uint32_t k = RTE_MIN(n, size - used), first = RTE_MIN(k, size - at);
+	uint32_t *tail = &pio_at(r->index)->tail;
+	const uint32_t end = *tail, at = end & r->mask, first = RTE_MIN(n, r->mask + 1 - at);
 
 	memcpy(buf + at, mbufs, first * sizeof(*buf));
-	memcpy(buf, mbufs + first, (k - first) * sizeof(*buf));
-	__atomic_store_n(tail, end + k, __ATOMIC_RELEASE);
-	return n - k;
+	memcpy(buf, mbufs + first, (n - first) * sizeof(*buf));
+	__atomic_store_n(tail, end + n, __ATOMIC_RELEASE);
+}
+
+/* How many of n mbufs are those of the queue's own frames. */
+static uint32_t pio_rx_own(const struct pio_rx_into *r, const uint64_t *mbufs, uint32_t n)
+{
+	uint32_t i, own = 0;
+
+	for (i = 0; i < n; i++) {
+		uint64_t off = mbufs[i] - r->f.region;
+
+		own += off < r->f.region_len &&
+		       off == pio_frame_of(off, r->f.stride, r->f.inv) + r->f.mbuf_off;
+	}
+	return own;
 }
 
 /* Whether any entry has no room or is not inside size bytes of memory. The differences
@@ -408,13 +466,13 @@ static inline uint32_t pio_copy_out(const struct pio_tx *t, const uint8_t *mem, 
 static inline int pio_returned_take(const struct pio_tx *t, uint64_t *mbufs, uint32_t n)
 {
 	const uint64_t *buf = (const uint64_t *)(uintptr_t)t->returned;
-	uint32_t *head = (uint32_t *)(uintptr_t)t->head;
+	uint32_t *head = &pio_at(t->index)->head;
 	const uint32_t start = *head, at = start & t->mask, first = RTE_MIN(n, t->mask + 1 - at);
 	const uint64_t own = t->own, own_len = t->own_len, stride = t->f.stride, inv = t->f.inv;
 	uint64_t bad = 0;
 	uint32_t i;
 
-	if (__atomic_load_n((uint32_t *)(uintptr_t)t->tail, __ATOMIC_ACQUIRE) - start < n)
+	if (pio_tx_tail(t) - start < n || unlikely(pio_overflowed(pio_at(t->index))))
 		return 0;
 	memcpy(mbufs, buf + at, first * sizeof(*buf));
 	memcpy(mbufs + first, buf, (n - first) * sizeof(*buf));
@@ -436,9 +494,10 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 {
 	const uint64_t mbuf0 = t->f.region + t->f.mbuf_off;
 	const uint64_t *ring = (const uint64_t *)(uintptr_t)t->returned;
-	const uint32_t start = reuse > 0 ? *(uint32_t *)(uintptr_t)t->head : 0;
+	const uint32_t start = reuse > 0 ? pio_at(t->index)->head : 0;
 	uint64_t bytes = 0;
 	uint32_t i, k, before, sent = 0;
+	int excess;
 
 	t->fault = 0;
 	if (reuse > 0 && !pio_returned_take(t, mbufs, reuse)) {
@@ -456,11 +515,15 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 		sent = pio_tx_offer(t, mbufs, i);
 	if (sent < i) {
 		if (likely(!t->fault)) {
+			excess = pio_tx_excess(t, pio_out(c) - reuse, sent);
 			if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
 				t->fault = PIO_TX_FREED;
-			/* What was taken from the ring is still there: from start on it has had
-			 * room for all that is out, and for the packets that this burst took. */
-			for (k = sent; k < i; k++)
+			else if (unlikely(excess))
+				t->fault = PIO_TX_EXCESS;
+			/* What was taken from the ring is still there, unless the driver has
+			 * freed too many: from start on it has had room for all that is out,
+			 * and for the packets that this burst took. */
+			for (k = sent; k < i && likely(!excess); k++)
 				if (unlikely(mbufs[k] != (k < reuse ? ring[(start + k) & t->mask] :
 							  mbuf0 + frames[k - reuse])))
 					t->fault = PIO_TX_MIXED;
@@ -480,16 +543,17 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 }
 
 void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
-		 struct pio_desc *into, uint64_t entries, uint32_t max, uint64_t *mbufs)
+		 struct pio_desc *into, uint64_t entries, uint32_t max, uint32_t out,
+		 uint64_t *mbufs)
 {
 	const uint64_t stride = r->f.stride, inv = r->f.inv;
 	const uint64_t region = r->f.region, region_len = r->f.region_len;
 	const uint64_t mbuf_off = r->f.mbuf_off, buf_len = r->f.buf_len;
 	struct pio_desc *d = into;
-	uint32_t got = 0, too_long = 0, i;
+	uint32_t got = 0, too_long = 0, budget, i;
 	uint64_t bytes = 0;
 
-	r->bad = r->got = r->seen = r->n = r->too_long = r->lost = r->too_many = 0;
+	r->bad = r->got = r->seen = r->n = r->too_long = r->excess = r->too_many = 0;
 	r->bytes = 0;
 	if (unlikely(pio_entries_bad(into, entries, mem_len))) {
 		r->bad = 1;
@@ -504,14 +568,23 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 		k = rte_eth_rx_burst(r->port, r->queue, (struct rte_mbuf **)mbufs + got, want);
 		if (unlikely(k > want)) {
 			r->too_many = 1;
-			break;
+			return;
 		}
 		for (i = 0; i < k; i++)
-			__builtin_prefetch((const char *)(uintptr_t)mbufs[got + i] +
-					   sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM);
+			__builtin_prefetch((const void *)(uintptr_t)(mbufs[got + i] +
+					   sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM));
 		got += k;
 		if (k < want)
 			break;
+	}
+	/* Before anything is made of it: with one buffer too many, one is somebody else's, and
+	 * it could be any of them. For what is no buffer at all Go has a better error. */
+	if (got > 0) {
+		budget = pio_rx_budget(r, out);
+		if (unlikely(got > budget && pio_rx_own(r, mbufs, got) > budget)) {
+			r->excess = 1;
+			return;
+		}
 	}
 	for (i = 0; i < got; i++) {
 		const struct rte_mbuf *m = (const struct rte_mbuf *)(uintptr_t)mbufs[i];
@@ -540,8 +613,8 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 		d->options = pio_checksums(flags);
 		d++;
 	}
-	if (i > 0)
-		r->lost = pio_supply_put(r, mbufs, i);
+	if (likely(i == got) && got > 0)
+		pio_supply_put(r, mbufs, got);
 	r->got = got;
 	r->seen = i;
 	r->n = d - into;

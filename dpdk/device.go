@@ -446,8 +446,8 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 		tx := burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
 			len(d.region.Bytes), d.layout, s.pool.VA)
 		tx.Most(pmd.TxMost)
-		returned, head, tail := s.pool.Returned.Raw()
-		tx.Reuse(returned, head, tail, d.region.VA+uint64(d.layout.MbufOffset(s.first*d.layout.Stride)),
+		returned, at := s.pool.Returned.Raw()
+		tx.Reuse(returned, at, d.region.VA+uint64(d.layout.MbufOffset(s.first*d.layout.Stride)),
 			s.frames*d.layout.Stride)
 		q, err := queue.NewTx(queue.Config{
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
@@ -477,7 +477,8 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 	}
 	pmd := eal.Queue{Port: d.port, Index: uint16(index)} // see newTxQueue
 	own := s.first * d.layout.Stride
-	supply, head, tail := s.pool.Supply.Raw()
+	supply, at := s.pool.Supply.Raw()
+	_, returned := s.pool.Returned.Raw()
 	q, err := queue.NewRx(queue.Config{
 		Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 		PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.rxDepth,
@@ -487,7 +488,7 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 		Receiver: burst.NewRx(uint16(pmd.Port), pmd.Index, d.region.VA,
 			own, s.frames*d.layout.Stride, d.layout),
 		Into: burst.NewRxInto(uint16(pmd.Port), pmd.Index, d.region.VA+uint64(own),
-			s.frames*d.layout.Stride, d.layout, supply, head, tail),
+			s.frames*d.layout.Stride, d.layout, supply, at, returned),
 	})
 	if err != nil {
 		return nil, err

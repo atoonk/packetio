@@ -70,9 +70,9 @@ type fakeSender struct {
 }
 
 func (s *fakeSender) reuse(first, frames int) {
-	buf, head, tail := s.returned.Raw()
+	buf, at := s.returned.Raw()
 	l := s.pmd.l
-	s.c.Reuse(buf, head, tail, s.pmd.regionVA+uint64(l.MbufOffset(first*l.Stride)), frames*l.Stride)
+	s.c.Reuse(buf, at, s.pmd.regionVA+uint64(l.MbufOffset(first*l.Stride)), frames*l.Stride)
 }
 
 // Batches C was given, so that a test can tell that it was.
@@ -612,12 +612,11 @@ func TestFrameOfInC(t *testing.T) {
 func TestReceiveIntoWithAFullSupply(t *testing.T) {
 	r := newRigC(t, 12)
 	supply := make([]uint64, 8)
-	head := uint32(1<<32 - 3)
-	tail := head + 5
+	at := count.Index{Head: 1<<32 - 3, Tail: 2}
 	for i := range supply {
 		supply[i] = uint64(i) // 5, 6, 7, 0 and 1 are in use
 	}
-	rx := burst.NewRxInto(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, supply, &head, &tail)
+	rx := burst.NewRxInto(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, supply, &at, new(count.Index))
 	vas := make([]uint64, 6)
 	for i := range vas {
 		m := r.l.MbufOffset(i * r.l.Stride)
@@ -628,17 +627,24 @@ func TestReceiveIntoWithAFullSupply(t *testing.T) {
 	for i := range into {
 		into[i] = packetio.Desc{Addr: uint64(i * 100), Len: 100}
 	}
-	fakeport.Give(vas)
-	got := rx.CopyBurst(mem, into, make([]uint64, 6))
-	if want := (count.Into{Got: 6, Seen: 6, N: 6, Lost: 3, Bytes: 360}); got != want {
+	was := slices.Clone(supply)
+	fakeport.Give(vas[:4])
+	if got := rx.CopyBurst(mem, into, make([]uint64, 6), 12); got != (count.Into{Excess: true}) {
+		t.Errorf("one more than there is room for: %+v", got)
+	}
+	if !slices.Equal(supply, was) || at != (count.Index{Head: 1<<32 - 3, Tail: 2}) {
+		t.Errorf("the supply is %#x, %+v", supply, at)
+	}
+	fakeport.Give(vas[:3])
+	if got, want := rx.CopyBurst(mem, into, make([]uint64, 6), 12), (count.Into{Got: 3, Seen: 3, N: 3, Bytes: 180}); got != want {
 		t.Errorf("%+v, want %+v", got, want)
 	}
-	if want := []uint64{0, 1, vas[0], vas[1], vas[2], 5, 6, 7}; !slices.Equal(supply, want) || tail-head != 8 {
-		t.Errorf("the supply is %#x with %d in it, want %#x", supply, tail-head, want)
+	if want := []uint64{0, 1, vas[0], vas[1], vas[2], 5, 6, 7}; !slices.Equal(supply, want) || at.Tail != 5 {
+		t.Errorf("the supply is %#x, %+v, want %#x", supply, at, want)
 	}
 	fakeport.Lie(true)
 	defer fakeport.Lie(false)
-	if got := rx.CopyBurst(mem, into, make([]uint64, 6)); got != (count.Into{TooMany: true}) {
+	if got := rx.CopyBurst(mem, into, make([]uint64, 6), 12); got != (count.Into{TooMany: true}) {
 		t.Errorf("a driver that lies: %+v", got)
 	}
 }
@@ -682,4 +688,75 @@ func TestWhatIsKnownAfterAFault(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The supply has more places than the queue has buffers. More than are out cannot go into
+// it all the same, whatever room there is.
+func TestReceiveIntoKeepsToWhatIsOut(t *testing.T) {
+	for _, more := range []int{0, 1, 4} {
+		r := newRigC(t, 24)
+		q := r.rxSupply(t, poolA, 0, 24, 32, 32)
+		buf, at := q.cfg.Supply.Raw()
+		_, returned := q.cfg.Returned.Raw()
+		q.cfg.Into = burst.NewRxInto(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, buf, at, returned)
+		q.Fill(12) // and 12 stay free, as if the caller had them
+		r.pmd.bulk = 1
+		var vas []uint64
+		for range 4 {
+			va, _ := r.pmd.take()
+			vas = append(vas, va)
+		}
+		for i := range more {
+			vas = append(vas, r.regionVA+uint64(r.l.MbufOffset(int(q.pool.Top(12)[i]))))
+		}
+		for _, va := range vas {
+			mbuf.PrepareTx(r.region, int(va-r.regionVA), poolA, mbuf.Headroom, 60)
+		}
+		mem, into := make([]byte, 64*16), make([]packetio.Desc, 16)
+		for i := range into {
+			into[i] = packetio.Desc{Addr: uint64(64 * i), Len: 64}
+		}
+		fakeport.Give(vas)
+		held := q.pool.Pop(12, nil) // so that ReceiveInto does not post them
+		n, _, err := q.ReceiveInto(mem, into)
+		want, left := len(vas), 12
+		if more > 0 { // the first of them may be the caller's
+			want, left = 0, 8
+		}
+		if n != want || (err != nil) != (more > 0) || q.cfg.Supply.Len() != left || q.NumOutstanding() != 12 || len(held) != 12 {
+			t.Errorf("%d more: %d packets, %v, %d in the supply, %d out", more, n, err, q.cfg.Supply.Len(), q.NumOutstanding())
+		}
+	}
+}
+
+// lateLoss is a driver whose frees do not fit after TransmitFrom has looked at the ring, and
+// before C takes frames out of it.
+type lateLoss struct {
+	Copier
+	returned *Ring
+}
+
+func (l lateLoss) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, c *count.Tx) (valid, sent int, fault count.Fault, ok bool) {
+	lose(l.returned)
+	return l.Copier.CopyFrames(mem, from, reuse, frames, scratch, c)
+}
+
+func TestOverflowJustBeforeCTakesFrames(t *testing.T) {
+	r := newRigC(t, 64)
+	q := r.tx(t, poolA, 0, 64, 32)
+	var has []uint64
+	r.pmd.adverse = func(m []uint64) int { has = append(has, m...); return len(m) }
+	if n, err := q.TransmitFrom(make([]byte, 60), some(8)); n != 8 || err != nil {
+		t.Fatal(n, err)
+	}
+	for _, va := range has {
+		r.pmd.free(va)
+	}
+	r.pmd.adverse = func([]uint64) int { t.Error("the driver was called"); return 0 }
+	q.cfg.Copier = lateLoss{q.cfg.Copier, q.cfg.Returned}
+	n, err := q.TransmitFrom(make([]byte, 60), some(4)) // the other four go home before
+	if n != 0 || !errors.Is(err, errOverflow) || q.cfg.Returned.Len() != 4 || q.NumInFlight() != 4 {
+		t.Errorf("%d, %v, %d in the ring and %d in flight", n, err, q.cfg.Returned.Len(), q.NumInFlight())
+	}
+	census(t, r, q, nil, nil)
 }
