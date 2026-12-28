@@ -69,6 +69,11 @@ were offered, because none of the frames may be used again. If not, they return 
 frames are still the caller's. The statistics count only the packets known to be sent, and the
 failure in `Errors`.
 
+These checks have a price for programs that use neither of the new calls as well. With
+DPDK's null driver and 64 packets a batch, `SendFunc` needs 221 instructions a packet
+instead of 218, `Alloc`, `Transmit` and `Complete` together 278 instead of 274, and
+receiving 185 instead of 177. With 8 packets a batch it is about 6% more.
+
 **dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
 use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, and
 `NumFreeSlots` and `NumFreeFillSlots` are zero. So frames of receive queues can be stuck

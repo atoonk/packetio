@@ -519,7 +519,10 @@ func NewTx(cfg Config) (*Tx, error) {
 // It never returns more than there is room for in the ring. The driver may still
 // take fewer, and the rest is then the caller's.
 func (t *Tx) Alloc(n int) []packetio.Desc {
-	return t.alloc(n, t.NumFreeSlots(), (*pool.Frames).Pop, &t.descs)
+	if t.closed.Load() {
+		return nil
+	}
+	return t.alloc(n, t.freeSlots(0), (*pool.Frames).Pop, &t.descs)
 }
 
 // AllocOwn is Alloc for a batch whose descriptors the caller never sees. Those
@@ -586,12 +589,20 @@ func (t *Tx) transmitShared(descs []packetio.Desc, offs []packetio.Offload) (gon
 	//
 	// The same goes for a frame of another queue that comes back while this one has only sent
 	// its own: after this batch it might be one that was sent.
-	if n := t.NumCompleted(); !t.shared && n > 0 {
-		t.waitingOwn(n)
+	if t.closed.Load() {
+		return 0, packetio.ErrClosed
+	}
+	n := t.cfg.Returned.Len()
+	if more := n > int(t.Stats.InFlight.Load()); (more || !t.shared && n > 0) && !t.failed() {
+		if more {
+			t.fail(errFreedMore)
+		} else {
+			t.waitingOwn(n)
+		}
 	}
 	was := t.shared
 	t.shared = true
-	_, gone, err = t.transmit(descs, offs, t.NumFreeSlots())
+	_, gone, err = t.transmit(descs, offs, t.freeSlots(0))
 	t.shared = was || gone > 0
 	return gone, err
 }
@@ -697,8 +708,8 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 	// A dead queue takes nothing more. Handing the driver frames after an
 	// ownership violation would only grow the set of frames nobody can
 	// account for, and the caller was promised a failed queue stays failed.
-	if err := t.state(); err != nil {
-		return 0, 0, err
+	if t.closed.Load() || t.failed() {
+		return 0, 0, t.Dead()
 	}
 	if len(descs) == 0 {
 		return 0, 0, nil
@@ -1140,11 +1151,11 @@ func (t *Tx) Reclaim(max int, out []packetio.Desc) ([]packetio.Desc, int) {
 // What waits is counted also when max is zero. The driver may have freed something although
 // nothing is out.
 func (t *Tx) ready(max int) int {
-	if t.closed.Load() || t.dead.Load() != nil {
+	if t.closed.Load() {
 		return 0
 	}
 	n := t.cfg.Returned.Len()
-	if n == 0 && max > 0 && t.Stats.InFlight.Load() > 0 {
+	if n == 0 && max > 0 && t.Stats.InFlight.Load() > 0 && t.dead.Load() == nil {
 		if t.cfg.PMD.Poke(int(t.Stats.InFlight.Load())) {
 			t.Stats.Pokes.Add(1)
 		}
@@ -1479,8 +1490,8 @@ func (q *Rx) fillPlain(n int) int {
 	bias := q.mbufVA
 	frames := q.pool.Top(n)
 	first, second := q.cfg.Supply.back(n) // the second is empty unless the ring wraps
-	for i := range first {
-		first[i] = frames[i] + bias
+	for i, frame := range frames[:len(first)] {
+		first[i] = frame + bias
 	}
 	for i, frame := range frames[len(first):] {
 		second[i] = frame + bias

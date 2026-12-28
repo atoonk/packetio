@@ -23,6 +23,7 @@ type Frames struct {
 	free      []uint64
 	startMask uint64  // the bits no frame start has set
 	spacing   Spacing // for index and the checked build
+	exact     exact   // for PushAll
 	base      uint64
 	end       uint64
 	first     uint64 // the index of the frame at base
@@ -53,6 +54,7 @@ func New(base, count, frameSize int) *Frames {
 		// The lowest set bit of the distance divides every multiple of it.
 		startMask: uint64(frameSize&-frameSize) - 1,
 		spacing:   NewSpacing(frameSize),
+		exact:     newExact(frameSize, count),
 		base:      uint64(base) * uint64(frameSize),
 		first:     uint64(base),
 	}
@@ -206,6 +208,27 @@ func (p *Frames) Push(addr uint64) {
 	p.free = append(p.free, addr)
 }
 
+// exact tells whether an offset is that of the start of a frame, with one multiplication.
+//
+// The distance of the frames is an odd number times a power of two, and in 64 bits an odd
+// number has an inverse. Times that, the start of frame k is k times the power of two. A
+// multiplication by an odd number can be undone, so nothing else becomes one of those.
+type exact struct {
+	inv  uint64
+	low  uint64 // the bits below the power of two
+	size uint64 // the frames times the power of two
+}
+
+func newExact(size, frames int) exact {
+	power := uint64(size & -size)
+	odd := uint64(size) / power
+	inv := odd // right in three bits, and in twice as many after each step
+	for range 5 {
+		inv *= 2 - odd*inv
+	}
+	return exact{inv, power - 1, uint64(frames) * power}
+}
+
 // PushAll is Push for a whole batch, where nothing has to be looked at frame by
 // frame but the address: each is origin and exactly the start of a frame, at any
 // distance. It returns false, and has done nothing, unless all of them are frames
@@ -216,14 +239,15 @@ func (p *Frames) PushAll(addrs []uint64, origin uint64) bool {
 		return false
 	}
 	free := p.free[n : n+len(addrs)]
-	origin += p.base
-	size, spacing := p.end-p.base, p.spacing
+	base := p.base
+	origin += base
+	inv, low, size := p.exact.inv, p.exact.low, p.exact.size
 	for i, addr := range addrs {
 		at := addr - origin
-		if at >= size || at != spacing.Base(at) {
+		if k := at * inv; k >= size || k&low != 0 {
 			return false
 		}
-		free[i] = at + p.base
+		free[i] = at + base
 	}
 	p.free = p.free[:n+len(addrs)]
 	return true
