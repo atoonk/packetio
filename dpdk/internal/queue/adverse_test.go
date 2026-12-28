@@ -3,6 +3,7 @@ package queue
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/rand"
 	"runtime"
 	"strings"
@@ -245,6 +246,23 @@ func TestWhatIsKnownAfterAnImpossibleCount(t *testing.T) {
 	r.pmd.adverse = func([]uint64) int { return ^10 }
 	n, err := numbered["SendFunc"](r, q, make([]uint64, 16))
 	failed(t, r, q, 0, n, 10, err, "took more packets than the 16")
+}
+
+// The same for a batch that was rearranged in a later call, when all goes through Go. The
+// calls before it were taken whole.
+func TestWhatIsKnownWhenALaterCallRearranges(t *testing.T) {
+	for taken, known := range map[int]int{3: 0, 5: 5, 7: 5, 10: 10, 14: 10} {
+		for name, send := range numbered {
+			t.Run(fmt.Sprintf("%d taken/%s", taken, name), func(t *testing.T) {
+				r := newRig(t, 64)
+				q := r.tx(t, poolA, 0, 64, 64)
+				q.cfg.Most = 5
+				r.pmd.adverse = func(m []uint64) int { m[14], m[15] = m[15], m[14]; return taken }
+				n, err := send(r, q, make([]uint64, 16))
+				failed(t, r, q, 0, n, known, err, "out of the middle")
+			})
+		}
+	}
 }
 
 // A driver may receive in groups of eight, so it is asked for no fewer, and the rest

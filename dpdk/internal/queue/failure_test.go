@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/internal/pool"
 )
@@ -1026,5 +1027,111 @@ func TestReceiveQueueGetsAMovedBuffer(t *testing.T) {
 				})
 			})
 		}
+	}
+}
+
+// The ring overflows in a burst that the driver takes whole. The packets count, and the
+// error is there at once.
+func TestOverflowDuringABurstThatIsTaken(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for _, bad := range []bool{false, true} { // a descriptor behind them that is refused
+			r := build(t, 64)
+			q := r.tx(t, poolA, 0, 64, 32)
+			r.pmd.adverse = func(m []uint64) int { lose(q.cfg.Returned); return len(m) }
+			ds := lens(q.Alloc(3))
+			if bad {
+				ds[2].Len = 0
+			} else {
+				ds = ds[:2]
+			}
+			n, err := q.TransmitOffload(ds, make([]packetio.Offload, len(ds)))
+			if n != 2 || !errors.Is(err, errOverflow) || err != q.Dead() || q.Stats.Packets.Load() != 2 {
+				t.Errorf("%d, %v, %d counted; the queue says %v", n, err, q.Stats.Packets.Load(), q.Dead())
+			}
+		}
+	})
+}
+
+// A bad first entry is the caller's mistake, and no sign of a queue that is short of
+// anything.
+func TestABadEntryIsNotBackpressure(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for name, frames := range map[string]int{"no frame is free": 16, "the ring is full": 64} {
+			r := build(t, 64)
+			q := r.tx(t, poolA, 0, frames, 16)
+			r.pmd.adverse = func(m []uint64) int { return len(m) }
+			if name == "the ring is full" {
+				if k := q.Transmit(lens(q.Alloc(16))); k != 16 {
+					t.Fatal(k)
+				}
+			} else {
+				q.Alloc(16)
+			}
+			q.held.Push(0) // so that NumFreeSlots counts, and is 0 on the full ring
+			for _, d := range []packetio.Desc{{Len: 60}, {}} {
+				full, empty := q.Stats.RingFull.Load(), q.Stats.PoolEmpty.Load()
+				n, err := q.TransmitFrom(make([]byte, 60), []packetio.Desc{d})
+				more := q.Stats.RingFull.Load() + q.Stats.PoolEmpty.Load() - full - empty
+				if d.Len == 0 && (n != 0 || !errors.Is(err, packetio.ErrBadLength) || more != 0) {
+					t.Errorf("%s, a bad entry: %d, %v, and %d counted", name, n, err, more)
+				}
+				if d.Len != 0 && (n != 0 || err != nil || more != 1) {
+					t.Errorf("%s: %d, %v, and %d counted", name, n, err, more)
+				}
+			}
+		}
+	})
+}
+
+// A failed queue has room for nothing, and says so.
+func TestNoRoomInAFailedQueue(t *testing.T) {
+	r := newRig(t, 128)
+	rx, tx := r.rx(t, poolB, 64, 64, 32), r.tx(t, poolA, 0, 64, 32)
+	if rx.NumFreeFillSlots() == 0 || tx.NumFreeSlots() == 0 {
+		t.Fatal("no room in a new queue")
+	}
+	lose(rx.cfg.Returned)
+	lose(tx.cfg.Returned)
+	if rx.Fill(1) != 0 {
+		t.Error("a failed queue took a frame")
+	}
+	if a, b := rx.NumFreeFillSlots(), tx.NumFreeSlots(); a != 0 || b != 0 {
+		t.Errorf("room for %d to receive and %d to send", a, b)
+	}
+}
+
+// An entry that C refuses is one that Go has an error for. If they ever differ, the call
+// must not say that there was nothing to do.
+func TestARefusalNobodyCanExplain(t *testing.T) {
+	r := newRig(t, 128)
+	r.resets = true
+	rx, tx := r.rx(t, poolB, 64, 64, 32), r.tx(t, poolA, 0, 64, 32)
+	rx.cfg.Into, tx.cfg.Copier = refusesAll{}, refusesAll{}
+	if n, _, err := rx.ReceiveInto(make([]byte, 60), some(1)); n != 0 || err != errRefused || rx.Dead() != nil {
+		t.Errorf("ReceiveInto: %d, %v, %v", n, err, rx.Dead())
+	}
+	if n, err := tx.TransmitFrom(make([]byte, 60), some(1)); n != 0 || err != errRefused || tx.Dead() != nil {
+		t.Errorf("TransmitFrom: %d, %v, %v", n, err, tx.Dead())
+	}
+}
+
+type refusesAll struct{}
+
+func (refusesAll) CopyBurst([]byte, []packetio.Desc, []uint64, int) count.Into {
+	return count.Into{Bad: true}
+}
+
+func (refusesAll) CopyFrames(_ []byte, _ []packetio.Desc, _ int, frames, scratch []uint64, _ *count.Tx) (int, int, count.Fault, bool) {
+	for i, f := range frames {
+		scratch[i] = f + testRegionVA + 64
+	}
+	return 0, 0, 0, true
+}
+
+func TestAFaultWithoutAName(t *testing.T) {
+	r := newRig(t, 64)
+	q := r.tx(t, poolA, 0, 64, 32)
+	if n := q.broken(count.Excess+1, 3, 5, func(int) uint32 { return 60 }); n != 0 || !strings.Contains(q.Dead().Error(), "a bug in packetio") {
+		t.Errorf("%d, %v", n, q.Dead())
 	}
 }

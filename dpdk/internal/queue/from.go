@@ -1,6 +1,8 @@
 package queue
 
 import (
+	"errors"
+
 	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/internal/batch"
 )
@@ -17,19 +19,24 @@ func (t *Tx) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 		return 0, err
 	}
 	var n int // what is known to be sent, also if the queue fails in this call
+	var wrong error
 	if t.cfg.Copier == nil || t.cfg.Checksums {
 		n = t.copyDescs(mem, from)
 	} else {
-		n = t.copyFrames(mem, from)
+		n, wrong = t.copyFrames(mem, from)
 	}
 	err := t.state()
 	// The first entry that was not sent may be a bad one, and only then is there
 	// something to report. It does not matter why the batch ended there.
 	if err == nil && n < len(from) {
-		err = batch.CheckFrom(mem, n, from[n], t.room())
+		if err = batch.CheckFrom(mem, n, from[n], t.room()); err == nil {
+			err = wrong
+		}
 	}
 	return n, err
 }
+
+var errRefused = errors.New("packetio: an entry was refused that nothing is wrong with, which is a bug in packetio")
 
 // room is how long a packet in a frame may be.
 func (t *Tx) room() uint64 { return t.bufLen - uint64(t.l.Headroom) }
@@ -39,7 +46,9 @@ func (t *Tx) room() uint64 { return t.bufLen - uint64(t.l.Headroom) }
 //
 // As long as nobody but SendFunc and TransmitFrom has sent anything here, all that the
 // driver frees is this queue's own, and C may take it from the ring as it is.
-func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
+//
+// The error is only for an entry that C refuses and Go does not.
+func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) (int, error) {
 	freed := 0
 	if t.shared {
 		t.Complete(t.NumInFlight())
@@ -52,13 +61,16 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 	t.Complete(freed - reuse)
 	switch {
 	case t.failed():
-		return 0
+		return 0, nil
+	case n > 0:
+	case batch.CheckFrom(mem, 0, from[0], t.room()) != nil: // that is why, and not the queue
+		return 0, nil
 	case room == 0:
 		t.Stats.RingFull.Add(1)
-		return 0
-	case free == 0:
+		return 0, nil
+	default:
 		t.Stats.PoolEmpty.Add(1)
-		return 0
+		return 0, nil
 	}
 	work := t.work
 	if work == nil { // inside the callback of SendFunc, whose batch is in it
@@ -80,9 +92,9 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 			t.pool.Push(frame)
 		}
 		t.Complete(reuse)
-		return 0
+		return 0, nil
 	}
-	gone := sent
+	var gone int
 	if fault != 0 {
 		t.completed(reuse)
 		gone = valid
@@ -100,7 +112,10 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 	for _, va := range work.mbufs[gone:n] {
 		t.pool.Push(va - t.mbufVA)
 	}
-	return sent
+	if valid < n && batch.CheckFrom(mem, valid, from[valid], t.room()) == nil {
+		return sent, errRefused
+	}
+	return sent, nil
 }
 
 // copyDescs is TransmitFrom by way of SendFunc.

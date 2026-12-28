@@ -585,7 +585,8 @@ func (q *RxQueue) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int,
 // Recycle returns received frames to the pool.
 func (q *RxQueue) Recycle(descs []packetio.Desc) { q.q.Recycle(descs) }
 
-// NumFreeFillSlots is how many more frames the supply will accept.
+// NumFreeFillSlots is how many more frames the supply will accept, and zero once the queue
+// has failed.
 func (q *RxQueue) NumFreeFillSlots() int {
 	if q.closed.Load() {
 		return 0

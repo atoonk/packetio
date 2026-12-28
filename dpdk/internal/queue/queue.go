@@ -159,6 +159,10 @@ type Config struct {
 
 	PMD PMD
 
+	// Most is how many packets the driver can be offered in one call. A larger batch goes
+	// in several. Zero is any number.
+	Most int
+
 	// Name says in an error which queue this is, for a person.
 	Name string
 
@@ -606,7 +610,12 @@ func (t *Tx) TransmitOffload(descs []packetio.Desc, offs []packetio.Offload) (in
 		return 0, fmt.Errorf("%w: %d descriptors but %d offloads",
 			packetio.ErrBadLength, len(descs), len(offs))
 	}
-	return t.transmitShared(descs, offs)
+	n, err := t.transmitShared(descs, offs)
+	if failed := t.state(); failed != nil {
+		// Also if the driver took them all, and freed more than fits.
+		err = failed
+	}
+	return n, err
 }
 
 // applyOffload writes what one packetio.Offload means for this mbuf, or reports
@@ -813,22 +822,32 @@ func (t *Tx) excess(sent int) bool {
 // Which of the n frames the driver still has can only be guessed, so all stay in flight and
 // none is used again. sent is what the driver says, and length that of a packet.
 //
-// It returns how many packets are known to be sent. In a batch that was rearranged that is
-// none: which ones the driver took is not certain.
+// To add a fault, name it in count.Fault and as PIO_TX_ in burst.h, have burst.go compare
+// the two, look for it in burst.c and in fault above, and say here what it is.
+//
+// It returns how many packets are known to be sent. Of those in a call that rearranged them
+// that is none: which ones the driver took is not certain. It took all of the calls before.
 func (t *Tx) broken(why count.Fault, sent, n int, length func(i int) uint32) int {
 	switch why {
 	case count.Mixed:
 		t.fail(fmt.Errorf("the driver took packets out of the middle of a batch of %d", n))
-		sent = 0
+		if t.cfg.Most > 0 {
+			sent -= sent % t.cfg.Most
+		} else {
+			sent = 0
+		}
 	case count.Freed:
 		t.fail(fmt.Errorf("the driver freed a packet of a batch of %d that it says it did not take", n))
 	case count.Excess:
 		t.fail(errFreedMore)
-	default:
+	case count.TooMany:
 		t.fail(fmt.Errorf("the driver says it took more packets than the %d it was offered", n))
 		if sent > n {
 			sent = 0
 		}
+	default:
+		t.fail(fmt.Errorf("a batch of %d ended with fault %d, which is a bug in packetio", n, why))
+		sent = 0
 	}
 	bytes := uint64(0)
 	for i := range sent {
@@ -1472,9 +1491,9 @@ func (q *Rx) fillPlain(n int) int {
 	return n
 }
 
-// NumFreeFillSlots is how many more frames the supply will accept.
+// NumFreeFillSlots is how many more frames the supply will accept. A failed queue takes none.
 func (q *Rx) NumFreeFillSlots() int {
-	if q.closed.Load() {
+	if q.closed.Load() || q.dead.Load() != nil {
 		return 0
 	}
 	room := q.cfg.Supply.Room()

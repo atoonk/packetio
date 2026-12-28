@@ -48,6 +48,9 @@ func TestTransmitFromInCMatchesGo(t *testing.T) {
 				from[i] = wrong(len(mem), most)[rnd.Intn(len(wrong(len(mem), most)))]
 			}
 			accept, refuse, thresh := rnd.Intn(40), rnd.Intn(10) == 0, []int{0, 1, 8, 32}[rnd.Intn(4)]
+			if round%4 == 0 {
+				thresh = 1000 // the driver keeps all, until no frame is free
+			}
 			var got [2]string
 			for i, q := range qs {
 				r := rigs[i]
@@ -65,10 +68,6 @@ func TestTransmitFromInCMatchesGo(t *testing.T) {
 					seen["a bad entry on a full ring"]++
 				}
 				s := &q.Stats
-				if bad == 0 { // only C has looked for room by then
-					s.RingFull.Store(0)
-					s.PoolEmpty.Store(0)
-				}
 				got[i] = fmt.Sprintln(n, err, len(r.pmd.holding), packets(r.pmd.sentBytes), q.NumInFlight(), q.pool.Len(), s.Packets.Load(), s.Bytes.Load(), s.Batches.Load(),
 					s.Completed.Load(), s.RingFull.Load(), s.PoolEmpty.Load(), s.Pokes.Load(), q.PoolRejected(), q.probe, q.wait, q.pause, q.Dead(), r.pmd.fault)
 			}

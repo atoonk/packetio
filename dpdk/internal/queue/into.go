@@ -40,7 +40,11 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 	}
 	switch {
 	case r.Bad:
-		return 0, 0, batch.CheckInto(mem, into)
+		err := batch.CheckInto(mem, into)
+		if err == nil {
+			err = errRefused
+		}
+		return 0, 0, err
 	case r.TooMany:
 		q.gaveTooMany()
 	case r.Excess:

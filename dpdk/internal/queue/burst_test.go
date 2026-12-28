@@ -685,6 +685,13 @@ func TestWhatIsKnownAfterAFault(t *testing.T) {
 			}
 			return len(mbufs)
 		}, 10},
+		{"rearranged in the second call", 12, func(call int, mbufs []uint64) int {
+			if call == 1 {
+				mbufs[0], mbufs[3] = mbufs[3], mbufs[0]
+				return 1
+			}
+			return len(mbufs)
+		}, 12},
 		{"a packet in two places", 16, func(_ int, mbufs []uint64) int {
 			mbufs[15] = mbufs[14]
 			return 14
@@ -699,6 +706,7 @@ func TestWhatIsKnownAfterAFault(t *testing.T) {
 				r := newRigC(t, 64)
 				q := r.tx(t, poolA, 0, 64, 64)
 				q.cfg.Sender.(*fakeSender).c.Most(c.most)
+				q.cfg.Most = c.most
 				calls := 0
 				r.pmd.adverse = func(mbufs []uint64) int {
 					calls++

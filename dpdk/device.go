@@ -454,6 +454,7 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,
 			Name:     d.queueName("transmit", pmdIdx),
 			Returned: s.pool.Returned, PMD: pmd,
+			Most:      pmd.TxMost,
 			Checksums: d.txChecksums, TSO: d.tso,
 			Sender: tx, Framer: tx, Copier: tx,
 		})
