@@ -267,36 +267,83 @@ func TestMoreFreedThanAreOut(t *testing.T) {
 	}
 }
 
-// The driver frees a frame again that the caller has back. Whoever sees that has to end the
-// queue: once the caller has sent the frame again, one free too many looks like the right one.
+// The driver frees a frame again that the caller has back. The queue has to end before the
+// caller sends that frame once more: after that, one free too many looks like the right one.
 func TestFrameFreedAgainBeforeItIsSent(t *testing.T) {
-	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
-		r := build(t, 64)
-		q := r.tx(t, poolA, 0, 64, 32)
-		var last uint64
-		r.pmd.adverse = func(m []uint64) int { last = m[0]; r.pmd.free(last); return len(m) }
-		descs := lens(q.Alloc(1))
-		if n := q.Transmit(descs); n != 1 {
-			t.Fatal(n)
+	sends := map[string]func(q *Tx, descs []packetio.Desc) (int, error){
+		"Transmit": func(q *Tx, descs []packetio.Desc) (int, error) { return q.Transmit(descs), q.Dead() },
+		"TransmitOffload": func(q *Tx, descs []packetio.Desc) (int, error) {
+			return q.TransmitOffload(descs, make([]packetio.Offload, len(descs)))
+		},
+	}
+	for name, send := range sends {
+		for _, asked := range []bool{false, true} { // whether NumCompleted finds it first
+			for _, out := range []int{0, 2} { // frames that the driver still has, and frees now
+				for _, again := range []int{0, 1, 2} { // how often it frees the other one
+					t.Run(fmt.Sprintf("%s, asked %v, %d out, %d too many", name, asked, out, again), func(t *testing.T) {
+						eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+							r := build(t, 64)
+							q := r.tx(t, poolA, 0, 64, 32)
+							calls := 0
+							var has []uint64
+							r.pmd.adverse = func(m []uint64) int {
+								calls++
+								has = append(has, m...)
+								return len(m)
+							}
+							if n, err := send(q, lens(q.Alloc(1))); n != 1 || err != nil {
+								t.Fatal(n, err)
+							}
+							first := has[0]
+							r.pmd.free(first)
+							descs, _ := q.Reclaim(1, nil) // now it is the caller's
+							if len(descs) != 1 {
+								t.Fatal(descs)
+							}
+							if out > 0 {
+								if n, err := send(q, lens(q.Alloc(out))); n != out || err != nil {
+									t.Fatal(n, err)
+								}
+							}
+							for _, va := range has[1:] {
+								r.pmd.free(va)
+							}
+							for range again {
+								r.pmd.free(first)
+							}
+							if asked && again > 0 {
+								if n := q.NumCompleted(); n != 0 {
+									t.Errorf("%d are said to be finished", n)
+								}
+								if err := q.Dead(); !errors.Is(err, packetio.ErrQueueFailed) {
+									t.Errorf("the queue says %v", err)
+								}
+							}
+							calls = 0
+							n, err := send(q, lens(descs))
+							if again == 0 { // all that are out are back, and that is no mistake
+								if n != 1 || err != nil || calls != 1 {
+									t.Errorf("%d sent, %v, %d calls", n, err, calls)
+								}
+								return
+							}
+							if n != 0 || !errors.Is(err, packetio.ErrQueueFailed) || calls != 0 {
+								t.Errorf("%d sent, %v, and %d calls of the driver", n, err, calls)
+							}
+							if back, _ := q.Reclaim(8, nil); len(back) != 0 {
+								t.Errorf("%d came back", len(back))
+							}
+							free := q.NumFreeFrames()
+							q.Free(descs) // it is still the caller's
+							if q.NumFreeFrames() != free+1 || q.PoolRejected() != 0 {
+								t.Errorf("%d frames free, then %d, %d refused", free, q.NumFreeFrames(), q.PoolRejected())
+							}
+						})
+					})
+				}
+			}
 		}
-		if n := q.Complete(8); n != 1 {
-			t.Fatal(n)
-		}
-		r.pmd.adverse = func(m []uint64) int { return len(m) } // it keeps them now
-		r.pmd.free(last)
-		if n := q.NumCompleted(); n != 0 {
-			t.Errorf("%d are said to be finished", n)
-		}
-		if err := q.Dead(); !errors.Is(err, packetio.ErrQueueFailed) {
-			t.Errorf("the queue says %v", err)
-		}
-		if n := q.Transmit(descs); n != 0 {
-			t.Errorf("%d sent", n)
-		}
-		if n := q.Complete(8); n != 0 {
-			t.Errorf("%d came back while the driver has them", n)
-		}
-	})
+	}
 }
 
 // Frames that waited and are used again in this call are not out any more: the driver may

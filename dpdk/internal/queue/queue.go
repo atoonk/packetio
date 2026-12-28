@@ -576,6 +576,9 @@ func (t *Tx) Transmit(descs []packetio.Desc) int {
 
 // transmitShared is transmit for frames that may be the caller's or another queue's.
 func (t *Tx) transmitShared(descs []packetio.Desc, offs []packetio.Offload) (gone int, err error) {
+	// If the driver has freed more than it had, that ends the queue here. Later it might not
+	// show: a frame that was freed twice and is now sent again looks like it has come back.
+	t.NumCompleted()
 	was := t.shared
 	t.shared = true
 	_, gone, err = t.transmit(descs, offs, t.NumFreeSlots())
