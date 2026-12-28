@@ -581,21 +581,21 @@ func TestReceiveQueueGetsMoreThanIsOut(t *testing.T) {
 			q.ReceiveInto(entries(8))
 		},
 		"received": func(r *rig, q *Rx, vas []uint64) {
-			q.cfg.PMD, q.cfg.Receiver = &givesPMD{vas: vas}, nil
+			q.cfg.PMD = &givesPMD{vas: vas}
 			if n := len(q.Receive(8)); n != 0 {
 				panic(n)
 			}
 		},
 		"received, and one returned": func(r *rig, q *Rx, vas []uint64) {
 			r.pmd.free(vas[0])
-			q.cfg.PMD, q.cfg.Receiver = &givesPMD{vas: vas[1:2]}, nil
+			q.cfg.PMD = &givesPMD{vas: vas[1:2]}
 			if n := len(q.Receive(8)); n != 0 {
 				panic(n)
 			}
 		},
 		"received in a chain": func(r *rig, q *Rx, vas []uint64) {
 			link(r, vas)
-			q.cfg.PMD, q.cfg.Receiver = &givesPMD{vas: vas[:1]}, nil
+			q.cfg.PMD = &givesPMD{vas: vas[:1]}
 			q.Receive(8)
 		},
 		"received into memory": func(r *rig, q *Rx, vas []uint64) {
@@ -856,7 +856,7 @@ func TestOverflowOfAReceiveQueue(t *testing.T) {
 					r.pmd.deliver(make([]byte, 60))
 				}
 				if during {
-					q.cfg.PMD, q.cfg.Receiver = losing{r.pmd, q.cfg.Returned}, nil
+					q.cfg.PMD = losing{r.pmd, q.cfg.Returned}
 				} else {
 					q.cfg.Returned.PushOne(q.cfg.Supply.peek()[0]) // one waits
 					lose(q.cfg.Returned)

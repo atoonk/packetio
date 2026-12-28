@@ -493,7 +493,7 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &RxQueue{q: q, dev: d, pool: s.pool, index: index}, nil
+	return wrapRx(d, q, s.pool, index), nil
 }
 
 // queueName is how an error names one hardware queue.

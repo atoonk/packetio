@@ -39,27 +39,44 @@ func newRigC(t testing.TB, frames int) *rig {
 	}
 	r.resets = true
 	r.receiver = func(r *rig) DescReceiver {
-		return &fakeReceiver{burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, len(r.region), r.l), r.pmd}
+		return &fakeReceiver{c: burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, len(r.region), r.l)}
+	}
+	r.into = func(r *rig, supply, returned *Ring) IntoReceiver {
+		buf, at := supply.Raw()
+		_, back := returned.Raw()
+		return &fakeInto{c: burst.NewRxInto(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, buf, at, back)}
 	}
 	return r
 }
 
-// fakeReceiver has the pretend port deliver what the fake driver would.
+// fakeReceiver receives in C, with the queue's driver behind the pretend port.
 type fakeReceiver struct {
-	c   *burst.Rx
-	pmd *fakePMD
+	c *burst.Rx
+	q *Rx
 }
 
+func (s *fakeReceiver) of(q *Rx) { s.q = q }
+
 func (s *fakeReceiver) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, b uint64, tooMany bool) {
-	if s.pmd.tooMany {
-		fakeport.Give(nil)
-		fakeport.Lie(true)
-		defer fakeport.Lie(false)
-		return s.c.RecvDescs(out, scratch)
-	}
-	mbufs := make([]uint64, len(out))
-	fakeport.Give(mbufs[:s.pmd.RxBurst(mbufs)])
+	receivedInC++
+	fakeport.DriveRx(s.q.cfg.PMD.RxBurst)
+	defer fakeport.DriveRx(nil)
 	return s.c.RecvDescs(out, scratch)
+}
+
+// fakeInto is the same for ReceiveInto.
+type fakeInto struct {
+	c *burst.RxInto
+	q *Rx
+}
+
+func (s *fakeInto) of(q *Rx) { s.q = q }
+
+func (s *fakeInto) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64, out int) count.Into {
+	receivedInC++
+	fakeport.DriveRx(s.q.cfg.PMD.RxBurst)
+	defer fakeport.DriveRx(nil)
+	return s.c.CopyBurst(mem, into, scratch, out)
 }
 
 // fakeSender passes on to the fake driver what reached the pretend port.

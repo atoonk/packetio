@@ -436,6 +436,10 @@ type RxQueue struct {
 	pinErr  atomic.Pointer[error]
 }
 
+func wrapRx(d *Device, q *queue.Rx, pool *eal.Mempool, index int) *RxQueue {
+	return &RxQueue{q: q, dev: d, pool: pool, index: index, stash: make([]packetio.Desc, 0, pollBatch)}
+}
+
 // Region is the frame memory this queue receives into.
 func (q *RxQueue) Region() packetio.Region { return &q.dev.view }
 

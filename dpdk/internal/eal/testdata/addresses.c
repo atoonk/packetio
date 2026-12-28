@@ -25,9 +25,12 @@ static uint16_t gives(void *q, struct rte_mbuf **pkts, uint16_t n)
 	return n;
 }
 
+static int offered;
+
 static uint16_t refuses(void *q, struct rte_mbuf **pkts, uint16_t n)
 {
 	(void)q, (void)pkts, (void)n;
+	offered++;
 	return 0;
 }
 
@@ -78,13 +81,22 @@ int main(void)
 		pio_rx_copy(&ri, mem, sizeof(mem), into, N, N, N, mbufs);
 		EXPECT(ri.got == N && ri.seen == 0 && ri.n == 0 && at.head == at.tail);
 		pio_tx_send(&t, out, N, mbufs);
-		EXPECT(t.sent == 0 && t.valid <= 1);
+		EXPECT(t.sent == 0 && t.valid == 0);
+		/* And a good length, so that only the address is wrong. */
+		pio_tx_send(&t, &(struct pio_desc){ .addr = bad[k], .len = 60 }, 1, mbufs);
+		EXPECT(t.sent == 0 && t.valid == 0);
+		if (bad[k] >= sizeof(mem)) {
+			pio_tx_copy(&t, mem, sizeof(mem), &(struct pio_desc){ .addr = bad[k], .len = 60 },
+				    0, frames, 1, mbufs, &c);
+			EXPECT(t.valid == 0);
+		}
 		pio_tx_copy(&t, mem, sizeof(mem), out, 0, frames, 1, mbufs, &c);
-		EXPECT(t.valid <= 1);
+		EXPECT(t.valid == 0);
 		returned[at.tail & 63] = bad[k];
 		at.tail++;
 		pio_tx_copy(&t, mem, sizeof(mem), from, 1, NULL, 1, mbufs, &c);
 		EXPECT(t.valid == UINT32_MAX && at.head + 1 == at.tail);
+		EXPECT(offered == 0);
 		at.tail--;
 	}
 	printf("all were refused\n");

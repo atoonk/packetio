@@ -586,7 +586,7 @@ func TestTransmitFromDoesNotAllocate(t *testing.T) {
 		}
 		giveBack(q, 32)
 	}); n != 0 || q.shared {
-		t.Errorf("%v allocations a batch, and C refused the frames: %v", n, q.shared)
+		t.Errorf("%v allocations a batch, and Transmit was used: %v", n, q.shared)
 	}
 }
 

@@ -434,9 +434,14 @@ type rig struct {
 	sender func(r *rig, poolVA uint64) DescSender
 	// receiver, when set, is what receive queues receive with.
 	receiver func(r *rig) DescReceiver
+	// into, when set, is what they do ReceiveInto with.
+	into func(r *rig, supply, returned *Ring) IntoReceiver
 	// resets is whether the mempool makes receive buffers ready.
 	resets bool
 }
+
+// receivedInC is how many receive calls C was given, so that a test can tell that it was.
+var receivedInC int
 
 const testRegionVA = 0x7f0000000000
 
@@ -549,6 +554,10 @@ func (r *rig) rxSupply(t testing.TB, poolVA uint64, first, n, depth, supply int)
 	if r.receiver != nil {
 		receiver = r.receiver(r)
 	}
+	var into IntoReceiver
+	if r.into != nil {
+		into = r.into(r, sup, ret)
+	}
 	if r.resets {
 		r.pmd.reset = func(mbufs []uint64) { // eal's tests hold the real one to this
 			for _, va := range mbufs {
@@ -559,10 +568,15 @@ func (r *rig) rxSupply(t testing.TB, poolVA uint64, first, n, depth, supply int)
 	q, err := NewRx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,
-		Supply: sup, Returned: ret, SupplyResets: r.resets, PMD: r.pmd, Receiver: receiver,
+		Supply: sup, Returned: ret, SupplyResets: r.resets, PMD: r.pmd, Receiver: receiver, Into: into,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, in := range []any{receiver, into} {
+		if in, ok := in.(interface{ of(*Rx) }); ok {
+			in.of(q)
+		}
 	}
 	return q
 }

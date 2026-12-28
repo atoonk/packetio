@@ -44,7 +44,9 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 	case r.TooMany:
 		q.gaveTooMany()
 	case r.Excess:
-		q.fail(errGaveMore)
+		if !q.failed() { // an overflow of the returned ring says more
+			q.fail(errGaveMore)
+		}
 	case r.Seen < r.Got:
 		q.copyRest(mem, into, &r)
 	case r.Got > 0:

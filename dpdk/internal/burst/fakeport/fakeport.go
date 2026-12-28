@@ -55,6 +55,24 @@ func pioFakeDriver(mbufs *C.uint64_t, n C.uint16_t) C.uint16_t {
 	return C.uint16_t(driver(unsafe.Slice((*uint64)(unsafe.Pointer(mbufs)), int(n))))
 }
 
+var rxDriver func(out []uint64) int
+
+// DriveRx has f be the driver for receive bursts: it fills the array one was called with.
+// With nil the port gives what Give gave it again.
+func DriveRx(f func(out []uint64) int) {
+	rxDriver = f
+	var on C.int
+	if f != nil {
+		on = 1
+	}
+	C.pio_fake_drive_rx(on)
+}
+
+//export pioFakeRxDriver
+func pioFakeRxDriver(mbufs *C.uint64_t, n C.uint16_t) C.uint16_t {
+	return C.uint16_t(rxDriver(unsafe.Slice((*uint64)(unsafe.Pointer(mbufs)), int(n))))
+}
+
 // Took returns the mbufs the last burst was offered, and how many it took. The
 // slice is only good until the next burst.
 func Took() (offered []uint64, taken int) {

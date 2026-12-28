@@ -68,7 +68,7 @@ func newFakeRx(t *testing.T, stride int) *fakeRx {
 	if err != nil {
 		t.Fatal(err)
 	}
-	q := &RxQueue{q: rx, dev: d, pool: m}
+	q := wrapRx(d, rx, m, 0)
 	q.pinOnce.Do(func() {})
 	q.Fill(fakeFrames)
 	return &fakeRx{t: t, rnd: rand.New(rand.NewSource(5)), m: m, q: q}
@@ -269,7 +269,6 @@ func TestReceiveIntoDoesNotAllocate(t *testing.T) {
 		for _, n := range []int{1, 7, 32, 64} {
 			t.Run(fmt.Sprintf("%s, %d entries", how, n), func(t *testing.T) {
 				x := newFakeRx(t, 2048)
-				x.q.stash = make([]packetio.Desc, 0, pollBatch)
 				mem, into := make([]byte, 64*256), make([]packetio.Desc, 64)
 				x.lens = make([]int, 0, 1<<16)
 				got, dropped := 0, 0
