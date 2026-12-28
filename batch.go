@@ -84,12 +84,13 @@ type BatchTransmitter interface {
 	// it spans several descriptors, skip through the first descriptor without
 	// OptContinued, inclusive.
 	//
-	// Any other error is the one Err returns from then on. Stop using the queue then:
+	// Any other error is the one Err returns from then on. The first n were sent all the
+	// same; it may be more of them if the driver broke its own rules. Stop using the queue then:
 	// a later call may still send, where a queue has several hardware rings.
 	//
 	// The NIC is asked to compute checksums only on a device that was opened with
-	// checksum offload, and there for every TCP and UDP packet, as with SendFunc.
-	// Other Options are ignored.
+	// checksum offload, as with SendFunc. A packet that the queue cannot parse is then
+	// sent as it is, with the checksums it has. Other Options are ignored.
 	//
 	// It reclaims finished frames as SendFunc does, and may be called inside the
 	// callback of SendFunc. These packets leave nothing to Free or Reclaim. Frames

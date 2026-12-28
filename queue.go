@@ -82,7 +82,9 @@ type TxQueue interface {
 	// no separate kick or flush step.
 	//
 	// A short return is backpressure, not an error: the ring is full, or a
-	// descriptor was refused. Ask Err whether the queue is still alive.
+	// descriptor was refused. Ask Err whether the queue is still alive. If it fails in
+	// this call and nobody can tell whose the frames are, the result is all that were
+	// offered, sent or not, so that none is used again.
 	Transmit(descs []Desc) int
 
 	// Err reports that the queue is out of service, or nil while it is
@@ -160,7 +162,7 @@ type TxQueue interface {
 	// was built is transmitted. A length below zero or past len(frame) is
 	// ErrBadLength: the entire batch is abandoned, every frame returns to the
 	// pool, and nothing is transmitted. SendFunc reports how many packets
-	// reached the NIC.
+	// reached the NIC. If the queue fails, those are the ones known to have.
 	SendFunc(count int, build func(i int, frame []byte) int) (int, error)
 
 	// Stats reports counters for this queue. Like Err, it is safe to call

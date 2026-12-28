@@ -31,6 +31,7 @@ func TestOtherMemoryIsRefusedAtOpen(t *testing.T) {
 	for _, bad := range []string{
 		"mprq_en=1", "rx_vec_en=0,mprq_en=1", "mprq_en=0x1,rx_vec_en=0", "rx_extmbuf_enable=1",
 		"iface=/tmp/s,ext-buffer=1", "mprq_en=0,mprq_en=1",
+		"dev(0000:c1:00.0,mprq_en=1)", "dev(0000:c1:00.0,mprq_en=1),mac=02:00:00:00:00:01",
 	} {
 		for name, open := range map[string]func() (*Device, error){
 			"name":        func() (*Device, error) { return Open("net_null_refused," + bad) },
@@ -43,9 +44,54 @@ func TestOtherMemoryIsRefusedAtOpen(t *testing.T) {
 	}
 	for _, good := range []string{
 		"", "0000:c1:00.1", "mprq_en=0", "mprq_en=0x0", "mprq_log_stride_num=4", "ext-buffer=0,iface=/tmp/mprq_en",
+		"net_memif0,role=server,socket=x/mprq_en=1/m.sock,id=1", "net_vhost0,iface=/tmp/a(ext-buffer=1)",
+		"net_failsafe0,dev(0000:c1:00.0,mprq_en=0)",
 	} {
 		if err := inOtherMemory(good); err != nil {
 			t.Errorf("%s: %v, want it accepted", good, err)
+		}
+	}
+}
+
+// Bonding is refused in the modes that rearrange a batch, under each of its names, also
+// inside another device.
+func TestBondingThatRearrangesIsRefusedAtOpen(t *testing.T) {
+	for _, mode := range []string{"0", "2", "4", "6", "04", "x", ""} {
+		for _, bad := range []string{
+			"net_bonding0,mode=" + mode + ",slave=net_null0", "net_bonding0,member=net_null0,mode=" + mode,
+			"net_failsafe0,dev(net_bonding0,mode=" + mode + ")", "net_failsafe0,dev(eth_bond0,mode=" + mode + ")",
+		} {
+			if _, err := Open(bad); err == nil || !strings.Contains(err.Error(), "middle of a batch") {
+				t.Errorf("%s: %v, want it refused", bad, err)
+			}
+		}
+	}
+	if _, err := Open("net_bonding0", WithDevArgs("mode=4")); err == nil || !strings.Contains(err.Error(), "middle of a batch") {
+		t.Errorf("in WithDevArgs: %v, want it refused", err)
+	}
+	for _, good := range []string{
+		"net_bonding0,mode=1,slave=net_null0", "net_bonding0,mode=3", "net_bonding0,mode=5", "0000:c1:00.1",
+		"net_memif0,socket=/run/net_bonding0,mode=4", "net_bonding0,mode=1,xmit_policy=l2/mode=4",
+	} {
+		if err := outOfOrder(good); err != nil {
+			t.Errorf("%s: %v, want it accepted", good, err)
+		}
+	}
+}
+
+func TestNetvscDoesNotCopySmallPackets(t *testing.T) {
+	const id = "7eb2b8a5-0b1e-4a6c-9d5f-00155d123456"
+	for in, want := range map[string]string{
+		"net_failsafe0,dev(" + id + ")":                                   "net_failsafe0,dev(" + id + ",tx_copybreak=0)",
+		"net_failsafe0,dev(vmbus:" + id + ",tx_copybreak=256),dev(net_x)": "net_failsafe0,dev(vmbus:" + id + ",tx_copybreak=256,tx_copybreak=0),dev(net_x)",
+		"net_failsafe0,dev(0000:c1:00.1)":                                 "net_failsafe0,dev(0000:c1:00.1)",
+		"net_memif0,socket=/tmp/dev(" + id + ")":                          "net_memif0,socket=/tmp/dev(" + id + ")",
+		"net_memif0,socket=/tmp/a,dev(" + id + ")":                        "net_memif0,socket=/tmp/a,dev(" + id + ")",
+		"net_failsafe0,dev(net_memif0,socket=/tmp/dev(" + id + "))":       "net_failsafe0,dev(net_memif0,socket=/tmp/dev(" + id + "))",
+		"net_tap0,iface=" + id:                                            "net_tap0,iface=" + id,
+	} {
+		if got := withoutCopybreak(in); got != want {
+			t.Errorf("%s became %s, want %s", in, got, want)
 		}
 	}
 }

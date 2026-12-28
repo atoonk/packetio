@@ -14,6 +14,7 @@ import (
 	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/dpdk/internal/burst"
 	"github.com/atoonk/packetio/dpdk/internal/burst/fakeport"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 )
 
@@ -92,7 +93,7 @@ func TestSendFramesWritesWhatPrepareTxDoes(t *testing.T) {
 	}
 	var s TxStats
 	s.InFlight.Store(5)
-	if n := c.SendFrames(starts, lens, make([]uint64, 8), &s.Tx); n != 8 {
+	if n, fault := c.SendFrames(starts, lens, make([]uint64, 8), &s.Tx); n != 8 || fault != 0 {
 		t.Fatalf("sent %d", n)
 	}
 	if !bytes.Equal(a.region, b.region) {
@@ -104,7 +105,7 @@ func TestSendFramesWritesWhatPrepareTxDoes(t *testing.T) {
 	}
 	fakeport.Lie(true)
 	defer fakeport.Lie(false)
-	if n := c.SendFrames(starts, lens, make([]uint64, 8), &s.Tx); n != 0 || s.Packets.Load() != 8 || s.InFlight.Load() != 13 {
+	if n, fault := c.SendFrames(starts, lens, make([]uint64, 8), &s.Tx); n != 0 || fault != count.TooMany || s.Packets.Load() != 8 || s.InFlight.Load() != 13 {
 		t.Errorf("believed a driver that took more than it was given: %d", n)
 	}
 }

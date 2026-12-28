@@ -392,6 +392,9 @@ func (x *intoRig) receive(into []packetio.Desc, burst int) (n, tooLong int, err 
 	most := min(len(into), intoDepth)
 	for look < most {
 		want := min(32, most-look)
+		if look > 0 && want < 8 { // no driver is asked for fewer
+			break
+		}
 		k := min(want, burst, len(x.wait)-look)
 		if look += k; k < want {
 			break
@@ -676,8 +679,12 @@ func TestReceiveIntoTooLongForEver(t *testing.T) {
 			}
 			waiting := len(x.wait)
 			entries := []int{1, 8, 32, 33, 64}[call%5]
+			want := entries
+			if entries == 33 {
+				want = 32 // a driver is not asked for one more
+			}
 			n, long, err := x.receive(x.entries(entries, 100), 32)
-			if n != 0 || long != entries || err != nil || len(x.wait) != waiting-entries {
+			if n != 0 || long != want || err != nil || len(x.wait) != waiting-want {
 				t.Fatalf("%d, %d, %v for %d entries, and %d of %d packets wait", n, long, err, entries, len(x.wait), waiting)
 			}
 		}

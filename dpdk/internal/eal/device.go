@@ -654,6 +654,21 @@ type Queue struct {
 	// TxEmptyBurst says that Poke is to send a burst of nothing; see
 	// TxEmptyBurstHelps.
 	TxEmptyBurst bool
+
+	// TxMost is how many packets the driver can be offered in one call; see
+	// TxBurstMost.
+	TxMost int
+}
+
+// TxBurstMost is how many packets this driver can be offered in one call. net_memif counts
+// them in eight bits in some versions of DPDK, among them 23.11.0, and never comes
+// back from a call with 256 or more. The other two may be a layer over it.
+func TxBurstMost(driver string) int {
+	switch driver {
+	case "net_memif", "net_failsafe", "net_bonding":
+		return 128
+	}
+	return math.MaxUint16
 }
 
 // TxCleanupWorks reports whether rte_eth_tx_done_cleanup may be called on a port
@@ -677,13 +692,24 @@ func TxCleanupWorks(driver string) bool { return driver != "net_iavf" }
 // all in an empty burst.
 func TxEmptyBurstHelps(driver string) bool { return driver == "net_bnxt" }
 
-// TxBurst hands mbuf addresses to the driver and returns how many it took.
+// TxBurst hands mbuf addresses to the driver and returns how many it took. If the driver
+// says that it took more than it was offered, the result is ^n, below zero, with n from the
+// calls before that one.
 func (q Queue) TxBurst(mbufs []uint64) int {
-	if len(mbufs) == 0 {
-		return 0
+	sent := 0
+	for sent < len(mbufs) {
+		want := min(len(mbufs)-sent, q.TxMost)
+		n := int(C.pio_tx_burst(C.uint16_t(q.Port), C.uint16_t(q.Index),
+			(*C.uint64_t)(unsafe.Pointer(&mbufs[sent])), C.uint16_t(want)))
+		if n > want {
+			return ^sent
+		}
+		sent += n
+		if n < want || n == 0 {
+			break
+		}
 	}
-	return int(C.pio_tx_burst(C.uint16_t(q.Port), C.uint16_t(q.Index),
-		(*C.uint64_t)(unsafe.Pointer(&mbufs[0])), C.uint16_t(len(mbufs))))
+	return sent
 }
 
 // RxBurst fills out with received mbuf addresses and returns how many.

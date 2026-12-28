@@ -57,6 +57,15 @@ type Rx struct {
 	part bool
 }
 
+// Receive is the queue's own, and notes whether it stopped inside a packet.
+func (q *Rx) Receive(max int) []packetio.Desc {
+	descs := q.RxQueue.Receive(max)
+	if n := len(descs); n > 0 {
+		q.part = descs[n-1].Options&packetio.OptContinued != 0
+	}
+	return descs
+}
+
 func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err error) {
 	if err := q.Err(); errors.Is(err, packetio.ErrClosed) {
 		return 0, 0, err
@@ -68,7 +77,7 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 		return 0, 0, q.Err()
 	}
 	q.Fill(q.NumFreeFillSlots())
-	descs, bytes := q.Receive(len(into)), q.Region().Bytes()
+	descs, bytes := q.RxQueue.Receive(len(into)), q.Region().Bytes()
 	for _, d := range descs {
 		more := d.Options&packetio.OptContinued != 0
 		switch {

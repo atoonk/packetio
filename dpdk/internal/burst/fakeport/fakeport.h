@@ -8,6 +8,7 @@ int       pio_fake_install(void);
 void      pio_fake_accept(uint32_t n);
 void      pio_fake_lie(int on);
 uint64_t *pio_fake_took(uint32_t *offered, uint32_t *taken);
+void      pio_fake_drive(int on);
 uint16_t  pio_fake_burst(uint64_t *mbufs, uint16_t n);
 
 uint64_t *pio_fake_give(uint32_t n);

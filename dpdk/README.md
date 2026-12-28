@@ -173,14 +173,15 @@ cost us a day: transmit reports millions sent and the peer counts exactly zero.
 Check what the link expects before blaming the card.
 
 **Ownership failures are fatal, by design.** An address from outside the region,
-or a free that did not fit the returned ring, means the backend can no longer
-prove where every frame is. `Err` returns `ErrQueueFailed` from then on. Stop using
-the queue, close the device and open a new one.
+a free that did not fit the returned ring, or a count that cannot be means the
+backend can no longer prove where every frame is. `Err` returns `ErrQueueFailed`
+from then on. Stop using the queue, close the device and open a new one.
 
 **A received packet has to be in the buffer the driver was given.** Driver modes that
 attach other memory instead (`mprq_en=1` on mlx5, `rx_extmbuf_enable=1` on netvsc,
 `ext-buffer=1` on vhost) and `net_ring`, which hands over the sender's buffers, are
-refused by `Open`.
+refused by `Open`. So are the bonding modes 0, 2, 4 and 6, which do not say which packets
+of a batch they took.
 
 ## Performance
 

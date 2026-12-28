@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 )
 
@@ -315,9 +316,9 @@ func TestOffloadRefusalConservesFrames(t *testing.T) {
 // countingSender counts the batches it is given and sends none.
 type countingSender int
 
-func (c *countingSender) SendDescs(descs []packetio.Desc, _ []uint64) (int, int, uint64) {
+func (c *countingSender) SendDescs(descs []packetio.Desc, _ []uint64) (int, int, uint64, count.Fault) {
 	*c++
-	return len(descs), 0, 0
+	return len(descs), 0, 0, 0
 }
 
 // Only a batch that asks nothing of the NIC goes to the Sender, which knows

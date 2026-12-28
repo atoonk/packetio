@@ -13,6 +13,7 @@ import (
 	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/dpdk/internal/burst"
 	"github.com/atoonk/packetio/dpdk/internal/burst/fakeport"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 )
 
@@ -185,7 +186,7 @@ func TestCopyFramesWritesWhatPrepareTxDoes(t *testing.T) {
 	}
 	var s TxStats
 	s.InFlight.Store(5)
-	if valid, sent, _ := c.CopyFrames(mem, from, 0, starts, make([]uint64, n), &s.Tx); valid != n || sent != n {
+	if valid, sent, fault, _ := c.CopyFrames(mem, from, 0, starts, make([]uint64, n), &s.Tx); valid != n || sent != n || fault != 0 {
 		t.Fatalf("%d good, %d sent", valid, sent)
 	}
 	if !bytes.Equal(a.region, b.region) {
@@ -196,7 +197,7 @@ func TestCopyFramesWritesWhatPrepareTxDoes(t *testing.T) {
 	}
 	fakeport.Lie(true)
 	defer fakeport.Lie(false)
-	if valid, sent, _ := c.CopyFrames(mem, from, 0, starts, make([]uint64, n), &s.Tx); valid != n || sent != 0 || s.Packets.Load() != n || s.InFlight.Load() != 5+n {
+	if valid, sent, fault, _ := c.CopyFrames(mem, from, 0, starts, make([]uint64, n), &s.Tx); valid != n || sent != 0 || fault != count.TooMany || s.Packets.Load() != n || s.InFlight.Load() != 5+n {
 		t.Errorf("believed a driver that took more than it was given: %d, %d", valid, sent)
 	}
 }
@@ -223,7 +224,7 @@ func TestTransmitFromOnABrokenQueue(t *testing.T) {
 				}
 			}
 			offered := func() int { return r.pmd.sent }
-			q.fail(packetio.ErrQueueFailed)
+			q.fail(errors.New("x"))
 			if n, err := q.TransmitFrom(mem, some(4)); n != 0 || !errors.Is(err, packetio.ErrQueueFailed) || offered() != 0 {
 				t.Errorf("failed: %d, %v", n, err)
 			}
@@ -336,7 +337,7 @@ func TestCopyFramesWithoutReuse(t *testing.T) {
 	r := newRigC(t, 4)
 	c := burst.NewTx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, poolA)
 	var s TxStats
-	if valid, sent, ok := c.CopyFrames(make([]byte, 60), some(2), 1, []uint64{0}, make([]uint64, 2), &s.Tx); ok || valid != 0 || sent != 0 {
+	if valid, sent, _, ok := c.CopyFrames(make([]byte, 60), some(2), 1, []uint64{0}, make([]uint64, 2), &s.Tx); ok || valid != 0 || sent != 0 {
 		t.Errorf("%d, %d, %v; want it refused", valid, sent, ok)
 	}
 }

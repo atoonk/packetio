@@ -18,6 +18,16 @@ type Tx struct {
 	InFlight  atomic.Int64
 }
 
+// Fault is what a driver did wrong with a batch it was given to send, or 0. C has counted
+// nothing of that batch then.
+type Fault int
+
+const (
+	Mixed   Fault = 1 + iota // it took some, but not the first ones
+	Freed                    // it freed the first one that it says it did not take
+	TooMany                  // it says that it took more than it was offered
+)
+
 // Into is what one receive into the caller's memory did.
 type Into struct {
 	Bad     bool   // an entry was no good, and nothing else happened
@@ -26,5 +36,6 @@ type Into struct {
 	N       int    // packets copied
 	TooLong int    // packets dropped because their entry had no room
 	Lost    int    // buffers the supply had no room for
+	TooMany bool   // the driver says it gave more than it was asked for
 	Bytes   uint64 // in the packets, dropped ones too
 }

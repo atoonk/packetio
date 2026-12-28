@@ -37,6 +37,9 @@ const (
 	_ = -uint(unsafe.Offsetof(count.Tx{}.Batches) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.batches))
 	_ = -uint(unsafe.Offsetof(count.Tx{}.Completed) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.completed))
 	_ = -uint(unsafe.Offsetof(count.Tx{}.InFlight) ^ unsafe.Offsetof(C.struct_pio_tx_count{}.in_flight))
+	_ = -uint(count.Mixed ^ C.PIO_TX_MIXED)
+	_ = -uint(count.Freed ^ C.PIO_TX_FREED)
+	_ = -uint(count.TooMany ^ C.PIO_TX_TOO_MANY)
 	_ = -uint(packetio.OptContinued ^ C.PIO_OPT_CONTINUED)
 	_ = -uint(packetio.OptChecksumOK ^ C.PIO_OPT_CHECKSUM_OK)
 	_ = -uint(packetio.OptL3ChecksumOK ^ C.PIO_OPT_L3_CHECKSUM_OK)
@@ -83,32 +86,36 @@ type Tx struct {
 func NewTx(port, index uint16, region uint64, size int, l mbuf.Layout, poolVA uint64) *Tx {
 	return &Tx{c: C.struct_pio_tx{
 		f: framesOf(region, size, l), pool: C.uint64_t(poolVA),
-		port: C.uint16_t(port), queue: C.uint16_t(index),
+		port: C.uint16_t(port), queue: C.uint16_t(index), most: C.UINT16_MAX,
 	}}
 }
 
 // SendDescs implements queue.DescSender.
-func (t *Tx) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, bytes uint64) {
+func (t *Tx) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, bytes uint64, fault count.Fault) {
 	if len(descs) == 0 || len(scratch) < len(descs) {
-		return 0, 0, 0
+		return 0, 0, 0, 0
 	}
 	C.pio_tx_send(&t.c, (*C.struct_pio_desc)(unsafe.Pointer(&descs[0])),
 		C.uint32_t(len(descs)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
-	return int(t.c.valid), int(t.c.sent), uint64(t.c.bytes)
+	return int(t.c.valid), int(t.c.sent), uint64(t.c.bytes), count.Fault(t.c.fault)
 }
 
 // SendFrames implements queue.FrameSender.
-func (t *Tx) SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *count.Tx) int {
+func (t *Tx) SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *count.Tx) (sent int, fault count.Fault) {
 	if len(frames) == 0 || len(lens) < len(frames) || len(scratch) < len(frames) {
-		return 0
+		return 0, 0
 	}
-	return int(C.pio_tx_frames(&t.c, (*C.uint64_t)(unsafe.Pointer(&frames[0])),
+	sent = int(C.pio_tx_frames(&t.c, (*C.uint64_t)(unsafe.Pointer(&frames[0])),
 		(*C.uint32_t)(unsafe.Pointer(&lens[0])), (*C.uint64_t)(unsafe.Pointer(&scratch[0])),
 		C.uint32_t(len(frames)),
 		(*C.struct_pio_tx_count)(unsafe.Pointer(c))))
+	return sent, count.Fault(t.c.fault)
 }
 
-// Reuse tells CopyFrames where the driver frees into, and which mbufs are the queue's
+// Most sets how many packets the driver can be offered in one call.
+func (t *Tx) Most(n int) { t.c.most = C.uint32_t(n) }
+
+// Reuse tells the queue where the driver frees into, and CopyFrames which mbufs are the queue's
 // own: size bytes from first on, as far apart as the frames. The caller keeps the ring for
 // as long as this is used.
 func (t *Tx) Reuse(returned []uint64, head, tail *uint32, first uint64, size int) {
@@ -120,13 +127,13 @@ func (t *Tx) Reuse(returned []uint64, head, tail *uint32, first uint64, size int
 }
 
 // CopyFrames implements queue.Copier.
-func (t *Tx) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, c *count.Tx) (valid, sent int, ok bool) {
+func (t *Tx) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, c *count.Tx) (valid, sent int, fault count.Fault, ok bool) {
 	n := reuse + len(frames)
 	if n == 0 {
-		return 0, 0, true
+		return 0, 0, 0, true
 	}
 	if reuse > 0 && t.c.returned == 0 {
-		return 0, 0, false // Reuse was not called
+		return 0, 0, 0, false // Reuse was not called
 	}
 	// Whatever is wrong with mem or from, C has to run: the caller looks for all frames
 	// in scratch afterwards. It touches no memory that an entry is not inside of.
@@ -136,9 +143,9 @@ func (t *Tx) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scr
 		(*C.uint64_t)(unsafe.Pointer(unsafe.SliceData(frames))), C.uint32_t(n),
 		(*C.uint64_t)(unsafe.Pointer(&scratch[0])), (*C.struct_pio_tx_count)(unsafe.Pointer(c))))
 	if t.c.valid == C.UINT32_MAX {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	return int(t.c.valid), sent, true
+	return int(t.c.valid), sent, count.Fault(t.c.fault), true
 }
 
 // Rx receives descriptors on one hardware queue, for one goroutine at a time.
@@ -159,13 +166,13 @@ func NewRx(port, index uint16, region uint64, first, size int, l mbuf.Layout) *R
 }
 
 // RecvDescs implements queue.DescReceiver.
-func (r *Rx) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, bytes uint64) {
+func (r *Rx) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, bytes uint64, tooMany bool) {
 	if len(out) == 0 || len(scratch) < len(out) {
-		return 0, 0, 0
+		return 0, 0, 0, false
 	}
 	C.pio_rx_recv(&r.c, (*C.struct_pio_desc)(unsafe.Pointer(&out[0])),
 		C.uint32_t(len(out)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
-	return int(r.c.n), int(r.c.refused), uint64(r.c.bytes)
+	return int(r.c.n), int(r.c.refused), uint64(r.c.bytes), r.c.too_many != 0
 }
 
 // RxInto receives into the caller's memory on one hardware queue, for one goroutine
@@ -202,7 +209,7 @@ func (r *RxInto) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64) c
 		(*C.struct_pio_desc)(unsafe.Pointer(&into[0])), C.uint64_t(len(into)),
 		C.uint32_t(min(len(into), len(scratch))), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
 	return count.Into{Bad: r.c.bad != 0, Got: int(r.c.got), Seen: int(r.c.seen), N: int(r.c.n),
-		TooLong: int(r.c.too_long), Lost: int(r.c.lost), Bytes: uint64(r.c.bytes)}
+		TooLong: int(r.c.too_long), Lost: int(r.c.lost), TooMany: r.c.too_many != 0, Bytes: uint64(r.c.bytes)}
 }
 
 // FrameOfDiffers is the first of so many frames, stride apart, whose start the C

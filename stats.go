@@ -48,8 +48,8 @@ type RxStats struct {
 	// Filled is how many frames were posted for the NIC to receive into.
 	Filled uint64
 
-	// Batches is how many times Receive asked the hardware and was given
-	// something: one call that returned packets. Packets divided by Batches is
+	// Batches is how many calls of Receive or ReceiveInto returned packets. One
+	// call may ask the hardware several times. Packets divided by Batches is
 	// the effective receive batch size, and it is worth watching.
 	//
 	// A receive loop that looks busy while taking a fraction of the offered

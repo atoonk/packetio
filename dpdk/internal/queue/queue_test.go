@@ -491,6 +491,7 @@ func TestForeignAddressesAreRefused(t *testing.T) {
 	r := newRig(t, 64)
 	q := r.tx(t, poolA, 0, 64, 64)
 	before := q.NumFreeFrames()
+	q.Stats.InFlight.Store(3)
 
 	q.cfg.Returned.PushOne(0x11)                 // far below the region
 	q.cfg.Returned.PushOne(testRegionVA + 1<<40) // far above it

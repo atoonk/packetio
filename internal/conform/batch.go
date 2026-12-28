@@ -219,6 +219,9 @@ func transmitFrom(t *testing.T, open OpenFunc) {
 			if sent == 0 {
 				cannotRun(t, "nothing leaves this device")
 			}
+			if sent < 2*before {
+				t.Fatalf("nothing more is sent after %d of %d packets", sent, 2*before)
+			}
 			if got := settle(q); got != before {
 				t.Fatalf("frames unaccounted for: %d free plus in flight, want %d", got, before)
 			}

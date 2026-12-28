@@ -8,7 +8,8 @@
 frames and has nothing to recycle or free. In this release dpdk queues have them.
 
 **dpdk: `ReceiveInto` copies in C.** For 8 entries or more, one call into C takes the
-packets from the driver, copies them and hands the buffers back. Such a queue does not deliver a
+packets from the driver, copies them and hands the buffers back. Packets that `Poll` or
+`NumReceived` have found are copied first, in Go. Such a queue does not deliver a
 packet that is outside its own frames; it fails, and `Err` says why.
 
 **dpdk: `TransmitFrom` copies and sends in one call into C.** Only when no frame has
@@ -42,6 +43,40 @@ not the packet. `Open` refuses the driver arguments that switch this on: `mprq_e
 (mlx5), `rx_extmbuf_enable` (netvsc) and `ext-buffer` (vhost). It also refuses
 `net_ring`, which always hands over the sender's buffers. Use `net_memif`, or
 `net_vhost` with `net_virtio_user`, to connect two programs.
+
+**dpdk: a queue fails when it sees its driver break the rules**, instead of using a frame
+that the driver may still have. It looks for these, and for no others:
+
+- packets taken out of the middle of a batch
+- the first packet that the driver refused, but has freed
+- more frames freed than are out
+- a count above what was asked for or offered, sending or receiving
+- an address that is not one of the queue's own buffers
+
+It does not see one frame freed twice while another is kept, or a freed packet behind the
+first refused one. A build with `-tags packetio_checked` looks for those as well.
+
+`SendFunc` and `TransmitFrom` then return the error and how many packets are known to be
+sent. `Transmit` returns all it was offered, because none of the frames may be used again.
+The statistics count only the packets known to be sent.
+
+**dpdk: bonding modes 0, 2, 4 and 6 are refused by `Open`.** DPDK's driver moves refused
+packets to the end of the batch there, so a frame could be used again while it was being
+sent. Modes 1, 3 and 5 work. netvsc inside `net_failsafe` is opened with `tx_copybreak=0`,
+because it could free a packet and then refuse it.
+
+**dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it
+never returned in some versions of DPDK, among them 23.11.0. Larger batches go in
+several calls.
+
+This release was run on an Intel X550 (ixgbe) and on net_memif, net_virtio_user, net_vhost,
+net_af_packet and net_null. For i40e, ice, iavf, igb, igc, mlx5, ena, vmxnet3, bnxt, netvsc,
+net_tap, net_af_xdp, net_failsafe and net_bonding the driver's source in DPDK 23.11 was
+read instead.
+
+Known, and not new: net_af_xdp, netvsc, and bnxt while it resets a ring may use a queue's
+buffers from two threads, which can give a frame two owners. With net_af_xdp and netvsc,
+receive and send from one goroutine.
 
 ## v0.2.1
 

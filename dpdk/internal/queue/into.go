@@ -47,6 +47,9 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 	if r.Seen < r.Got || r.Lost > 0 {
 		q.copyRest(mem, into, &r)
 	}
+	if r.TooMany {
+		q.gaveTooMany()
+	}
 	if got := r.N + r.TooLong; got > 0 {
 		q.Stats.Packets.Add(uint64(got))
 		q.Stats.Bytes.Add(r.Bytes)
@@ -67,8 +70,11 @@ func (q *Rx) takeBurst(mem []byte, into []packetio.Desc) (r count.Into) {
 	most := min(len(into), len(q.burst))
 	for r.Got < most {
 		want := min(most-r.Got, driverBurst)
+		if r.Got > 0 && want < smallestBurst {
+			break // the packets wait for the next call
+		}
 		k := q.cfg.PMD.RxBurst(q.burst[r.Got : r.Got+want])
-		if k < 0 || k > want {
+		if r.TooMany = k < 0 || k > want; r.TooMany {
 			break
 		}
 		if r.Got += k; k < want {
@@ -78,15 +84,17 @@ func (q *Rx) takeBurst(mem []byte, into []packetio.Desc) (r count.Into) {
 	return r
 }
 
-// driverBurst is PIO_DRIVER_BURST.
-const driverBurst = 32
+// driverBurst is PIO_DRIVER_BURST, and smallestBurst PIO_SMALLEST_BURST.
+const (
+	driverBurst   = 32
+	smallestBurst = 8
+)
 
 // copyRest deals with the packets that C did not, in order, and gives their buffers
 // back to the driver.
 func (q *Rx) copyRest(mem []byte, into []packetio.Desc, r *count.Into) {
 	if r.Lost > 0 {
-		q.fail(fmt.Errorf("%w: the driver delivered %d more buffers than it was given",
-			packetio.ErrQueueFailed, r.Lost))
+		q.fail(fmt.Errorf("the driver delivered %d more buffers than it was given", r.Lost))
 	}
 	taken := 0
 	for _, va := range q.burst[r.Seen:r.Got] {
@@ -105,8 +113,7 @@ func (q *Rx) copyRest(mem []byte, into []packetio.Desc, r *count.Into) {
 
 func (q *Rx) notOurs(va uint64) {
 	q.Stats.Foreign.Add(1)
-	q.fail(fmt.Errorf("%w: the driver gave back address %#x, which is not one of this queue's buffers",
-		packetio.ErrQueueFailed, va))
+	q.fail(fmt.Errorf("the driver gave back address %#x, which is not one of this queue's buffers", va))
 }
 
 // copyOne copies a packet to the entry that is next, or drops it.

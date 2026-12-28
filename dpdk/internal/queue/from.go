@@ -16,7 +16,7 @@ func (t *Tx) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 	if err := t.Dead(); err != nil || len(from) == 0 {
 		return 0, err
 	}
-	var n int
+	var n int // what is known to be sent, also if the queue fails in this call
 	if t.cfg.Copier == nil || t.cfg.Checksums {
 		n = t.copyDescs(mem, from)
 	} else {
@@ -72,7 +72,7 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 	if reuse < n {
 		frames = t.pool.PopOwn(n-reuse, frames)
 	}
-	valid, sent, ok := t.cfg.Copier.CopyFrames(mem, from, reuse, frames, work.mbufs, &t.Stats.Tx)
+	valid, sent, fault, ok := t.cfg.Copier.CopyFrames(mem, from, reuse, frames, work.mbufs, &t.Stats.Tx)
 	if !ok {
 		// The driver has freed something else, and Complete ends the queue for that.
 		for _, frame := range frames {
@@ -81,13 +81,27 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 		t.Complete(reuse)
 		return 0
 	}
+	gone := sent
+	if fault != 0 {
+		t.completed(reuse)
+		gone = valid
+		sent = t.broken(fault, sent, valid, work.mbufs, func(i int) (uint64, uint32) {
+			if i < reuse {
+				return t.cfg.Returned.taken(reuse - i), from[i].Len
+			}
+			return t.mbufVA + frames[i-reuse], from[i].Len
+		})
+	} else {
+		t.tookBack(reuse)
+		t.lend(work.mbufs[:sent])
+	}
 	if valid > 0 {
 		t.took(sent, valid)
-		if sent == 0 {
+		if gone == 0 {
 			t.Stats.RingFull.Add(1)
 		}
 	}
-	for _, va := range work.mbufs[sent:n] {
+	for _, va := range work.mbufs[gone:n] {
 		t.pool.Push(va - t.mbufVA)
 	}
 	return sent

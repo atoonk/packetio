@@ -1,0 +1,633 @@
+package queue
+
+import (
+	"encoding/binary"
+	"errors"
+	"math/rand"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/internal/pool"
+)
+
+// Drivers that do not keep to the rules. Each does what one of DPDK 23.11 does, or could.
+// A queue may lose its frames to such a driver, and stop. It must never use a frame that
+// the driver still has.
+
+// numbered sends the packets with these numbers, one of the three ways, and says how many
+// the queue took, and what is wrong with it.
+var numbered = map[string]func(r *rig, q *Tx, nums []uint64) (int, error){
+	"Transmit": func(r *rig, q *Tx, nums []uint64) (int, error) {
+		ds := q.AllocOwn(len(nums))
+		for i := range ds {
+			binary.LittleEndian.PutUint64(r.region[ds[i].Addr:], nums[i])
+			ds[i].Len = 60
+		}
+		n := q.Transmit(ds)
+		q.Free(ds[n:])
+		return n, q.Dead()
+	},
+	"SendFunc": func(r *rig, q *Tx, nums []uint64) (int, error) {
+		return q.SendFunc(len(nums), func(i int, b []byte) int {
+			binary.LittleEndian.PutUint64(b, nums[i])
+			return 60
+		})
+	},
+	"TransmitFrom": func(r *rig, q *Tx, nums []uint64) (int, error) {
+		mem, from := make([]byte, 60*len(nums)), make([]packetio.Desc, len(nums))
+		for i := range nums {
+			binary.LittleEndian.PutUint64(mem[60*i:], nums[i])
+			from[i] = packetio.Desc{Addr: uint64(60 * i), Len: 60}
+		}
+		return q.TransmitFrom(mem, from)
+	},
+}
+
+func eachNumbered(t *testing.T, test func(t *testing.T, r *rig, q *Tx, send func(r *rig, q *Tx, nums []uint64) (int, error))) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for name, send := range numbered {
+			t.Run(name, func(t *testing.T) {
+				r := build(t, 256)
+				test(t, r, r.tx(t, poolA, 0, 256, 128), send)
+			})
+		}
+	})
+}
+
+// failed checks what a call says that sent 16 packets when the driver broke the rules after
+// the first known of them, on a queue that had counted before. Transmit keeps all the
+// frames, and says so; the others say how many packets went. No frame is used again.
+func failed(t *testing.T, r *rig, q *Tx, before, n, known int, err error, why string) {
+	t.Helper()
+	oneOwner(t, r, q)
+	if !errors.Is(err, packetio.ErrQueueFailed) || !strings.Contains(err.Error(), why) || err != q.Dead() {
+		t.Fatalf("sent %d with %v, and the queue says %v", n, err, q.Dead())
+	}
+	want := known
+	if strings.HasSuffix(t.Name(), "/Transmit") {
+		want = 16
+	}
+	if n != want {
+		t.Errorf("%d of 16, want %d", n, want)
+	}
+	if s := &q.Stats; s.Packets.Load() != uint64(before+known) || s.Bytes.Load() != uint64(60*(before+known)) {
+		t.Errorf("%d packets and %d bytes counted, want %d more than %d", s.Packets.Load(), s.Bytes.Load(), known, before)
+	}
+}
+
+func (f *fakePMD) number(va uint64) uint64 { return binary.LittleEndian.Uint64(f.packet(va)) }
+
+// oneOwner fails if a frame is free, or waits to be, while the driver has it.
+func oneOwner(t *testing.T, r *rig, q *Tx) {
+	t.Helper()
+	at := map[uint64]string{}
+	put := func(place string, frame uint64) {
+		if at[frame] != "" {
+			t.Fatalf("the frame at %#x is in two places: %s and %s", frame, at[frame], place)
+		}
+		at[frame] = place
+	}
+	free := q.pool.Pop(q.pool.Len(), nil)
+	for _, f := range free {
+		put("the free list", f)
+		q.pool.Push(f)
+	}
+	for _, va := range q.cfg.Returned.peek() {
+		put("the returned ring", r.frameOf(va-r.regionVA))
+	}
+	for _, va := range r.pmd.holding {
+		put("the driver", r.frameOf(va-r.regionVA))
+	}
+}
+
+// Bonding deals a batch out to its members and moves what they refuse to the end.
+func TestDriverThatDoesNotKeepToAPrefix(t *testing.T) {
+	eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
+		refuseOdd := false
+		r.pmd.adverse = func(mbufs []uint64) int {
+			var rest []uint64
+			n := 0
+			for i, va := range mbufs {
+				if refuseOdd && i%2 == 1 {
+					rest = append(rest, va)
+					continue
+				}
+				mbufs[n] = va
+				n++
+			}
+			copy(mbufs[n:], rest)
+			r.pmd.holding = append(r.pmd.holding, mbufs[:n]...)
+			return n
+		}
+		nums := make([]uint64, 16)
+		for range 3 {
+			if n, err := send(r, q, nums); n != len(nums) || err != nil {
+				t.Fatalf("sent %d, %v", n, err)
+			}
+			r.pmd.release()
+			q.Complete(8) // leaves some for TransmitFrom to use again
+		}
+		refuseOdd = true
+		n, err := send(r, q, nums) // the second is the first that was refused
+		failed(t, r, q, 3*16, n, 1, err, "out of the middle of a batch of 16")
+		if out := len(r.pmd.holding) + 8 + q.cfg.Returned.Len(); q.NumInFlight() != out {
+			t.Errorf("%d in flight, want %d", q.NumInFlight(), out)
+		}
+		if n, err := send(r, q, nums); n != 0 || err == nil {
+			t.Errorf("a queue that failed sent %d, %v", n, err)
+		}
+		r.pmd.release()
+		oneOwner(t, r, q)
+	})
+}
+
+// netvsc copies a small packet and frees it, may then find that there is no room to send
+// what it has copied, and says it did not take the packet. Other drivers free what they do
+// take at once, and that is fine.
+func TestDriverThatFreesWhatItRefuses(t *testing.T) {
+	t.Run("across the end of the ring", func(t *testing.T) { driverThatFreesWhatItRefuses(t, true) })
+	driverThatFreesWhatItRefuses(t, false)
+}
+
+func driverThatFreesWhatItRefuses(t *testing.T, wrap bool) {
+	eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
+		take, free := 0, false
+		r.pmd.adverse = func(mbufs []uint64) int {
+			for i, va := range mbufs {
+				if i == take {
+					if free {
+						r.pmd.free(va)
+					}
+					return i
+				}
+				if i%4 == 0 { // too long to copy
+					r.pmd.holding = append(r.pmd.holding, va)
+				} else {
+					r.pmd.free(va)
+				}
+			}
+			return len(mbufs)
+		}
+		nums := make([]uint64, 16)
+		for turn := range 300 {
+			take = turn % 17
+			if n, err := send(r, q, nums); n != take || err != nil {
+				t.Fatalf("a driver that frees what it took: sent %d of %d, %v", n, take, err)
+			}
+			oneOwner(t, r, q)
+			r.pmd.release()
+			q.Complete(20)
+		}
+		if ring := q.cfg.Returned; wrap { // it frees four, the refused one last
+			q.Complete(1 << 20)
+			*ring.head, *ring.tail = uint32(ring.Cap()-2), uint32(ring.Cap()-2)
+		}
+		before := q.NumInFlight() - q.cfg.Returned.Len()
+		take, free = 5, true
+		sent := int(q.Stats.Packets.Load())
+		n, err := send(r, q, nums)
+		failed(t, r, q, sent, n, 5, err, "freed a packet of a batch of 16")
+		if out := q.NumInFlight() - q.cfg.Returned.Len() - before; out < 16-4 {
+			t.Errorf("%d more in flight, want all 16", out)
+		}
+		if n, err := send(r, q, nums); n != 0 || err == nil {
+			t.Errorf("a queue that failed sent %d, %v", n, err)
+		}
+		r.pmd.release()
+		q.Complete(1 << 20)
+		oneOwner(t, r, q)
+	})
+}
+
+// A driver that says it took more than there was. Nobody knows what it has.
+func TestDriverThatTakesTooMany(t *testing.T) {
+	eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
+		tooMany := false
+		r.pmd.adverse = func(mbufs []uint64) int {
+			r.pmd.holding = append(r.pmd.holding, mbufs...)
+			if tooMany {
+				return len(mbufs) + 1
+			}
+			return len(mbufs)
+		}
+		nums := make([]uint64, 16)
+		send(r, q, nums)
+		tooMany = true
+		n, err := send(r, q, nums)
+		failed(t, r, q, 16, n, 0, err, "took more packets than the 16 it was offered")
+		if q.NumInFlight() != 32 {
+			t.Errorf("%d in flight, want 32", q.NumInFlight())
+		}
+	})
+}
+
+// What went before the call with the impossible count is known.
+func TestWhatIsKnownAfterAnImpossibleCount(t *testing.T) {
+	r := newRig(t, 64)
+	q := r.tx(t, poolA, 0, 64, 64)
+	r.pmd.adverse = func([]uint64) int { return ^10 }
+	n, err := numbered["SendFunc"](r, q, make([]uint64, 16))
+	failed(t, r, q, 0, n, 10, err, "took more packets than the 16")
+}
+
+// A driver may receive in groups of eight, so it is asked for no fewer, and the rest
+// waits for the next call.
+func TestReceiveIntoAsksForAGroup(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for entries, want := range map[int]int{8: 8, 31: 31, 32: 32, 33: 32, 39: 32, 40: 40, 64: 64, 71: 64, 72: 72} {
+			r := build(t, 128)
+			q := r.rx(t, poolA, 0, 128, 128)
+			for range 100 {
+				r.pmd.deliver(make([]byte, 60))
+			}
+			mem, into := make([]byte, 64*entries), make([]packetio.Desc, entries)
+			for i := range into {
+				into[i] = packetio.Desc{Addr: uint64(64 * i), Len: 64}
+			}
+			if n, _, err := q.ReceiveInto(mem, into); n != want || err != nil {
+				t.Errorf("%d entries: %d packets, %v; want %d", entries, n, err, want)
+			}
+		}
+	})
+}
+
+// And one that says it received more than it was asked for. What came before that in
+// the same call is good.
+func TestDriverThatGivesTooMany(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for _, before := range []int{0, 32} {
+			for _, into := range []bool{false, true} {
+				if !into && before > 0 {
+					continue
+				}
+				r := build(t, 128)
+				q := r.rx(t, poolA, 0, 128, 128)
+				q.Fill(128)
+				r.pmd.tooMany = true
+				for range before {
+					r.pmd.deliver(make([]byte, 60))
+				}
+				n := 0
+				if into {
+					mem, to := make([]byte, 64*64), make([]packetio.Desc, 64)
+					for i := range to {
+						to[i] = packetio.Desc{Addr: uint64(64 * i), Len: 64}
+					}
+					var err error
+					if n, _, err = q.ReceiveInto(mem, to); err == nil {
+						t.Error("no error")
+					}
+				} else {
+					n = len(q.Receive(64))
+				}
+				if err := q.Dead(); n != before || !errors.Is(err, packetio.ErrQueueFailed) || !strings.Contains(err.Error(), "more packets than it was asked for") {
+					t.Errorf("into %v: %d packets, and the queue says %v; want %d", into, n, err, before)
+				}
+			}
+		}
+	})
+}
+
+// A driver that frees more than it has been given is found out when that is more than
+// what is out.
+func TestDriverThatFreesTwice(t *testing.T) {
+	eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
+		r.pmd.adverse = func(mbufs []uint64) int {
+			r.pmd.holding = append(r.pmd.holding, mbufs...)
+			return len(mbufs)
+		}
+		q.cfg.Name = "transmit queue 2 of DPDK port 1 (net_x)"
+		send(r, q, make([]uint64, 8))
+		r.pmd.free(r.pmd.holding[3])
+		r.pmd.release()
+		q.Complete(1 << 20)
+		const want = "transmit queue 2 of DPDK port 1 (net_x): the driver freed more frames than it was given. Close the device and open it again"
+		if err := q.Dead(); !errors.Is(err, packetio.ErrQueueFailed) || !strings.HasSuffix(err.Error(), want) {
+			t.Fatalf("the queue says %v", err)
+		}
+		if n, err := send(r, q, make([]uint64, 8)); n != 0 || err == nil {
+			t.Errorf("a queue that failed sent %d, %v", n, err)
+		}
+	})
+}
+
+// The checked build also finds what leaves the count right: a frame that is freed twice
+// while another is kept, and a freed one that is not the first of those refused.
+func TestDriverThatFreesWhatItDoesNotHave(t *testing.T) {
+	if !pool.Checked() {
+		t.Skip("only the checked build looks: run with -tags packetio_checked")
+	}
+	for name, adverse := range map[string]func(p *fakePMD, mbufs []uint64) int{
+		"twice": func(p *fakePMD, mbufs []uint64) int {
+			p.free(mbufs[0])
+			p.free(mbufs[0])
+			return len(mbufs)
+		},
+		"a later refused one": func(p *fakePMD, mbufs []uint64) int {
+			p.free(mbufs[len(mbufs)-1])
+			return 1
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
+				r.pmd.adverse = func(mbufs []uint64) int {
+					r.pmd.free(mbufs[0])
+					return len(mbufs)
+				}
+				for range 3 { // so that TransmitFrom has some to use again
+					if _, err := send(r, q, make([]uint64, 1)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r.pmd.adverse = func(mbufs []uint64) int { return adverse(r.pmd, mbufs) }
+				if n, err := send(r, q, make([]uint64, 4)); n == 0 || err != nil {
+					t.Fatalf("sent %d, %v", n, err)
+				}
+				n, err := send(r, q, make([]uint64, 4))
+				if name := t.Name(); strings.HasSuffix(name, "/Transmit") && err == nil {
+					q.Complete(1 << 20) // which Transmit leaves to the caller
+					n, err = send(r, q, make([]uint64, 4))
+				}
+				if n != 0 || err == nil || !strings.Contains(err.Error(), "freed a frame that it did not have") {
+					t.Errorf("sent %d, %v", n, err)
+				}
+			})
+		})
+	}
+}
+
+// The second time may be after the frame was taken back, in each of the ways it can be.
+func TestDriverThatFreesAFrameAgainLater(t *testing.T) {
+	if !pool.Checked() {
+		t.Skip("only the checked build looks: run with -tags packetio_checked")
+	}
+	for name, back := range map[string]func(r *rig, q *Tx) error{
+		"Complete": func(_ *rig, q *Tx) error { q.Complete(1); return q.Dead() },
+		"Reclaim":  func(_ *rig, q *Tx) error { q.Reclaim(1, nil); return q.Dead() },
+		"TransmitFrom": func(r *rig, q *Tx) error {
+			r.pmd.adverse = func([]uint64) int { return 0 } // it is refused, and then free
+			_, err := numbered["TransmitFrom"](r, q, make([]uint64, 1))
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+				r := build(t, 64)
+				q := r.tx(t, poolA, 0, 64, 64)
+				var first uint64
+				r.pmd.adverse = func(mbufs []uint64) int {
+					first = mbufs[0]
+					return len(mbufs)
+				}
+				if n, err := numbered["SendFunc"](r, q, make([]uint64, 4)); n != 4 || err != nil {
+					t.Fatalf("sent %d, %v", n, err)
+				}
+				r.pmd.free(first)
+				if err := back(r, q); err != nil {
+					t.Fatal(err)
+				}
+				r.pmd.free(first)
+				q.Complete(1)
+				if err := q.Dead(); err == nil || !strings.Contains(err.Error(), "freed a frame that it did not have") {
+					t.Errorf("the queue says %v", err)
+				}
+			})
+		})
+	}
+}
+
+// The same with frames of another queue: received ones that are forwarded, and those of a
+// ring joined to this one. The caller of Reclaim must not get one twice.
+func TestDriverThatFreesABorrowedFrameTwice(t *testing.T) {
+	if !pool.Checked() {
+		t.Skip("only the checked build looks: run with -tags packetio_checked")
+	}
+	for from, borrow := range map[string]func(t *testing.T, r *rig, q *Tx) []packetio.Desc{
+		"receive queue": func(t *testing.T, r *rig, _ *Tx) []packetio.Desc {
+			rx := r.rx(t, poolB, 64, 64, 32)
+			rx.Fill(32)
+			for range 4 {
+				r.pmd.deliver(make([]byte, 60))
+			}
+			return rx.Receive(4)
+		},
+		"joined ring": func(t *testing.T, r *rig, q *Tx) []packetio.Desc {
+			other := r.tx(t, poolB, 64, 64, 32)
+			Join([]*Tx{q, other})
+			ds := other.AllocOwn(4)
+			for i := range ds {
+				ds[i].Len = 60
+			}
+			return ds
+		},
+	} {
+		for what, adverse := range map[string]struct {
+			took  int // of 4
+			frees [][]int
+		}{
+			"twice":               {4, [][]int{{0, 0}}},
+			"again later":         {4, [][]int{{0}, {0}}},
+			"a later refused one": {1, [][]int{{3}}},
+		} {
+			for how, back := range map[string]func(q *Tx) int{
+				"Complete": func(q *Tx) int { return q.Complete(8) },
+				"Reclaim":  func(q *Tx) int { _, n := q.Reclaim(8, nil); return n },
+			} {
+				t.Run(from+"/"+what+"/"+how, func(t *testing.T) {
+					eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+						r := build(t, 128)
+						q := r.tx(t, poolA, 0, 64, 32)
+						ds := borrow(t, r, q)
+						var out []uint64
+						r.pmd.adverse = func(mbufs []uint64) int {
+							out = append(out, mbufs...)
+							return adverse.took
+						}
+						if n := q.Transmit(ds); len(ds) != 4 || n != adverse.took {
+							t.Fatalf("sent %d of %d", n, len(ds))
+						}
+						for i, frees := range adverse.frees {
+							if err := q.Dead(); err != nil {
+								t.Fatal(err)
+							}
+							for _, k := range frees {
+								r.pmd.free(out[k])
+							}
+							want := 0
+							if i < len(adverse.frees)-1 {
+								want = 1
+							}
+							if n := back(q); n != want {
+								t.Errorf("%d frames came back, want %d", n, want)
+							}
+						}
+						if err := q.Dead(); err == nil || !strings.Contains(err.Error(), "freed a frame that it did not have") {
+							t.Errorf("the queue says %v", err)
+						}
+					})
+				})
+			}
+		}
+	}
+}
+
+// Workers that receive and send on different threads, with cards that are full for long,
+// then have nothing to do, then are full again: every packet arrives once and in order,
+// and at the end every frame is back where it belongs.
+func TestFullIdleFullWithWorkers(t *testing.T) {
+	const queues, frames, depth = 3, 192, 64
+	total := uint64(30000)
+	if testing.Short() {
+		total /= 10
+	}
+	// With C the port is shared by all queues, and it is not safe for threads.
+	r := newRig(t, 2*queues*frames)
+	type pair struct {
+		rx         *Rx
+		tx         *Tx
+		in, out    *fakePMD
+		descs      chan []packetio.Desc
+		back       chan []packetio.Desc // the frames of what was sent
+		done       chan struct{}
+		want, sent uint64
+	}
+	var ps []*pair
+	for i := range queues {
+		p := &pair{descs: make(chan []packetio.Desc, 4), back: make(chan []packetio.Desc, frames), done: make(chan struct{})}
+		// A driver for each direction, as each has its own thread.
+		p.in, p.out = newFakePMD(r.region, r.regionVA, r.l), newFakePMD(r.region, r.regionVA, r.l)
+		r.pmd = p.in
+		p.rx = r.rxSupply(t, poolA+uint64(2*i)<<20, 2*i*frames, frames, depth, 256)
+		r.pmd = p.out
+		p.tx = r.tx(t, poolA+uint64(2*i+1)<<20, (2*i+1)*frames, frames, depth)
+		p.out.ring = txRing{depth, []freeing{onRequest, whenLow, whenShort}[i]}
+		p.in.returned = map[uint64]*Ring{poolA + uint64(2*i)<<20: p.rx.cfg.Returned}
+		ps = append(ps, p)
+	}
+	fail := make(chan string, 2*queues)
+	for i, p := range ps {
+		go func() { // receives, and hands the frames over
+			defer close(p.descs)
+			rnd := rand.New(rand.NewSource(int64(i)))
+			var kept []packetio.Desc
+			for next := uint64(0); next < total || len(p.in.pending) > 0; {
+				for next < total && len(p.in.pending) < 64 {
+					b := make([]byte, 60)
+					binary.LittleEndian.PutUint64(b, next)
+					p.in.deliver(b)
+					next++
+				}
+				for len(p.back) > 0 {
+					p.rx.Recycle(<-p.back)
+				}
+				p.rx.Fill(p.rx.NumFreeFillSlots())
+				kept = append(kept[:0], p.rx.Receive(1+rnd.Intn(32))...)
+				if len(kept) > 0 {
+					p.descs <- append([]packetio.Desc(nil), kept...)
+				} else {
+					runtime.Gosched()
+				}
+				if p.rx.Dead() != nil {
+					fail <- p.rx.Dead().Error()
+					return
+				}
+			}
+		}()
+		go func() { // sends what it is handed, and gives the frames back
+			defer close(p.done)
+			rnd := rand.New(rand.NewSource(int64(100 + i)))
+			turn := 0
+			step := func() bool {
+				turn++
+				switch phase := turn / 500 % 3; {
+				case phase == 0 && turn%50 != 0: // full: next to nothing leaves
+				default:
+					p.out.finish(rnd.Intn(depth))
+				}
+				if back, _ := p.tx.Reclaim(1<<20, nil); len(back) > 0 {
+					p.back <- back
+				}
+				if p.tx.Dead() != nil {
+					fail <- p.tx.Dead().Error()
+					return false
+				}
+				return true
+			}
+			for ds := range p.descs {
+				for len(ds) > 0 {
+					n := p.tx.Transmit(ds)
+					for _, va := range p.out.holding[len(p.out.holding)-n:] {
+						if num := p.out.number(va); num != p.want {
+							fail <- "a packet is missing, doubled or out of order"
+							return
+						}
+						p.want++
+					}
+					p.sent += uint64(n)
+					ds = ds[n:]
+					if n == 0 {
+						if !step() {
+							return
+						}
+					}
+				}
+				if !step() {
+					return
+				}
+			}
+		}()
+	}
+	for i, p := range ps {
+		select {
+		case <-p.done:
+		case msg := <-fail:
+			t.Fatal(msg)
+		case <-time.After(60 * time.Second):
+			t.Fatalf("queue %d stopped after %d of %d packets", i, p.sent, total)
+		}
+	}
+	select {
+	case msg := <-fail:
+		t.Fatal(msg)
+	default:
+	}
+	for i, p := range ps {
+		if p.sent != total {
+			t.Errorf("queue %d sent %d of %d", i, p.sent, total)
+		}
+		p.out.stop()
+		p.in.stop()
+		back, _ := p.tx.Reclaim(1<<20, nil)
+		p.rx.Recycle(back)
+		for len(p.back) > 0 {
+			p.rx.Recycle(<-p.back)
+		}
+		p.rx.DrainReturned()
+		if got := p.rx.NumFreeFrames() + p.rx.cfg.Supply.Len(); got != frames || p.tx.NumFreeFrames() != frames || p.tx.NumInFlight() != 0 {
+			t.Errorf("queue %d: %d of %d receive frames and %d of %d others are back, %d in flight",
+				i, got, frames, p.tx.NumFreeFrames(), frames, p.tx.NumInFlight())
+		}
+	}
+}
+
+// Frames that are free when ReceiveInto begins go to the driver, wherever they wait. A
+// caller that never calls Fill has no other way to get them there.
+func TestReceiveIntoGivesTheDriverWhatIsFree(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		r := build(t, 64)
+		q := r.rx(t, poolA, 0, 64, 64)
+		if q.NumFreeFrames() != 64 || q.cfg.Returned.Len() != 0 {
+			t.Fatal("the frames of a new queue are not all in its pool")
+		}
+		mem, into := make([]byte, 2048), []packetio.Desc{{Addr: 0, Len: 2048}}
+		if n, _, err := q.ReceiveInto(mem, into); n != 0 || err != nil {
+			t.Fatal(n, err)
+		}
+		if q.NumFreeFrames() != 0 || q.cfg.Supply.Len() != 64 {
+			t.Errorf("%d frames are still free, and the driver can have %d", q.NumFreeFrames(), q.cfg.Supply.Len())
+		}
+	})
+}

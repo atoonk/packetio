@@ -176,9 +176,10 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 	if extra != "" {
 		devargs += "," + extra
 	}
-	if err := inOtherMemory(devargs); err != nil {
+	if err := errors.Join(inOtherMemory(devargs), outOfOrder(devargs)); err != nil {
 		return nil, err
 	}
+	devargs = withoutCopybreak(devargs)
 
 	// One transmit queue may be backed by several hardware send queues; see
 	// TxQueue. On a Mellanox PMD the ceiling that matters at high rate is per
@@ -440,15 +441,17 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 		// The one place that says which hardware queue this is: Go sends on
 		// it for some batches and C for the others.
 		pmd := eal.Queue{Port: d.port, Index: uint16(pmdIdx), TxCleanup: eal.TxCleanupWorks(d.info.Driver),
-			TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver)}
+			TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver), TxMost: eal.TxBurstMost(d.info.Driver)}
 		tx := burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
 			len(d.region.Bytes), d.layout, s.pool.VA)
+		tx.Most(pmd.TxMost)
 		returned, head, tail := s.pool.Returned.Raw()
 		tx.Reuse(returned, head, tail, d.region.VA+uint64(d.layout.MbufOffset(s.first*d.layout.Stride)),
 			s.frames*d.layout.Stride)
 		q, err := queue.NewTx(queue.Config{
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,
+			Name:     d.queueName("transmit", pmdIdx),
 			Returned: s.pool.Returned, PMD: pmd,
 			Checksums: d.txChecksums, TSO: d.tso,
 			Sender: tx, Framer: tx, Copier: tx,
@@ -477,6 +480,7 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 	q, err := queue.NewRx(queue.Config{
 		Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 		PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.rxDepth,
+		Name:   d.queueName("receive", index),
 		Supply: s.pool.Supply, Returned: s.pool.Returned, SupplyResets: true,
 		PMD: pmd,
 		Receiver: burst.NewRx(uint16(pmd.Port), pmd.Index, d.region.VA,
@@ -488,6 +492,11 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 		return nil, err
 	}
 	return &RxQueue{q: q, dev: d, pool: s.pool, index: index}, nil
+}
+
+// queueName is how an error names one hardware queue.
+func (d *Device) queueName(direction string, index int) string {
+	return fmt.Sprintf("%s queue %d of DPDK port %d (%s)", direction, index, d.port, d.info.Driver)
 }
 
 // setupError marks a queue the driver refused as worth another try.

@@ -19,9 +19,14 @@ static int lie;
 static void *data[RTE_MAX_QUEUES_PER_PORT];
 static void *clbk[RTE_MAX_QUEUES_PER_PORT];
 
+static int drive;
+extern uint16_t pioFakeDriver(uint64_t *mbufs, uint16_t n); /* in fakeport.go */
+
 static uint16_t fake_tx(void *q, struct rte_mbuf **pkts, uint16_t n)
 {
 	(void)q;
+	if (drive)
+		return pioFakeDriver((uint64_t *)pkts, n);
 	memcpy(offered, pkts, n * sizeof(*pkts));
 	n_offered = n;
 	n_taken = n < accept_max ? n : accept_max;
@@ -34,7 +39,7 @@ static uint32_t n_given, next_given, burst_max = UINT16_MAX, group = 1;
 static uint16_t fake_rx(void *q, struct rte_mbuf **pkts, uint16_t n)
 {
 	(void)q;
-	if (lie)
+	if (lie && next_given == n_given)
 		return n + 1;
 	if (n > burst_max)
 		n = burst_max;
@@ -80,6 +85,7 @@ int pio_fake_install(void)
 }
 
 void pio_fake_accept(uint32_t n) { accept_max = n; }
+void pio_fake_drive(int on) { drive = on; }
 void pio_fake_lie(int on) { lie = on; }
 
 uint64_t *pio_fake_took(uint32_t *n, uint32_t *taken)

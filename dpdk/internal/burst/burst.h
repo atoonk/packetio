@@ -36,11 +36,12 @@ struct pio_tx {
 	uint16_t queue;
 
 	uint32_t valid;      /* descriptors before the first bad one */
-	uint32_t sent;       /* how many of those the driver took */
+	uint32_t sent;       /* how many of those the driver says it took */
+	uint32_t fault;      /* 0, or what the driver did wrong: PIO_TX_MIXED and so on */
 	uint64_t bytes;      /* in the packets it took */
 
-	/* For pio_tx_copy: the ring the driver frees into, as the addresses of its
-	 * array and its indices, and the mbufs of the queue's own frames, of which the
+	/* The ring the driver frees into, as the addresses of its array and its
+	 * indices, or zero; and for pio_tx_copy the mbufs of the queue's own frames, of which the
 	 * first is at own and the last less than own_len behind it. */
 	uint64_t returned;
 	uint64_t head;
@@ -48,7 +49,17 @@ struct pio_tx {
 	uint64_t own;
 	uint64_t own_len;
 	uint32_t mask;
+
+	uint32_t most;       /* packets the driver can be offered in one call */
 };
+
+/* What is in fault after the next three. The driver has not taken the first packets, has
+ * freed the first one that it did not take, or says that it took more than it was offered:
+ * sent is then without the call in which it did. They have counted nothing of the batch,
+ * and none of its frames may be used again. count.Fault has the same numbers. */
+#define PIO_TX_MIXED    1
+#define PIO_TX_FREED    2
+#define PIO_TX_TOO_MANY 3
 
 /* pio_tx_send checks each descriptor, writes its mbuf, and offers all of them to
  * the driver in one burst. It stops at the first descriptor that does not name
@@ -68,7 +79,7 @@ struct pio_tx_count {
  * in the region each starts: it writes the mbufs, for packets of so many bytes
  * after the headroom, and offers them to the driver in one burst. It counts the
  * batch. mbufs is scratch for n addresses. Returns how many the driver took. */
-uint32_t pio_tx_frames(const struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
+uint32_t pio_tx_frames(struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
 		       uint64_t *mbufs, uint32_t n, struct pio_tx_count *c);
 
 /* pio_tx_copy is pio_tx_frames for packets that are in mem: it copies each entry's packet
@@ -95,6 +106,7 @@ struct pio_rx {
 
 	uint32_t n;          /* descriptors written */
 	uint32_t refused;    /* mbufs left in the scratch array for Go */
+	uint32_t too_many;   /* the driver says it gave more than it was asked for */
 	uint64_t bytes;      /* in the packets described */
 };
 
@@ -127,6 +139,7 @@ struct pio_rx_into {
 	uint32_t n;          /* packets copied */
 	uint32_t too_long;   /* packets dropped */
 	uint32_t lost;       /* buffers the supply had no room for */
+	uint32_t too_many;   /* the driver says it gave more than it was asked for */
 	uint64_t bytes;      /* in the packets, dropped ones too */
 };
 

@@ -29,7 +29,7 @@ type reusing struct {
 	n int
 }
 
-func (c *reusing) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, n *count.Tx) (valid, sent int, ok bool) {
+func (c *reusing) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, n *count.Tx) (valid, sent int, fault count.Fault, ok bool) {
 	c.n += reuse
 	return c.Tx.CopyFrames(mem, from, reuse, frames, scratch, n)
 }

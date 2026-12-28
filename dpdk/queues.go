@@ -144,7 +144,9 @@ func (q *TxQueue) skipDry() {
 }
 
 // Transmit hands descriptors to the driver and returns how many it took, always
-// a prefix. Each batch goes to one ring; the next batch goes to the next.
+// a prefix. Each batch goes to one ring; the next batch goes to the next. If the driver
+// breaks the rules the queue fails, and all frames it was offered are gone: see
+// [packetio.TxQueue].
 func (q *TxQueue) Transmit(descs []packetio.Desc) int {
 	if q.closed.Load() {
 		return 0

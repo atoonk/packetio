@@ -67,6 +67,10 @@ type fakePMD struct {
 	watch       bool            // check buffers and remember what was sent
 	sentBytes   [][]byte        // the packets in holding, as they were handed over
 	fault       error           // what a real driver would have tripped over
+
+	// adverse, when set, is a driver that does not keep to the rules, instead of all of this.
+	adverse func(mbufs []uint64) int
+	tooMany bool // receive bursts say they gave more than they were asked for
 }
 
 func newFakePMD(region []byte, regionVA uint64, l mbuf.Layout) *fakePMD {
@@ -153,6 +157,9 @@ func (f *fakePMD) takes(n int) int {
 }
 
 func (f *fakePMD) TxBurst(mbufs []uint64) int {
+	if f.adverse != nil {
+		return f.adverse(mbufs)
+	}
 	if f.ring.size > 0 {
 		n := f.burst(len(mbufs))
 		if f.refuse {
@@ -339,6 +346,9 @@ func (f *fakePMD) post() bool {
 }
 
 func (f *fakePMD) RxBurst(out []uint64) int {
+	if f.tooMany && len(f.pending) == 0 {
+		return len(out) + 1
+	}
 	if f.depth > 0 {
 		n := 0
 		for n < len(out) && len(f.pending) > 0 && f.post() && len(f.held) > 0 {

@@ -80,6 +80,55 @@ func TestAPacketInPartsOverSeveralCalls(t *testing.T) {
 	}
 }
 
+// Receive may take the rest of a packet that ReceiveInto stopped inside, or the start of one
+// whose rest then comes to ReceiveInto. Each packet after that is whole.
+func TestReceiveBetweenThePartsOfAPacket(t *testing.T) {
+	const more = packetio.OptContinued
+	m := make([]byte, 4*64)
+	for i := range m {
+		m[i] = byte(i / 64)
+	}
+	for _, c := range []struct {
+		options      []uint32
+		receiveFirst bool
+		got          string
+		tooLong      int
+	}{
+		{[]uint32{more, 0, 0}, true, "\x02", 1},  // Receive has the start
+		{[]uint32{more, 0, 0}, false, "\x02", 0}, // and here the end
+	} {
+		ring := &parts{region: memory{b: m}, free: 4}
+		for i, o := range c.options {
+			ring.wait = append(ring.wait, packetio.Desc{Addr: uint64(i * 64), Len: 60, Options: o})
+		}
+		q := &Rx{RxQueue: ring}
+		into := func(entries int) (got []byte, tooLong int) {
+			mem, to := make([]byte, 256), make([]packetio.Desc, entries)
+			for i := range to {
+				to[i] = packetio.Desc{Addr: uint64(i * 64), Len: 64}
+			}
+			n, tooLong, err := q.ReceiveInto(mem, to)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range to[:n] {
+				got = append(got, mem[d.Addr])
+			}
+			return got, tooLong
+		}
+		if !c.receiveFirst {
+			if got, tooLong := into(1); len(got) != 0 || tooLong != 0 {
+				t.Fatalf("half a packet: %d packets, %d too long", len(got), tooLong)
+			}
+		}
+		q.Fill(4)
+		q.Recycle(q.Receive(1))
+		if got, tooLong := into(4); string(got) != c.got || tooLong != c.tooLong {
+			t.Errorf("Receive first %v: packets %d and %d dropped, want %d and %d", c.receiveFirst, got, tooLong, []byte(c.got), c.tooLong)
+		}
+	}
+}
+
 // taker is a transmit queue with a ring that has room for some packets only.
 type taker struct {
 	packetio.TxQueue

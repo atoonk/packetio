@@ -18,6 +18,56 @@
 #include <emmintrin.h>
 #endif
 
+/* pio_tx_offer has the driver take the first of n packets, and says how many it took. Not
+ * all drivers can be offered any number in one call: see most. */
+static inline uint32_t pio_tx_offer(struct pio_tx *t, uint64_t *mbufs, uint32_t n)
+{
+	uint32_t sent = 0, want, k;
+
+	t->fault = 0;
+	do {
+		want = RTE_MIN(n - sent, t->most);
+		k = rte_eth_tx_burst(t->port, t->queue, (struct rte_mbuf **)mbufs + sent, want);
+		if (unlikely(k > want)) {
+			t->fault = PIO_TX_TOO_MANY;
+			break;
+		}
+		sent += k;
+	} while (unlikely(k == want && sent < n));
+	return sent;
+}
+
+/* When a driver takes only some packets, the callers go on with those after the count it
+ * returned: they have the frames again. It has to mean the first ones by that, and to
+ * leave the others alone. Two drivers do not.
+ *
+ * Bonding deals a batch out to its members and moves the packets that one of them refused
+ * to the end. The array then has other mbufs from the count on than were put there.
+ *
+ * netvsc copies a small packet and frees its mbuf, and may find only then that the channel
+ * is full. The first packet that it refused is then one that it has freed.
+ *
+ * Opening a device keeps both from happening. If one does all the same, it is not known
+ * whose the frames are, so the queue ends: PIO_TX_MIXED and PIO_TX_FREED. The same goes
+ * for a driver that says it took more than it was offered: PIO_TX_TOO_MANY. Go counts
+ * such a batch, because it takes a closer look: see broken in queue.go. */
+static inline uint32_t pio_tx_tail(const struct pio_tx *t)
+{
+	return t->returned ? __atomic_load_n((uint32_t *)(uintptr_t)t->tail, __ATOMIC_ACQUIRE) : 0;
+}
+
+/* Whether the driver has freed mbuf since the returned ring's tail was at before. */
+static int pio_tx_freed(const struct pio_tx *t, uint64_t mbuf, uint32_t before)
+{
+	const uint64_t *buf = (const uint64_t *)(uintptr_t)t->returned;
+	uint32_t i;
+
+	for (i = pio_tx_tail(t); i != before; i--)
+		if (buf[(i - 1) & t->mask] == mbuf)
+			return 1;
+	return 0;
+}
+
 /* How far ahead mbufs are fetched. They were last written when the driver
  * freed them, a ring ago. */
 #define PIO_TX_AHEAD 4
@@ -32,7 +82,7 @@ void pio_tx_send(struct pio_tx *t, const struct pio_desc *descs, uint32_t n,
 	struct rte_mempool *pool = (struct rte_mempool *)(uintptr_t)t->pool;
 	/* data_off zero, one reference, one segment, no port. */
 	uint64_t rearm0, bytes = 0;
-	uint32_t i, sent;
+	uint32_t i, k, sent, before;
 
 	{
 		const uint16_t word[4] = { 0, 1, 1, RTE_MBUF_PORT_INVALID };
@@ -89,12 +139,18 @@ void pio_tx_send(struct pio_tx *t, const struct pio_desc *descs, uint32_t n,
 	}
 
 	t->valid = i;
-	sent = 0;
+	sent = t->fault = 0;
+	before = pio_tx_tail(t);
 	if (i > 0)
-		sent = rte_eth_tx_burst(t->port, t->queue, (struct rte_mbuf **)mbufs, i);
-	if (unlikely(sent > i))
-		sent = 0; /* a driver that lies gets nothing recorded */
+		sent = pio_tx_offer(t, mbufs, i);
 	t->sent = sent;
+	if (sent < i && likely(!t->fault)) {
+		if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
+			t->fault = PIO_TX_FREED;
+		for (k = sent; k < i; k++)
+			if (unlikely(mbufs[k] != mbuf0 + pio_frame_of(descs[k].addr, stride, inv)))
+				t->fault = PIO_TX_MIXED;
+	}
 	while (i > sent)
 		bytes -= descs[--i].len;
 	t->bytes = bytes;
@@ -107,14 +163,14 @@ static inline void pio_count(uint64_t *p, uint64_t n)
 	__atomic_store_n(p, __atomic_load_n(p, __ATOMIC_RELAXED) + n, __ATOMIC_RELAXED);
 }
 
-uint32_t pio_tx_frames(const struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
+uint32_t pio_tx_frames(struct pio_tx *t, const uint64_t *frames, const uint32_t *lens,
 		       uint64_t *mbufs, uint32_t n, struct pio_tx_count *c)
 {
 	const uint64_t mbuf0 = t->f.region + t->f.mbuf_off;
 	struct rte_mempool *pool = (struct rte_mempool *)(uintptr_t)t->pool;
 	const uint16_t word[4] = { RTE_PKTMBUF_HEADROOM, 1, 1, RTE_MBUF_PORT_INVALID };
 	uint64_t rearm, bytes = 0;
-	uint32_t i, sent;
+	uint32_t i, sent, before;
 
 	memcpy(&rearm, word, sizeof(rearm));
 	for (i = 0; i < n; i++) {
@@ -139,9 +195,19 @@ uint32_t pio_tx_frames(const struct pio_tx *t, const uint64_t *frames, const uin
 		bytes += len;
 	}
 
-	sent = rte_eth_tx_burst(t->port, t->queue, (struct rte_mbuf **)mbufs, n);
-	if (unlikely(sent > n))
-		sent = 0; /* a driver that lies gets nothing recorded */
+	before = pio_tx_tail(t);
+	sent = pio_tx_offer(t, mbufs, n);
+	if (sent < n) {
+		if (likely(!t->fault)) {
+			if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
+				t->fault = PIO_TX_FREED;
+			for (i = sent; i < n; i++)
+				if (unlikely(mbufs[i] != mbuf0 + frames[i]))
+					t->fault = PIO_TX_MIXED;
+		}
+		if (unlikely(t->fault))
+			return sent;
+	}
 	while (n > sent)
 		bytes -= lens[--n];
 
@@ -184,8 +250,9 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
 	if (max > UINT16_MAX)
 		max = UINT16_MAX;
 	got = rte_eth_rx_burst(r->port, r->queue, (struct rte_mbuf **)mbufs, max);
+	r->too_many = got > max;
 	if (unlikely(got > max))
-		got = 0; /* a driver that lies gets nothing recorded */
+		got = 0; /* nothing in mbufs can be trusted */
 
 	for (i = 0; i < got; i++) {
 		uint64_t off = mbufs[i] - region, frame = pio_frame_of(off, stride, inv);
@@ -228,6 +295,9 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
 /* The most that is asked of the driver at once. Vector receive functions give no
  * more than this. */
 #define PIO_DRIVER_BURST 32
+
+/* The least. Some of them receive in groups of 4 or 8 and give nothing for less. */
+#define PIO_SMALLEST_BURST 8
 
 /* Reads and writes exactly len bytes. Between 32 and 128 the moves overlap in the
  * middle, which is cheaper than finding out how many are needed. */
@@ -365,9 +435,12 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 		     uint64_t *mbufs, struct pio_tx_count *c)
 {
 	const uint64_t mbuf0 = t->f.region + t->f.mbuf_off;
+	const uint64_t *ring = (const uint64_t *)(uintptr_t)t->returned;
+	const uint32_t start = reuse > 0 ? *(uint32_t *)(uintptr_t)t->head : 0;
 	uint64_t bytes = 0;
-	uint32_t i, sent = 0;
+	uint32_t i, k, before, sent = 0;
 
+	t->fault = 0;
 	if (reuse > 0 && !pio_returned_take(t, mbufs, reuse)) {
 		t->valid = UINT32_MAX;
 		return 0;
@@ -378,10 +451,23 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 	if (i == reuse)
 		i = pio_copy_out(t, mem, mem_len, from, mbufs, i, n, 0, &bytes);
 	t->valid = i;
+	before = pio_tx_tail(t);
 	if (i > 0)
-		sent = rte_eth_tx_burst(t->port, t->queue, (struct rte_mbuf **)mbufs, i);
-	if (unlikely(sent > i))
-		sent = 0; /* a driver that lies gets nothing recorded */
+		sent = pio_tx_offer(t, mbufs, i);
+	if (sent < i) {
+		if (likely(!t->fault)) {
+			if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
+				t->fault = PIO_TX_FREED;
+			/* What was taken from the ring is still there: from start on it has had
+			 * room for all that is out, and for the packets that this burst took. */
+			for (k = sent; k < i; k++)
+				if (unlikely(mbufs[k] != (k < reuse ? ring[(start + k) & t->mask] :
+							  mbuf0 + frames[k - reuse])))
+					t->fault = PIO_TX_MIXED;
+		}
+		if (unlikely(t->fault))
+			return sent;
+	}
 	while (i > sent) /* from the caller's entries: the mbufs are not read again */
 		bytes -= from[--i].len;
 
@@ -403,7 +489,7 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 	uint32_t got = 0, too_long = 0, i;
 	uint64_t bytes = 0;
 
-	r->bad = r->got = r->seen = r->n = r->too_long = r->lost = 0;
+	r->bad = r->got = r->seen = r->n = r->too_long = r->lost = r->too_many = 0;
 	r->bytes = 0;
 	if (unlikely(pio_entries_bad(into, entries, mem_len))) {
 		r->bad = 1;
@@ -411,10 +497,15 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 	}
 	while (got < max) {
 		uint32_t want = RTE_MIN(max - got, (uint32_t)PIO_DRIVER_BURST);
-		uint32_t k = rte_eth_rx_burst(r->port, r->queue, (struct rte_mbuf **)mbufs + got, want);
+		uint32_t k;
 
-		if (unlikely(k > want))
-			k = 0; /* a driver that lies gets nothing recorded */
+		if (unlikely(got > 0 && want < PIO_SMALLEST_BURST))
+			break; /* the packets wait for the next call */
+		k = rte_eth_rx_burst(r->port, r->queue, (struct rte_mbuf **)mbufs + got, want);
+		if (unlikely(k > want)) {
+			r->too_many = 1;
+			break;
+		}
 		for (i = 0; i < k; i++)
 			__builtin_prefetch((const char *)(uintptr_t)mbufs[got + i] +
 					   sizeof(struct rte_mbuf) + RTE_PKTMBUF_HEADROOM);

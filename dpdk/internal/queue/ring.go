@@ -125,6 +125,10 @@ func (r *Ring) front(n int) (a, b []uint64) { return r.pieces(*r.head, n) }
 // drop removes the first n addresses, which nobody reads any more.
 func (r *Ring) drop(n int) { atomic.StoreUint32(r.head, *r.head+uint32(n)) }
 
+// taken is the address that was dropped as the n-th last, if nothing has been written over
+// it.
+func (r *Ring) taken(n int) uint64 { return r.buf[(*r.head-uint32(n))&r.mask] }
+
 // back is the space for n more addresses, which is there according to Room, in two
 // pieces like front. They are in the ring from add on.
 func (r *Ring) back(n int) (a, b []uint64) { return r.pieces(*r.tail, n) }

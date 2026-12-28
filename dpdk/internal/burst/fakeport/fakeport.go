@@ -27,13 +27,32 @@ func Install() { C.pio_fake_install() }
 // Accept sets how many mbufs the next bursts take at most.
 func Accept(n int) { C.pio_fake_accept(C.uint32_t(n)) }
 
-// Lie makes bursts claim to have taken more than they were offered.
+// Lie makes bursts claim to have taken more than they were offered, and receive bursts to
+// have given more than was asked for, once what Give gave is gone.
 func Lie(on bool) {
 	var v C.int
 	if on {
 		v = 1
 	}
 	C.pio_fake_lie(v)
+}
+
+var driver func(mbufs []uint64) int
+
+// Drive has f be the driver: it gets the very array a burst was called with, and may
+// change it. With nil the port is itself again.
+func Drive(f func(mbufs []uint64) int) {
+	driver = f
+	var on C.int
+	if f != nil {
+		on = 1
+	}
+	C.pio_fake_drive(on)
+}
+
+//export pioFakeDriver
+func pioFakeDriver(mbufs *C.uint64_t, n C.uint16_t) C.uint16_t {
+	return C.uint16_t(driver(unsafe.Slice((*uint64)(unsafe.Pointer(mbufs)), int(n))))
 }
 
 // Took returns the mbufs the last burst was offered, and how many it took. The
