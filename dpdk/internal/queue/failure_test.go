@@ -1135,3 +1135,21 @@ func TestAFaultWithoutAName(t *testing.T) {
 		t.Errorf("%d, %v", n, q.Dead())
 	}
 }
+
+// Fill has looked at how many frames are free. If there are fewer when it takes them, a
+// second goroutine is in the queue, which is not allowed. That is an error and no panic.
+func TestFreeFramesGoneDuringFill(t *testing.T) {
+	for _, n := range []int{4, -1} {
+		r := newRig(t, 128)
+		q := r.rx(t, poolA, 0, 128, 64)
+		q.cfg.SupplyResets = true
+		q.pool.Pop(q.pool.Len()-3, nil)
+		if got := q.fillPlain(n); got != 0 || !errors.Is(q.Dead(), errTwoUsers) || !errors.Is(q.Dead(), packetio.ErrQueueFailed) {
+			t.Errorf("%d frames of 3: %d, and the queue says %v", n, got, q.Dead())
+		}
+		if q.pool.Len() != 3 || q.cfg.Supply.Len() != 0 || q.NumOutstanding() != 0 {
+			t.Errorf("%d frames of 3: %d are free, the supply has %d, the driver %d", n,
+				q.pool.Len(), q.cfg.Supply.Len(), q.NumOutstanding())
+		}
+	}
+}

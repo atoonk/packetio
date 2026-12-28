@@ -1176,7 +1176,11 @@ func (t *Tx) ready(max int) int {
 	return min(n, max)
 }
 
-var errFreedMore = errors.New("the driver freed more frames than it was given")
+var errFreedMore = errors.New("the driver freed more frames than it was given" + orTwoUsers)
+
+// orTwoUsers ends what is said about a driver that seems to break the rules, because the
+// numbers and the addresses are as wrong after a queue was used in a way it does not allow.
+const orTwoUsers = ", or two goroutines used the queue at once"
 
 // completed counts frames that came back from the driver.
 func (t *Tx) completed(n int) {
@@ -1238,7 +1242,7 @@ func (t *Tx) waitingOwn(n int) {
 
 func (t *Tx) notSent(va uint64) {
 	t.Stats.Foreign.Add(1)
-	t.fail(fmt.Errorf("the driver freed address %#x, which is no buffer that this queue sent", va))
+	t.fail(fmt.Errorf("the driver freed address %#x, which is no buffer that this queue sent%s", va, orTwoUsers))
 }
 
 // SendFunc is the whole transmit cycle in one call: take back what the driver
@@ -1488,7 +1492,11 @@ func (q *Rx) Fill(n int) int {
 func (q *Rx) fillPlain(n int) int {
 	n = min(n, q.cfg.Supply.Room())
 	bias := q.mbufVA
-	frames := q.pool.Top(n)
+	frames := q.pool.Take(n)
+	if len(frames) != n {
+		q.fail(errTwoUsers)
+		return 0
+	}
 	first, second := q.cfg.Supply.back(n) // the second is empty unless the ring wraps
 	for i, frame := range frames[:len(first)] {
 		first[i] = frame + bias
@@ -1497,7 +1505,6 @@ func (q *Rx) fillPlain(n int) int {
 		second[i] = frame + bias
 	}
 	q.cfg.Supply.add(n)
-	q.pool.Drop(n)
 	q.outstanding.Add(int64(n))
 	q.Stats.Filled.Add(uint64(n))
 	return n
@@ -1617,7 +1624,10 @@ func (q *Rx) enough(n int, vas []uint64) bool {
 	return true
 }
 
-var errGaveMore = errors.New("the driver gave back more buffers than it had")
+var (
+	errGaveMore = errors.New("the driver gave back more buffers than it had" + orTwoUsers)
+	errTwoUsers = errors.New("its free buffers changed during a call, so two goroutines used it at once")
+)
 
 // gaveTooMany ends the queue. What the driver wrote cannot be trusted, so the frames stay
 // counted as its own.

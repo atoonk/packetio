@@ -11,7 +11,7 @@ import (
 // refused. In the normal build all of this compiles to nothing: each function that is called
 // for every batch only asks which build it is, so that it can be inlined.
 
-var errFreedNotOut = errors.New("the driver freed a frame that it did not have")
+var errFreedNotOut = errors.New("the driver freed a frame that it did not have" + orTwoUsers)
 
 // lentFrame is where lent has the frame of an mbuf, or false if va is not exactly one.
 func (t *Tx) lentFrame(va uint64) (int, bool) {

@@ -131,7 +131,7 @@ func (q *Rx) copyRest(mem []byte, into []packetio.Desc, r *count.Into) {
 
 func (q *Rx) notOurs(va uint64) {
 	q.Stats.Foreign.Add(1)
-	q.fail(fmt.Errorf("the driver gave back address %#x, which is not one of this queue's buffers", va))
+	q.fail(fmt.Errorf("the driver gave back address %#x, which is not one of this queue's buffers%s", va, orTwoUsers))
 }
 
 // copyOne copies a packet to the entry that is next, or drops it.

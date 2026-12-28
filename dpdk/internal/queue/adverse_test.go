@@ -340,7 +340,7 @@ func TestDriverThatFreesTwice(t *testing.T) {
 		r.pmd.free(r.pmd.holding[3])
 		r.pmd.release()
 		q.Complete(1 << 20)
-		const want = "transmit queue 2 of DPDK port 1 (net_x): the driver freed more frames than it was given. Close the device and open it again"
+		const want = "transmit queue 2 of DPDK port 1 (net_x): the driver freed more frames than it was given, or two goroutines used the queue at once. Close the device and open it again"
 		if err := q.Dead(); !errors.Is(err, packetio.ErrQueueFailed) || !strings.HasSuffix(err.Error(), want) {
 			t.Fatalf("the queue says %v", err)
 		}

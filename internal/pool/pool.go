@@ -283,16 +283,21 @@ func (p *Frames) Recycle(descs []packetio.Desc) {
 	}
 }
 
-// Top is the n frames Pop would remove, in the same order. They stay free until
-// Drop.
+// Top is the n frames Pop would remove, in the same order. They stay free.
 func (p *Frames) Top(n int) []uint64 { return p.free[len(p.free)-n:] }
 
-// Drop is Pop for a caller who has the frames from Top. It does not note that they
-// are the caller's, so it is not for a pool that PopOwn is used on.
-func (p *Frames) Drop(n int) {
-	left := len(p.free) - n
-	p.markTaken(p.free[left:])
-	p.free = p.free[:left]
+// Take is Pop without a copy: what it returns is good until a frame comes back. It returns
+// nil if there are not n frames, which the caller has looked at before. It does not note
+// that they are the caller's, so it is not for a pool that PopOwn is used on.
+func (p *Frames) Take(n int) []uint64 {
+	free := p.free
+	left := len(free) - n
+	if uint(left) > uint(len(free)) { // n is negative, or more than there are
+		return nil
+	}
+	p.markTaken(free[left:])
+	p.free = free[:left]
+	return free[left:]
 }
 
 // Rejected is how many pushes were refused: foreign, unaligned, surplus, or, in
