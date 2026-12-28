@@ -75,6 +75,9 @@ packets to the end of the batch there, so a frame could be used again while it w
 sent. Modes 1, 3 and 5 work. netvsc inside `net_failsafe` is opened with `tx_copybreak=0`,
 because it could free a packet and then refuse it.
 
+`Open` returns `ErrUnsupported` for these modes, and for the driver and the driver arguments
+above that use other memory.
+
 **dpdk: finished frames are asked for with care on ixgbe, i40e, ice, txgbe and ngbe.** Their
 cleanup call may look at a descriptor that is not in use: ixgbe, i40e and ice count one too
 many, and txgbe and ngbe do not count in one of their two versions. On ixgbe without its

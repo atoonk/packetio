@@ -148,15 +148,15 @@ func driverArgs(devargs string) []driverArg {
 // packet all the same fails.
 func inOtherMemory(devargs string) error {
 	if netRing.MatchString(devargs) {
-		return errors.New("dpdk: the net_ring driver delivers the sender's buffers instead of the ones it " +
-			"was given, which is not supported; net_memif and net_vhost with net_virtio_user connect programs")
+		return fmt.Errorf("dpdk: %w: the net_ring driver delivers the sender's buffers instead of the ones it "+
+			"was given; net_memif and net_vhost with net_virtio_user connect programs", packetio.ErrUnsupported)
 	}
 	for _, arg := range driverArgs(devargs) {
 		switch arg.key {
 		case "mprq_en", "rx_extmbuf_enable", "ext-buffer":
 			if n, err := strconv.ParseInt(arg.value, 0, 64); err != nil || n != 0 {
-				return fmt.Errorf("dpdk: the driver argument %s=%s makes the driver deliver packets in other memory "+
-					"than the buffers it was given, which is not supported", arg.key, arg.value)
+				return fmt.Errorf("dpdk: %w: the driver argument %s=%s makes the driver deliver packets in other memory "+
+					"than the buffers it was given; leave it out or set it to 0", packetio.ErrUnsupported, arg.key, arg.value)
 			}
 		}
 	}
@@ -176,8 +176,8 @@ func outOfOrder(devargs string) error {
 			continue
 		}
 		if n, err := strconv.ParseUint(arg.value, 0, 8); err != nil || n != 1 && n != 3 && n != 5 {
-			return fmt.Errorf("dpdk: bonding in mode %s takes packets out of the middle of a batch, "+
-				"which is not supported; modes 1, 3 and 5 are", arg.value)
+			return fmt.Errorf("dpdk: %w: bonding in mode %s takes packets out of the middle of a batch; "+
+				"use mode 1, 3 or 5", packetio.ErrUnsupported, arg.value)
 		}
 	}
 	return nil

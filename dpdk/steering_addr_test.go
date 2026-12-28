@@ -3,8 +3,12 @@
 package dpdk
 
 import (
+	"errors"
+	"os"
 	"strings"
 	"testing"
+
+	"github.com/atoonk/packetio"
 )
 
 // A PCI address is joined into a /sys path, so anything that is not one has to
@@ -37,7 +41,7 @@ func TestOtherMemoryIsRefusedAtOpen(t *testing.T) {
 			"name":        func() (*Device, error) { return Open("net_null_refused," + bad) },
 			"WithDevArgs": func() (*Device, error) { return Open("net_null_refused", WithDevArgs(bad)) },
 		} {
-			if _, err := open(); err == nil || !strings.Contains(err.Error(), "other memory") {
+			if _, err := open(); !errors.Is(err, packetio.ErrUnsupported) || !strings.Contains(err.Error(), "leave it out or set it to 0") {
 				t.Errorf("%s in %s: %v, want it refused", bad, name, err)
 			}
 		}
@@ -61,12 +65,12 @@ func TestBondingThatRearrangesIsRefusedAtOpen(t *testing.T) {
 			"net_bonding0,mode=" + mode + ",slave=net_null0", "net_bonding0,member=net_null0,mode=" + mode,
 			"net_failsafe0,dev(net_bonding0,mode=" + mode + ")", "net_failsafe0,dev(eth_bond0,mode=" + mode + ")",
 		} {
-			if _, err := Open(bad); err == nil || !strings.Contains(err.Error(), "middle of a batch") {
+			if _, err := Open(bad); !errors.Is(err, packetio.ErrUnsupported) || !strings.Contains(err.Error(), "middle of a batch") {
 				t.Errorf("%s: %v, want it refused", bad, err)
 			}
 		}
 	}
-	if _, err := Open("net_bonding0", WithDevArgs("mode=4")); err == nil || !strings.Contains(err.Error(), "middle of a batch") {
+	if _, err := Open("net_bonding0", WithDevArgs("mode=4")); !errors.Is(err, packetio.ErrUnsupported) || !strings.Contains(err.Error(), "middle of a batch") {
 		t.Errorf("in WithDevArgs: %v, want it refused", err)
 	}
 	for _, good := range []string{
@@ -96,6 +100,26 @@ func TestNetvscDoesNotCopySmallPackets(t *testing.T) {
 	}
 }
 
+// The driver refuses the last argument, and the error says with what Open went to it.
+func TestOpenTellsNetvscNotToCopy(t *testing.T) {
+	if os.Getenv("PACKETIO_DPDK_DEV") != "" {
+		t.Skip("only without a device")
+	}
+	if d, err := Open("net_null_first", WithoutHugePages(256)); err != nil {
+		t.Skip(err)
+	} else {
+		defer d.Close()
+	}
+	const id = "7eb2b8a5-0b1e-4a6c-9d5f-00155d123456"
+	d, err := Open("net_failsafe_copy,dev("+id+"),mac=none", WithoutHugePages(256))
+	if err == nil {
+		d.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "dev("+id+",tx_copybreak=0)") {
+		t.Errorf("%v, want it opened with tx_copybreak=0", err)
+	}
+}
+
 // net_ring delivers the buffers of whoever sent, so a queue would only see packets that
 // are not in its own frames. Refused under each of its names, also inside another device.
 func TestNetRingIsRefusedAtOpen(t *testing.T) {
@@ -104,12 +128,11 @@ func TestNetRingIsRefusedAtOpen(t *testing.T) {
 		"net_bonding0,mode=1,slave=net_ring0", "net_bonding0,mode=1,member=eth_ring1",
 		"net_failsafe0,dev(net_ring0)", "net_failsafe0,mac=02:00:00:00:00:01,dev(vdev:eth_ring0,x=1)",
 	} {
-		if _, err := Open(bad); err == nil || !strings.Contains(err.Error(), "net_ring") ||
-			!strings.Contains(err.Error(), "not supported") {
+		if _, err := Open(bad); !errors.Is(err, packetio.ErrUnsupported) || !strings.Contains(err.Error(), "net_ring") {
 			t.Errorf("%s: %v, want it refused", bad, err)
 		}
 	}
-	if _, err := Open("net_failsafe0", WithDevArgs("dev(net_ring0)")); err == nil || !strings.Contains(err.Error(), "not supported") {
+	if _, err := Open("net_failsafe0", WithDevArgs("dev(net_ring0)")); !errors.Is(err, packetio.ErrUnsupported) {
 		t.Errorf("in WithDevArgs: %v, want it refused", err)
 	}
 	for _, good := range []string{
