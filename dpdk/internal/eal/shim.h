@@ -210,7 +210,8 @@ uint16_t pio_tx_burst(uint16_t port, uint16_t q, uint64_t *mbufs, uint16_t n);
  * intended one may not be called. On a few drivers a burst of no packets does it.
  * TxCleanupWorks and TxEmptyBurstHelps in device.go say which is which. */
 enum { PIO_POKE_STATUS, PIO_POKE_CLEANUP, PIO_POKE_BURST };
-void pio_tx_poke(uint16_t port, uint16_t q, int how);
+/* most is how many frames the cleanup may free, or 0 for all: see TxCleanupMiscounts. */
+void pio_tx_poke(uint16_t port, uint16_t q, int how, uint32_t most);
 
 /* ------------------------------------------------------------- the steering */
 

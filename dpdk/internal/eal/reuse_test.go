@@ -21,7 +21,7 @@ import (
 // idleDriver is the pretend port as a transmit queue's Go half sees it.
 type idleDriver struct{ fakeDriver }
 
-func (idleDriver) Poke() {}
+func (idleDriver) Poke(int) {}
 
 // reusing counts the frames that C took out of the returned ring itself.
 type reusing struct {

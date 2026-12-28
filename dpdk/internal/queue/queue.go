@@ -39,7 +39,9 @@ type PMD interface {
 	// its last frames back. On mlx5, rte_eth_tx_done_cleanup is not
 	// implemented at all and rte_eth_tx_descriptor_status is what runs the
 	// completion handler; either way it is one call, on the idle path only.
-	Poke()
+	//
+	// held is how many frames the driver has.
+	Poke(held int)
 }
 
 // DescSender does the whole of an ordinary transmit in one call into C: check
@@ -1033,7 +1035,7 @@ func (t *Tx) ready(max int) int {
 		return 0
 	}
 	if t.cfg.Returned.Len() == 0 && t.Stats.InFlight.Load() > 0 {
-		t.cfg.PMD.Poke()
+		t.cfg.PMD.Poke(int(t.Stats.InFlight.Load()))
 		t.Stats.Pokes.Add(1)
 	}
 	n := t.cfg.Returned.Len()

@@ -43,6 +43,7 @@ type fakePMD struct {
 	compThresh int // packets that must accumulate before completions are read
 	holding    []uint64
 	sent       int
+	told       int    // what the last Poke said it has
 	ring       txRing // when set, how the driver frees instead of compThresh
 	wire       int    // with ring: how many of holding, the oldest, are finished
 	offers     []int  // with ring: the size of every burst it was offered
@@ -210,7 +211,8 @@ func (f *fakePMD) look(va uint64) {
 	}
 }
 
-func (f *fakePMD) Poke() {
+func (f *fakePMD) Poke(held int) {
+	f.told = held
 	if f.ring.size > 0 {
 		if f.ring.kind == onRequest {
 			f.drop(f.wire)

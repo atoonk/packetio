@@ -441,7 +441,8 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 		// The one place that says which hardware queue this is: Go sends on
 		// it for some batches and C for the others.
 		pmd := eal.Queue{Port: d.port, Index: uint16(pmdIdx), TxCleanup: eal.TxCleanupWorks(d.info.Driver),
-			TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver), TxMost: eal.TxBurstMost(d.info.Driver)}
+			TxCleanupPart: eal.TxCleanupMiscounts(d.info.Driver),
+			TxEmptyBurst:  eal.TxEmptyBurstHelps(d.info.Driver), TxMost: eal.TxBurstMost(d.info.Driver)}
 		tx := burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
 			len(d.region.Bytes), d.layout, s.pool.VA)
 		tx.Most(pmd.TxMost)

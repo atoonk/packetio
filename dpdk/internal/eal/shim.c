@@ -802,13 +802,13 @@ uint16_t pio_tx_burst(uint16_t port, uint16_t q, uint64_t *mbufs, uint16_t n)
 	return rte_eth_tx_burst(port, q, (struct rte_mbuf **)mbufs, n);
 }
 
-void pio_tx_poke(uint16_t port, uint16_t q, int how)
+void pio_tx_poke(uint16_t port, uint16_t q, int how, uint32_t most)
 {
 	if (how == PIO_POKE_BURST) {
 		rte_eth_tx_burst(port, q, NULL, 0);
 		return;
 	}
-	if (how != PIO_POKE_CLEANUP || rte_eth_tx_done_cleanup(port, q, 0) == -ENOTSUP)
+	if (how != PIO_POKE_CLEANUP || rte_eth_tx_done_cleanup(port, q, most) == -ENOTSUP)
 		rte_eth_tx_descriptor_status(port, q, 0);
 }
 

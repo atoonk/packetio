@@ -40,7 +40,7 @@ func (d *shortDriver) free(n int) {
 	}
 }
 
-func (d *shortDriver) Poke()                {}
+func (d *shortDriver) Poke(int)             {}
 func (d *shortDriver) RxBurst([]uint64) int { return 0 }
 
 // testQueue is a TxQueue of several rings over such drivers. The last frames of

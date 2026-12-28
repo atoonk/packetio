@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -651,6 +652,9 @@ type Queue struct {
 	// TxCleanupWorks.
 	TxCleanup bool
 
+	// TxCleanupPart says that it may not ask for all frames; see TxCleanupMiscounts.
+	TxCleanupPart bool
+
 	// TxEmptyBurst says that Poke is to send a burst of nothing; see
 	// TxEmptyBurstHelps.
 	TxEmptyBurst bool
@@ -685,6 +689,29 @@ func TxBurstMost(driver string) int {
 // Nothing is lost by that: the driver frees them in its own burst once fewer
 // than tx_free_thresh descriptors are left, which is before the ring is full.
 func TxCleanupWorks(driver string) bool { return driver != "net_iavf" }
+
+// TxCleanupMiscounts reports whether this driver frees frames that are not finished if
+// rte_eth_tx_done_cleanup is asked for all that are.
+//
+// These drivers free 32 at a time, and look at the last descriptor of the next 32 to see
+// whether the card is done. Whether 32 are out at all they get wrong by one, because one
+// descriptor always stays empty. With 31 out they look at a descriptor that is not in use,
+// and it can say done from the lap before, or from the start. Without offloads they then
+// follow a null pointer. With them they free frames that the card has yet to send.
+//
+// The vector functions refuse the call. The others may be asked as cleanupMost says.
+func TxCleanupMiscounts(driver string) bool {
+	switch strings.TrimSuffix(driver, "_vf") {
+	case "net_ixgbe", "net_i40e", "net_ice", "net_ice_dcf", "net_txgbe", "net_ngbe":
+		return true
+	}
+	return false
+}
+
+// cleanupMost is how many frames to ask such a driver for when it has held of them. It goes
+// on only while it has freed fewer, so with 31 left out it never looks when fewer than 32 are
+// out. Zero is not to ask: to the driver it would mean all.
+func cleanupMost(held int) int { return max(held-31, 0) }
 
 // TxEmptyBurstHelps reports whether this driver frees finished frames in a burst
 // of no packets, and in no other way we may ask for. bnxt does: it has no cleanup
@@ -721,16 +748,25 @@ func (q Queue) RxBurst(out []uint64) int {
 		(*C.uint64_t)(unsafe.Pointer(&out[0])), C.uint16_t(len(out))))
 }
 
-// Poke asks the driver to look at its transmit completions.
-func (q Queue) Poke() {
-	how := C.int(C.PIO_POKE_STATUS)
+// Poke asks the driver to look at its transmit completions. held is how many frames it has.
+func (q Queue) Poke(held int) {
+	if how, most, ok := q.poke(held); ok {
+		C.pio_tx_poke(C.uint16_t(q.Port), C.uint16_t(q.Index), C.int(how), C.uint32_t(most))
+	}
+}
+
+// poke is how to ask, and for how many frames at most, with 0 for all; or not to.
+func (q Queue) poke(held int) (how, most int, ok bool) {
 	switch {
 	case q.TxEmptyBurst:
-		how = C.PIO_POKE_BURST
+		return C.PIO_POKE_BURST, 0, true
+	case q.TxCleanup && q.TxCleanupPart:
+		most = cleanupMost(held)
+		return C.PIO_POKE_CLEANUP, most, most > 0
 	case q.TxCleanup:
-		how = C.PIO_POKE_CLEANUP
+		return C.PIO_POKE_CLEANUP, 0, true
 	}
-	C.pio_tx_poke(C.uint16_t(q.Port), C.uint16_t(q.Index), how)
+	return C.PIO_POKE_STATUS, 0, true
 }
 
 // ----------------------------------------------------------------- steering

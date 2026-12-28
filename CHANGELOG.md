@@ -65,14 +65,19 @@ packets to the end of the batch there, so a frame could be used again while it w
 sent. Modes 1, 3 and 5 work. netvsc inside `net_failsafe` is opened with `tx_copybreak=0`,
 because it could free a packet and then refuse it.
 
+**dpdk: finished frames are asked for with care on ixgbe, i40e, ice, txgbe and ngbe.** Their
+cleanup call miscounts by one. Without vector functions and offloads the program crashed.
+With transmit checksum offload a frame could come back before the card had sent it. The
+default on x86, vector functions and no offloads, was not affected.
+
 **dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it
 never returned in some versions of DPDK, among them 23.11.0. Larger batches go in
 several calls.
 
-This release was run on an Intel X550 (ixgbe) and on net_memif, net_virtio_user, net_vhost,
-net_af_packet and net_null. For i40e, ice, iavf, igb, igc, mlx5, ena, vmxnet3, bnxt, netvsc,
-net_tap, net_af_xdp, net_failsafe and net_bonding the driver's source in DPDK 23.11 was
-read instead.
+This release was run on an Intel X550 (ixgbe), with the driver's vector functions and
+without them, and on net_memif, net_virtio_user, net_vhost, net_af_packet and net_null.
+For i40e, ice, iavf, igb, igc, mlx5, ena, vmxnet3, bnxt, netvsc, net_tap, net_af_xdp,
+net_failsafe and net_bonding the driver's source in DPDK 23.11 was read instead.
 
 Known, and not new: net_af_xdp, netvsc, and bnxt while it resets a ring may use a queue's
 buffers from two threads, which can give a frame two owners. With net_af_xdp and netvsc,

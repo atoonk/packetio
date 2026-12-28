@@ -75,7 +75,7 @@ type fakeDriver struct{}
 
 func (fakeDriver) TxBurst([]uint64) int     { panic("not here") }
 func (fakeDriver) RxBurst(out []uint64) int { return fakeport.RxBurst(out) }
-func (fakeDriver) Poke()                    {}
+func (fakeDriver) Poke(int)                 {}
 
 // watched counts what C left to Go.
 type watched struct {

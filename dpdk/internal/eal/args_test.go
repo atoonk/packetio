@@ -22,6 +22,17 @@ func TestTxEmptyBurstHelps(t *testing.T) {
 	}
 }
 
+func TestTxCleanupMiscounts(t *testing.T) {
+	for driver, want := range map[string]bool{
+		"net_ixgbe": true, "net_ixgbe_vf": true, "net_i40e": true, "net_ice": true, "net_ice_dcf": true,
+		"net_txgbe_vf": true, "net_ngbe": true, "net_ena": false, "net_e1000_igb": false, "mlx5_pci": false, "": false,
+	} {
+		if TxCleanupMiscounts(driver) != want {
+			t.Errorf("%q: %v", driver, !want)
+		}
+	}
+}
+
 // On iavf the call corrupts the driver's ring, so the answer must not depend on
 // anything but the name; every other driver needs it to get its last frames
 // back.

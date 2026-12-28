@@ -468,6 +468,24 @@ func TestChainedPacketsAreRefused(t *testing.T) {
 	}
 }
 
+// Some drivers must not be asked for all the frames they have: see
+// eal.TxCleanupMiscounts.
+func TestPokeSaysHowManyFramesTheDriverHas(t *testing.T) {
+	r := newRig(t, 64)
+	q := r.tx(t, poolA, 0, 64, 64)
+	r.pmd.compThresh = 32
+	for _, c := range []struct{ send, has int }{{31, 31}, {0, 31}, {1, 32}, {3, 3}} {
+		if n, err := q.SendFunc(c.send, func(int, []byte) int { return 60 }); n != c.send || err != nil {
+			t.Fatalf("sent %d of %d, %v", n, c.send, err)
+		}
+		r.pmd.told = -1
+		q.Complete(64)
+		if r.pmd.told != c.has {
+			t.Errorf("the driver has %d frames and was told %d", c.has, r.pmd.told)
+		}
+	}
+}
+
 // oneShotPMD hands over one prepared mbuf and then nothing.
 type oneShotPMD struct {
 	va   uint64
@@ -475,7 +493,7 @@ type oneShotPMD struct {
 }
 
 func (p *oneShotPMD) TxBurst(m []uint64) int { return 0 }
-func (p *oneShotPMD) Poke()                  {}
+func (p *oneShotPMD) Poke(int)               {}
 func (p *oneShotPMD) RxBurst(out []uint64) int {
 	if p.done || len(out) == 0 {
 		return 0
