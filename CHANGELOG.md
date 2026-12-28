@@ -67,7 +67,8 @@ failure in `Errors`.
 **dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
 use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before. So frames of
 receive queues can be stuck in a failed transmit queue, and `NumInFlight` stays above
-zero. Close the device and open it again.
+zero. Close the device and open it again. That does not help if the driver attaches other
+memory to its buffers; `Err` says so then.
 
 **dpdk: bonding modes 0, 2, 4 and 6 are refused by `Open`.** DPDK's driver moves refused
 packets to the end of the batch there, so a frame could be used again while it was being
@@ -75,13 +76,21 @@ sent. Modes 1, 3 and 5 work. netvsc inside `net_failsafe` is opened with `tx_cop
 because it could free a packet and then refuse it.
 
 **dpdk: finished frames are asked for with care on ixgbe, i40e, ice, txgbe and ngbe.** Their
-cleanup call miscounts by one. Without vector functions and offloads the program crashed.
-With transmit checksum offload a frame could come back before the card had sent it. The
-default on x86, vector functions and no offloads, was not affected.
+cleanup call may look at a descriptor that is not in use: ixgbe, i40e and ice count one too
+many, and txgbe and ngbe do not count in one of their two versions. On ixgbe without its
+vector functions (the SIMD code that DPDK takes by default on x86) and without offloads
+the program crashed. With transmit checksum offload a frame could come back before the
+card had sent it. The default was not affected.
 
 **dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it
 never returned in some versions of DPDK, among them 23.11.0. Larger batches go in
-several calls.
+several calls. The same goes for `net_failsafe` and `net_bonding`, which can have a memif
+below them.
+
+**Error texts and counters.** `ErrBadLength` now reads `packetio: invalid packet length`,
+because it is also returned for a descriptor. The error of a failed dpdk queue names the
+queue and says what to do. The dpdk receive statistics have a new counter `too_long`:
+packets that `ReceiveInto` dropped because the entry was too short.
 
 This release was run on an Intel X550 (ixgbe), with the driver's vector functions and
 without them, and on net_memif, net_virtio_user, net_vhost, net_af_packet and net_null.
@@ -89,7 +98,7 @@ For i40e, ice, iavf, igb, igc, mlx5, ena, vmxnet3, bnxt, netvsc, net_tap, net_af
 net_failsafe and net_bonding the driver's source in DPDK 23.11 was read instead.
 
 Known, and not new: net_af_xdp, netvsc, and bnxt while it resets a ring may use a queue's
-buffers from two threads, which can give a frame two owners. With net_af_xdp and netvsc,
+buffers from two threads at the same time, which can give a frame two owners. With net_af_xdp and netvsc,
 receive and send from one goroutine.
 
 ## v0.2.1
@@ -99,7 +108,7 @@ touches the mbufs.** `SendFunc` made a descriptor for each of its own frames, wh
 `Transmit` then checked and read back. Now the lengths go straight to C, which
 writes the mbufs, sends them and counts them. `Fill` only hands over addresses, and
 an mbuf is made ready when the driver takes it. On an X550 forwarding 64-byte
-packets this saved 26 to 36 cycles a packet. A program that receives, copies and
+packets this saved about 36 cycles a packet. A program that receives, copies and
 sends needs about 150 instructions a packet less than with v0.2.0, counted with
 DPDK's null driver.
 

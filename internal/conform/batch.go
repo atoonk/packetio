@@ -175,6 +175,9 @@ func receiveInto(t *testing.T, open OpenFunc) {
 			if len(mine) > 0 && (total == 0 || dropped == 0) {
 				t.Errorf("packets arrive here, and there were %d, and %d too long", total, dropped)
 			}
+			if total == 0 && !t.Failed() {
+				t.Skip("NO PACKET ARRIVED on this device: only what ReceiveInto refuses was tested")
+			}
 		})
 	}
 	rs := receivers(q)

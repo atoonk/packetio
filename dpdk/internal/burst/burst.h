@@ -60,14 +60,13 @@ struct pio_tx {
 	uint32_t most;       /* packets the driver can be offered in one call */
 };
 
-/* What is in fault after the next three. The driver has not taken the first packets, has
- * freed the first one that it did not take, says that it took more than it was offered
- * (sent is then without the call in which it did), or has freed more than it had. They have counted nothing of the batch,
- * and none of its frames may be used again. count.Fault has the same numbers. */
-#define PIO_TX_MIXED    1
-#define PIO_TX_FREED    2
-#define PIO_TX_TOO_MANY 3
-#define PIO_TX_EXCESS   4
+/* What is in fault after the next three functions, of which pio_tx_send leaves the last
+ * one to its caller. They have then counted nothing of the batch, and none of its frames may be used
+ * again. count.Fault has the same numbers. */
+#define PIO_TX_MIXED    1 /* the packets it took are not the first ones */
+#define PIO_TX_FREED    2 /* it has freed the first one that it did not take */
+#define PIO_TX_TOO_MANY 3 /* it says it took more than it was offered; sent is without that call */
+#define PIO_TX_EXCESS   4 /* it has freed more than it had */
 
 /* pio_tx_send checks each descriptor, writes its mbuf, and offers all of them to
  * the driver in one burst. It stops at the first descriptor that does not name

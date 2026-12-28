@@ -541,32 +541,33 @@ if r, ok := rq.(packetio.BatchReceiver); ok {
 This receives up to 32 packets, changes them in `mem` and sends them:
 
 ```go
-func forward(r packetio.BatchReceiver, t packetio.BatchTransmitter, mem []byte, batch []packetio.Desc) error {
+func forward(r packetio.BatchReceiver, t packetio.BatchTransmitter, mem []byte, batch []packetio.Desc) (dropped int, err error) {
         const size = 2048 // len(mem) is at least 32*size
         batch = batch[:32]
-        for i := range batch {
+        for i := range batch { // each time: Len is the length of the last packet
                 batch[i] = packetio.Desc{Addr: uint64(i * size), Len: size}
         }
-        n, _, err := r.ReceiveInto(mem, batch)
+        n, dropped, err := r.ReceiveInto(mem, batch) // longer than size, so far
         for _, d := range batch[:n] {
                 rewrite(mem[d.Addr:][:d.Len])
         }
         if err != nil {
-                return err
+                return dropped, err
         }
         for tries := 0; n > 0 && tries < 3; {
                 sent, err := t.TransmitFrom(mem, batch[:n])
                 switch {
                 case errors.Is(err, packetio.ErrBadLength):
                         sent++ // too long for t; each packet is one entry here
+                        dropped++
                 case err != nil:
-                        return err // the queue is at an end
+                        return dropped, err // the queue is at an end
                 default:
                         tries++
                 }
                 batch, n = batch[sent:], n-sent
         }
-        return nil // what a full ring has not taken by now is dropped
+        return dropped + n, nil // what found no room by now is dropped, too
 }
 ```
 

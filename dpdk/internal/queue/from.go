@@ -44,7 +44,7 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) int {
 	if t.shared {
 		t.Complete(t.NumInFlight())
 	} else {
-		freed = t.ready(t.NumInFlight()) // counted when it is known whose frames they are
+		freed = t.ready(t.NumInFlight()) // counted later, here or in C
 	}
 	room, free := t.roomToBuild(freed), freed+t.pool.Len()
 	n := min(len(from), room, free)

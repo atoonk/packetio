@@ -417,9 +417,9 @@ static inline uint64_t pio_entries_bad(const struct pio_desc *d, uint64_t n, uin
 /* Copies packets from entries i to n into the frames of the mbufs with the same number,
  * writes those mbufs, and adds the lengths to bytes. It returns where it stopped: at n, or
  * at the first bad entry. reused says that the mbufs have just come back from the driver. */
-static inline uint32_t pio_copy_out(const struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
-				    const struct pio_desc *from, const uint64_t *mbufs,
-				    uint32_t i, uint32_t n, int reused, uint64_t *bytes)
+static inline uint32_t pio_copy_frames(const struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
+				       const struct pio_desc *from, const uint64_t *mbufs,
+				       uint32_t i, uint32_t n, int reused, uint64_t *bytes)
 {
 	const uint64_t room = t->f.buf_len - RTE_PKTMBUF_HEADROOM;
 	struct rte_mempool *pool = (struct rte_mempool *)(uintptr_t)t->pool;
@@ -506,9 +506,9 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 	}
 	for (i = reuse; i < n; i++)
 		mbufs[i] = mbuf0 + frames[i - reuse];
-	i = pio_copy_out(t, mem, mem_len, from, mbufs, 0, reuse, 1, &bytes);
+	i = pio_copy_frames(t, mem, mem_len, from, mbufs, 0, reuse, 1, &bytes);
 	if (i == reuse)
-		i = pio_copy_out(t, mem, mem_len, from, mbufs, i, n, 0, &bytes);
+		i = pio_copy_frames(t, mem, mem_len, from, mbufs, i, n, 0, &bytes);
 	t->valid = i;
 	before = pio_tx_tail(t);
 	if (i > 0)

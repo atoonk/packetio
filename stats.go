@@ -3,8 +3,8 @@ package packetio
 // TxStats counts what one transmit queue has done. Counters are cumulative
 // since the queue was opened and never reset.
 type TxStats struct {
-	// Packets and Bytes are what reached the NIC: frames accepted by Transmit,
-	// and the sum of their lengths.
+	// Packets and Bytes are what the NIC or its driver accepted, whichever call sent
+	// it, and the sum of the lengths.
 	Packets uint64
 	Bytes   uint64
 

@@ -379,7 +379,11 @@ func (b *base) fail(reason error) {
 	if name != "" {
 		name += ": "
 	}
-	err := fmt.Errorf("%w: %s%w. Close the device and open it again", packetio.ErrQueueFailed, name, reason)
+	advice := ". Close the device and open it again"
+	if errors.Is(reason, errElsewhere) {
+		advice = "" // the driver would do the same again
+	}
+	err := fmt.Errorf("%w: %s%w%s", packetio.ErrQueueFailed, name, reason, advice)
 	b.dead.CompareAndSwap(nil, &err)
 }
 
@@ -919,12 +923,12 @@ func (t *Tx) roomForOwn(freed int) int {
 	return min(t.cfg.Depth, 2*t.cfg.Depth-int(t.Stats.InFlight.Load())+freed)
 }
 
-// roomToBuild is how many packets SendFunc has built. That is roomForOwn until the
+// roomToBuild is how many packets SendFunc and TransmitFrom make ready at most. That is roomForOwn until the
 // driver has refused some. On a ring that stays full most of a batch would be built
 // for nothing, so then it is the room this queue knows of.
 //
 // That alone would leave a driver that frees only for the packets it is offered
-// with one packet a call for ever. So SendFunc also tries with one, two, four and
+// with one packet a call for ever. So they also try with one, two, four and
 // so on, until the driver refuses again or the depth is reached.
 func (t *Tx) roomToBuild(freed int) int {
 	room := t.roomForOwn(freed)

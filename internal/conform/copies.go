@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math/rand"
+	"slices"
 	"testing"
 	"time"
 
@@ -116,6 +118,9 @@ func (c *numbers) receiveInto(t *testing.T, r packetio.BatchReceiver) {
 	const most = 40
 	mem := make([]byte, most*slot)
 	last, copies, dropped := time.Now(), 0, 0
+	rand.New(rand.NewSource(1)).Read(mem)
+	want := bytes.Clone(mem)
+	first, stats := c.next, rxStats(t, c.in)
 	for call, end := 0, c.sent+copied; c.next < end; call++ {
 		if c.sent < end && c.sent-c.next < 48 {
 			c.send(t, 1+call%32)
@@ -142,9 +147,24 @@ func (c *numbers) receiveInto(t *testing.T, r packetio.BatchReceiver) {
 			}
 			into[i] = packetio.Desc{Addr: uint64((i*7+call)%most*slot + i), Len: uint32(rooms[i])}
 		}
+		given := slices.Clone(into)
 		n, tooLong, err := r.ReceiveInto(mem, into)
 		if err != nil {
 			t.Fatal(err)
+		}
+		for i, d := range into {
+			if i >= n && d != given[i] || d.Addr != given[i].Addr {
+				t.Fatalf("%d packets, and entry %d is %+v, was %+v", n, i, d, given[i])
+			}
+			if i < n {
+				if d.Options&^(packetio.OptChecksumOK|packetio.OptL3ChecksumOK) != 0 {
+					t.Fatalf("entry %d has the options %#x", i, d.Options)
+				}
+				copy(want[d.Addr:][:d.Len], mem[d.Addr:])
+			}
+		}
+		if !bytes.Equal(mem, want) {
+			t.Fatalf("%d packets, and bytes outside them were written", n)
 		}
 		at := 0
 		for range n + tooLong {
@@ -169,13 +189,19 @@ func (c *numbers) receiveInto(t *testing.T, r packetio.BatchReceiver) {
 	if copies < copied/2 || dropped == 0 {
 		t.Errorf("%d packets copied and %d too long", copies, dropped)
 	}
+	now := rxStats(t, c.in)
+	c.counted(t, first, now.Packets-stats.Packets, now.Bytes-stats.Bytes)
+	if packets := now.Packets - stats.Packets; now.Batches == stats.Batches || now.Batches-stats.Batches > packets {
+		t.Errorf("%d batches for %d packets", now.Batches-stats.Batches, packets)
+	}
 }
 
 func (c *numbers) transmitFrom(t *testing.T, x packetio.BatchTransmitter) {
 	const most = 40
 	const places = most + 3
 	mem := make([]byte, places*slot)
-	last := time.Now()
+	last, first := time.Now(), c.sent
+	stats := txStats(t, c.out)
 	for call, end := 0, c.sent+copied; c.next < end; call++ {
 		n := call % (most + 1)
 		if c.sent-c.next >= 48 || c.sent >= end {
@@ -207,8 +233,12 @@ func (c *numbers) transmitFrom(t *testing.T, x packetio.BatchTransmitter) {
 			}
 			add(c.sent + i)
 		}
+		wasMem, wasFrom := bytes.Clone(mem), slices.Clone(from)
 		for tries := 0; len(from) > 0 && tries < 3; tries++ {
 			sent, err := x.TransmitFrom(mem, from)
+			if !bytes.Equal(mem, wasMem) || !slices.Equal(from, wasFrom[len(wasFrom)-len(from):]) {
+				t.Fatal("the caller's memory or entries have changed")
+			}
 			if sent > bad || sent < bad && err != nil || sent == bad && !errors.Is(err, why) {
 				t.Fatalf("%d of %d entries accepted, %v; entry %d is no good: %v", sent, len(from), err, bad, why)
 			}
@@ -232,5 +262,37 @@ func (c *numbers) transmitFrom(t *testing.T, x packetio.BatchTransmitter) {
 		} else if time.Since(last) > 5*time.Second {
 			t.Fatalf("packet %d of %d does not come", c.next, c.sent)
 		}
+	}
+	now := txStats(t, c.out)
+	c.counted(t, first, now.Packets-stats.Packets, now.Bytes-stats.Bytes)
+}
+
+func rxStats(t *testing.T, q packetio.RxQueue) packetio.RxStats {
+	t.Helper()
+	s, err := q.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func txStats(t *testing.T, q packetio.TxQueue) packetio.TxStats {
+	t.Helper()
+	s, err := q.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+// counted checks how much a queue has counted since packet first. All have arrived by now.
+func (c *numbers) counted(t *testing.T, first int, packets, length uint64) {
+	t.Helper()
+	var want uint64
+	for number := first; number < c.next; number++ {
+		want += uint64(lengthOf(number))
+	}
+	if packets != uint64(c.next-first) || length != want {
+		t.Errorf("%d packets of %d bytes are counted, and there were %d of %d", packets, length, c.next-first, want)
 	}
 }

@@ -316,10 +316,9 @@ func (q *TxQueue) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 // Operational shortfalls never land here: a driver refuses what it cannot
 // take and says so by taking less, and the counters name the reason. What
 // does land here, and stays forever, is any event after which this backend
-// can no longer prove where every frame is -- an address from outside the
-// region, or a free that did not fit the returned ring and was lost. The
-// hardware ring it happened on sends nothing more, but others behind the same
-// queue may. Stop using the queue, close the device and open a new one.
+// can no longer prove where every frame is: the driver has broken a rule about who owns
+// a buffer. The error says which. The hardware ring it happened on sends nothing more, but
+// others behind the same queue may. Stop using the queue, close the device and open a new one.
 //
 // Nor does that ring give anything back: its driver may still use what it says is free.
 // All frames it has, those of receive queues too, stay counted in NumInFlight until the

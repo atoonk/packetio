@@ -539,6 +539,13 @@ func TestReceiveQueueGetsMoreThanIsOut(t *testing.T) {
 				panic(n)
 			}
 		},
+		"received, and one returned": func(r *rig, q *Rx, vas []uint64) {
+			r.pmd.free(vas[0])
+			q.cfg.PMD, q.cfg.Receiver = &givesPMD{vas: vas[1:2]}, nil
+			if n := len(q.Receive(8)); n != 0 {
+				panic(n)
+			}
+		},
 		"received in a chain": func(r *rig, q *Rx, vas []uint64) {
 			link(r, vas)
 			q.cfg.PMD, q.cfg.Receiver = &givesPMD{vas: vas[:1]}, nil

@@ -2,6 +2,7 @@ package queue
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/atoonk/packetio"
@@ -887,6 +888,9 @@ func TestABufferWithOtherMemoryIsNotUsedAgain(t *testing.T) {
 			q.cfg.PMD = &oneShotPMD{va: h[0]}
 			if got := q.Receive(4); len(got) != 0 || !errors.Is(q.Dead(), packetio.ErrQueueFailed) {
 				t.Errorf("segment %d of %d: %d packets and %v, want ErrQueueFailed", bad, segs, len(got), q.Dead())
+			}
+			if msg := q.Dead().Error(); strings.Contains(msg, "open it again") {
+				t.Errorf("it would fail again, and the queue says %q", msg)
 			}
 			if q.NumFreeFrames() != 0 || q.NumOutstanding() != 8 || q.Stats.Foreign.Load() != 1 {
 				t.Errorf("segment %d of %d: %d frames came back, %d outstanding, %d foreign; want 0, 8 and 1",

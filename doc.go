@@ -42,7 +42,8 @@
 //
 // A program that copies every packet into memory of its own anyway can skip all that,
 // where a queue implements BatchReceiver or BatchTransmitter: ReceiveInto and
-// TransmitFrom copy a batch in one call, and the frames stay with the queue.
+// TransmitFrom copy a batch in one call, and the frames stay with the queue. In this
+// version the queues of dpdk do.
 //
 // # What is deliberately absent
 //

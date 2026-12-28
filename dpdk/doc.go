@@ -32,6 +32,10 @@
 //     those frames until it sends more. Complete and Reclaim poke the driver
 //     when the queue is otherwise idle, which is as much as DPDK allows.
 //
+//   - [RxQueue] has ReceiveInto and [TxQueue] has TransmitFrom, for programs that copy
+//     every packet into memory of their own anyway. See [packetio.BatchReceiver] and
+//     [packetio.BatchTransmitter].
+//
 //   - Who owns the device decides what steering means. See [WithSteering] and
 //     [Info.Coexists].
 //

@@ -107,6 +107,39 @@ command that would hand it over - it never rebinds anything itself:
     share. Hand the device over first:
         sudo dpdk-devbind.py --bind=vfio-pci 0000:01:00.0
 
+## Copy packets in and out
+
+A program that keeps packets in memory of its own does not need frames at all.
+`ReceiveInto` copies a batch of packets into that memory, and `TransmitFrom` sends a
+batch out of it:
+
+```go
+rx, tx := d.Rx(0), d.Tx(0)
+const slot = 2048                       // room for any packet with an MTU of 1500
+mem := make([]byte, 64*slot)
+descs := make([]packetio.Desc, 64)
+dropped := 0
+for {
+        for i := range descs {          // each time: Len is the packet's length afterwards
+                descs[i] = packetio.Desc{Addr: uint64(i * slot), Len: slot}
+        }
+        n, tooLong, err := rx.ReceiveInto(mem, descs)
+        if err != nil {
+                return err
+        }
+        dropped += tooLong              // longer than a slot
+        // descs[:n] say where the packets are, and how long. Change them here.
+        sent, err := tx.TransmitFrom(mem, descs[:n])
+        if err != nil {
+                return err
+        }
+        dropped += n - sent             // no room now; this program does not try again
+}
+```
+
+Fewer packets than entries does not mean that the queue is empty. There is no `Fill`,
+`Recycle` or `Complete` to call.
+
 ## Options
 
 The ones every backend spells the same way:
@@ -130,6 +163,9 @@ Specific to this backend:
     WithLogLevel(s)
 
 ## Gotchas
+
+**`net_af_packet` needs `WithFrameSize(4096)`.** Its default ring frame is larger than
+the room in a frame of 2048 bytes, and it then refuses to open.
 
 **Do not rely on checksum offload for sending yet.** With `WithChecksumOffload()`
 or `WithTSO()`, packets can go out with a wrong UDP or TCP checksum: drivers expect
@@ -175,9 +211,10 @@ Check what the link expects before blaming the card.
 **Ownership failures are fatal, by design.** An address from outside the region,
 a free that did not fit the returned ring, or a count that cannot be means the
 backend can no longer prove where every frame is. `Err` returns `ErrQueueFailed`
-from then on. Stop using the queue, close the device and open a new one. The queue
-gives back no more frames, not even those it had from a receive queue, so do not wait for
-`NumInFlight` to reach zero.
+from then on. Stop using the queue, close the device and open a new one. That does
+not help if the driver attaches other memory to its buffers: `Err` says so then. `Reclaim`
+still returns the frames that were kept for it before. The queue gives back no others, not
+even those it had from a receive queue, so do not wait for `NumInFlight` to reach zero.
 
 **A received packet has to be in the buffer the driver was given.** Driver modes that
 attach other memory instead (`mprq_en=1` on mlx5, `rx_extmbuf_enable=1` on netvsc,

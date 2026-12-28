@@ -106,13 +106,25 @@ func oneOwner(t *testing.T, r *rig, q *Tx) {
 
 // Bonding deals a batch out to its members and moves what they refuse to the end.
 func TestDriverThatDoesNotKeepToAPrefix(t *testing.T) {
+	for name, refuses := range map[string]func(i int) bool{
+		"every second": func(i int) bool { return i%2 == 1 },
+		// Then only the last place has another packet than was put there.
+		"the first":        func(i int) bool { return i == 0 },
+		"the third":        func(i int) bool { return i == 2 },
+		"the last but one": func(i int) bool { return i == 14 },
+	} {
+		t.Run(name, func(t *testing.T) { driverThatDoesNotKeepToAPrefix(t, refuses) })
+	}
+}
+
+func driverThatDoesNotKeepToAPrefix(t *testing.T, refuses func(i int) bool) {
 	eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
-		refuseOdd := false
+		refusing, refused := false, 0
 		r.pmd.adverse = func(mbufs []uint64) int {
 			var rest []uint64
 			n := 0
 			for i, va := range mbufs {
-				if refuseOdd && i%2 == 1 {
+				if refusing && refuses(i) {
 					rest = append(rest, va)
 					continue
 				}
@@ -120,6 +132,7 @@ func TestDriverThatDoesNotKeepToAPrefix(t *testing.T) {
 				n++
 			}
 			copy(mbufs[n:], rest)
+			refused = len(rest)
 			r.pmd.holding = append(r.pmd.holding, mbufs[:n]...)
 			return n
 		}
@@ -131,10 +144,10 @@ func TestDriverThatDoesNotKeepToAPrefix(t *testing.T) {
 			r.pmd.release()
 			q.Complete(8) // leaves some for TransmitFrom to use again
 		}
-		refuseOdd = true
-		n, err := send(r, q, nums) // the second is the first that was refused
+		refusing = true
+		n, err := send(r, q, nums)
 		failed(t, r, q, 3*16, n, 0, err, "out of the middle of a batch of 16")
-		if out := len(r.pmd.holding) + 8 + q.cfg.Returned.Len(); q.NumInFlight() != out {
+		if out := len(r.pmd.holding) + refused + q.cfg.Returned.Len(); q.NumInFlight() != out {
 			t.Errorf("%d in flight, want %d", q.NumInFlight(), out)
 		}
 		if n, err := send(r, q, nums); n != 0 || err == nil {

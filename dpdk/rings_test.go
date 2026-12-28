@@ -58,15 +58,12 @@ func TestFramesSurviveATripThroughAnotherRing(t *testing.T) {
 // A transmit queue sends what other queues received, as much as it is deep, and
 // gets it all back.
 func TestATransmitQueueHasRoomForItsDepth(t *testing.T) {
-	d, err := open(t, dpdk.WithRxQueues(8), dpdk.WithTxDepth(1024), dpdk.WithFrames(1024+8*320))
+	d, err := open(t, dpdk.WithRxQueues(8), dpdk.WithTxDepth(1024), dpdk.WithFrames(1024+8*328))
 	if err != nil {
 		t.Skipf("open: %v", err)
 	}
 	defer d.Close()
 	tx := d.Tx(0)
-	if own := tx.NumFreeFrames(); own > 1024 {
-		t.Fatalf("the queue has %d frames of its own, too many for this test", own)
-	}
 	var sent []packetio.Desc
 	for i := 0; len(sent) < 1024; i++ {
 		if i == 10000 {

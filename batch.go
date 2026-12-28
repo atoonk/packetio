@@ -17,34 +17,38 @@ type BatchReceiver interface {
 	// in the order they arrived. On entry Addr is where in mem a packet may go,
 	// counted from its start, and Len is the room there. For the first n entries
 	// Len is then the length of the packet, and Options says what the NIC found
-	// out about its checksums, as it does for Receive. Nothing else changes: not
-	// Addr, not the other entries, and no byte of mem that is not part of a
-	// packet. To use an entry again, set Len back to the room there is.
+	// out about its checksums, as it does for Receive. Unless the queue
+	// fails nothing else changes: not Addr, not the other entries, and no byte of mem
+	// that is not part of a packet. To use an entry again, set Len back to the room
+	// there is, or it only has room for a packet as long as the last one.
 	//
 	// Every entry has to have room for at least a byte and lie inside mem. All
 	// are checked first, and one that does not is ErrBadLength, with no packet
-	// touched. The caller sees to it that they do not overlap. mem must not be the
-	// Region of a device: the copies could land in frames that the NIC, or the queue
-	// itself, is using.
+	// touched. Two things are not checked, and are up to the caller. The entries must
+	// not overlap. And mem must not be the Region of any device, this one included:
+	// the copies could land in frames that a NIC or a queue is using.
 	//
 	// A packet that is longer than the entry it would go to is dropped and counted
-	// in tooLong, and the next one gets that entry. One that is damaged or lies across
-	// several frames is dropped too, and may be in neither count.
+	// in tooLong, and the next packet gets that entry. An entry of 2048 bytes has room
+	// for any packet of a link with an MTU of 1500. A packet that is damaged, or lies
+	// across several frames, is dropped too. It may be missing from both counts.
 	//
-	// The entries are for as many packets as there are, dropped ones included, so the
-	// call always ends. For a few entries a queue may take a group of packets from the
-	// NIC, and keeps the good ones it has no entry for until the next call.
+	// One call handles at most len(into) packets, and dropped ones count. So
+	// n+tooLong is never more than len(into). If there are only a few entries, the queue
+	// may still take more packets from the NIC. It keeps those for the next call.
 	//
-	// It does not wait for packets, and may return fewer than are there. Packets
-	// that Poll or NumReceived have found come first.
+	// It does not wait for packets. It may return fewer than have arrived, or none, so
+	// a short count does not mean that the queue is empty. Packets that Poll or
+	// NumReceived have found come first.
 	//
 	// The caller owns no frame afterwards, and need not call Fill or Recycle: the
 	// queue gives the NIC every frame it has. Frames from Receive stay the
 	// caller's.
 	//
 	// ErrBadLength and ErrClosed mean that nothing was touched. After ErrBadLength
-	// the queue works on. Any other error is the one Err returns from then on, and
-	// the first n entries are good all the same.
+	// the queue works on. Any other error is the one Err returns from then on. The
+	// first n entries and their packets are good all the same, but the entries after
+	// them, and the memory these name, may have been written to.
 	ReceiveInto(mem []byte, into []Desc) (n, tooLong int, err error)
 }
 
@@ -64,33 +68,36 @@ type BatchTransmitter interface {
 	// where in mem a packet starts, counted from its start, and how long it is.
 	// It returns how many were accepted, always a prefix, also beside an error.
 	//
-	// Fewer than all without an error means that there is no room for more now: the
-	// ring is full, the queue offers the driver little after it has refused packets, or
-	// no frame is free. It does not wait, so give the rest again, from[n:], or drop it. A
-	// driver may make room only when it is given packets, so one more try at once can
-	// help. Do not go on for ever: with the link down there may never be room, and
-	// frames the caller has from Alloc come back only when it sends or frees them.
+	// Fewer than all without an error means that there is no room for more now. The
+	// ring is full, no frame is free, or the driver has just refused packets and the
+	// queue offers it fewer for a while. The call does not wait. Send the rest again,
+	// from[n:], or drop it. It can help to try once more at once, because some drivers
+	// make room only when they are given packets. Do not try for ever: with the link
+	// down there may never be room.
 	//
-	// mem and from are only read, and are the caller's again when the call
-	// returns, also those of accepted packets. So mem may be the Region of
-	// another device, and from what Receive returned there, for as long as the
-	// caller owns those frames and that device is open.
+	// mem and from are only read. When the call returns the caller may change them,
+	// because accepted packets have been copied. mem may be the Region of a device,
+	// this one or another, and from what Receive returned there. The caller has to own
+	// those frames during the call, and recycles them afterwards.
 	//
 	// An entry with no bytes, not inside mem, or longer than a frame can carry
-	// is ErrBadLength. One with OptContinued is ErrUnsupported: a packet has to
+	// is ErrBadLength. A shorter one than an Ethernet header is not: the NIC or its
+	// driver may drop it, and it counts as sent. One with OptContinued is ErrUnsupported: a packet has to
 	// be in one piece. The error is only returned when every packet before that
 	// entry was accepted, so the entry it is about is always from[n]. For
 	// ErrBadLength or ErrUnsupported, discard the offending packet before retrying. If
 	// it spans several descriptors, skip through the first descriptor without
 	// OptContinued, inclusive.
 	//
-	// Any other error is the one Err returns from then on. The first n were sent all the
-	// same; it may be more of them if the driver broke its own rules. Stop using the queue then:
-	// a later call may still send, where a queue has several hardware rings.
+	// After any other error the queue is out of service, and Err returns the same error.
+	// The first n packets were sent. If the driver broke its own rules, some behind them
+	// may have been sent too. Do not call again, even if a call may still send something
+	// because the queue has several hardware rings.
 	//
-	// The NIC is asked to compute checksums only on a device that was opened with
-	// checksum offload, as with SendFunc. A packet that the queue cannot parse is then
-	// sent as it is, with the checksums it has. Other Options are ignored.
+	// Checksums are sent as they are in the packet. Only on a device that was opened with
+	// checksum offload is the NIC asked to compute them, as with SendFunc, and then not
+	// for packets that the queue cannot parse. Options other than OptContinued are
+	// ignored.
 	//
 	// It reclaims finished frames as SendFunc does, and may be called inside the
 	// callback of SendFunc. These packets leave nothing to Free or Reclaim. Frames

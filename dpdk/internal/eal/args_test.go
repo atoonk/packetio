@@ -33,6 +33,17 @@ func TestTxCleanupMiscounts(t *testing.T) {
 	}
 }
 
+func TestTxBurstMost(t *testing.T) {
+	for driver, want := range map[string]int{
+		"net_memif": 128, "net_failsafe": 128, "net_bonding": 128,
+		"net_ixgbe": 65535, "net_null": 65535, "mlx5_pci": 65535, "": 65535,
+	} {
+		if got := TxBurstMost(driver); got != want {
+			t.Errorf("%q: %d, want %d", driver, got, want)
+		}
+	}
+}
+
 // On iavf the call corrupts the driver's ring, so the answer must not depend on
 // anything but the name; every other driver needs it to get its last frames
 // back.

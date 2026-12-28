@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestTheRingsWithThreadSanitizer runs the C side of the two rings, and pio_tx_copy on top,
@@ -53,8 +54,9 @@ func TestTheRingsWithThreadSanitizer(t *testing.T) {
 			t.Errorf("%s: %v\n%s", ring, err, out[:min(len(out), 4000)])
 		}
 		for how, bin := range map[string]string{"acquire": noAcquire, "release": noRelease} {
+			// On a busy machine the threads may hardly meet, so it gets a minute.
 			out, err := run(bin, ring)
-			for tries := 0; err == nil && tries < 5; tries++ { // on a busy machine the threads may hardly meet
+			for stop := time.Now().Add(time.Minute); err == nil && time.Now().Before(stop); {
 				out, err = run(bin, ring)
 			}
 			if err == nil || !strings.Contains(out, "data race") {
