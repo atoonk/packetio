@@ -121,7 +121,7 @@ func (c *numbers) receiveInto(t *testing.T, r packetio.BatchReceiver) {
 	rand.New(rand.NewSource(1)).Read(mem)
 	want := bytes.Clone(mem)
 	first, stats := c.next, rxStats(t, c.in)
-	for call, end := 0, c.sent+copied; c.next < end; call++ {
+	for call, end := 0, c.sent+copied; c.next < max(end, c.sent); call++ {
 		if c.sent < end && c.sent-c.next < 48 {
 			c.send(t, 1+call%32)
 		}
@@ -202,7 +202,7 @@ func (c *numbers) transmitFrom(t *testing.T, x packetio.BatchTransmitter) {
 	mem := make([]byte, places*slot)
 	last, first := time.Now(), c.sent
 	stats := txStats(t, c.out)
-	for call, end := 0, c.sent+copied; c.next < end; call++ {
+	for call, end := 0, c.sent+copied; c.next < max(end, c.sent); call++ {
 		n := call % (most + 1)
 		if c.sent-c.next >= 48 || c.sent >= end {
 			n = 0
