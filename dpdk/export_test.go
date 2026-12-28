@@ -115,7 +115,7 @@ func OwnMbufs(d *Device, q *queue.Tx) (inC, want [2]uint64) {
 	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
 	c := cfg.FieldByName("Copier").Elem().Elem().FieldByName("c")
 	stride := int(d.layout.Stride)
-	return [2]uint64{c.FieldByName("own").Uint() - d.region.VA, c.FieldByName("own_len").Uint()},
+	return [2]uint64{c.FieldByName("own").Uint() - d.region.VA, c.FieldByName("starts").FieldByName("n").Uint() * uint64(stride)},
 		[2]uint64{uint64(d.layout.MbufOffset(int(cfg.FieldByName("FirstFrame").Int()) * stride)), uint64(int(cfg.FieldByName("Frames").Int()) * stride)}
 }
 
@@ -128,11 +128,15 @@ func BreakRx(q *RxQueue) { q.pool.Returned.PushOne(1) }
 func OwnFrames(d *Device, q *queue.Rx) (into, receive, want [2]uint64) {
 	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
 	in := func(what string) reflect.Value { return cfg.FieldByName(what).Elem().Elem().FieldByName("c") }
+	stride := int64(d.layout.Stride)
 	own := func(c reflect.Value) [2]uint64 {
 		f := c.FieldByName("f")
-		return [2]uint64{f.FieldByName("region").Uint() - d.region.VA, f.FieldByName("region_len").Uint()}
+		size := f.FieldByName("region_len").Uint()
+		if s := c.FieldByName("starts"); s.IsValid() { // what ReceiveInto goes by
+			size = s.FieldByName("n").Uint() * uint64(stride)
+		}
+		return [2]uint64{f.FieldByName("region").Uint() - d.region.VA, size}
 	}
-	stride := int64(d.layout.Stride)
 	want = [2]uint64{uint64(cfg.FieldByName("FirstFrame").Int() * stride), uint64(cfg.FieldByName("Frames").Int() * stride)}
 	receive = own(in("Receiver"))
 	if in("Receiver").FieldByName("first").Uint() != receive[0] {

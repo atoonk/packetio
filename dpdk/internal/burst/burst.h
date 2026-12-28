@@ -28,6 +28,38 @@ struct pio_frames {
 	uint32_t buf_len;    /* which may stop short of the next frame */
 };
 
+/* Finds out whether an offset is exactly the start of one of n frames, without looking for
+ * the frame. stride is odd << shift. An offset times the inverse of odd, turned right by
+ * shift, is offset / stride if that is whole, and otherwise no less than 2^64 / stride. So
+ * one compare with n is enough, also for an offset that went below zero. */
+struct pio_starts {
+	uint64_t inv;
+	uint32_t n, shift; /* a mempool has no more than 2^32 - 1 objects */
+};
+
+/* For len bytes of frames. stride is not 0, and len is a whole number of frames, as every
+ * queue has them. */
+static inline struct pio_starts pio_starts_of(uint64_t stride, uint64_t len)
+{
+	struct pio_starts s;
+	uint64_t odd;
+	int i;
+
+	s.shift = __builtin_ctzll(stride);
+	odd = stride >> s.shift;
+	s.inv = odd * 3 ^ 2; /* right in the lowest 5 bits, and in twice as many each time */
+	for (i = 0; i < 4; i++)
+		s.inv *= 2 - odd * s.inv;
+	s.n = len / stride;
+	return s;
+}
+
+static inline int pio_no_start(const struct pio_starts *s, uint64_t off)
+{
+	off *= s->inv;
+	return (off >> s->shift | off << (-s->shift & 63)) >= s->n;
+}
+
 /* Where a ring begins and ends, and how many addresses did not fit. count.Index is the
  * same, and says who writes what. */
 struct pio_index {
@@ -50,11 +82,11 @@ struct pio_tx {
 
 	/* The ring the driver frees into, as the addresses of its array and its
 	 * pio_index, or zero; and for pio_tx_copy the mbufs of the queue's own frames, of which the
-	 * first is at own and the last less than own_len behind it. */
+	 * first is at own. */
 	uint64_t returned;
 	uint64_t index;
 	uint64_t own;
-	uint64_t own_len;
+	struct pio_starts starts; /* of the mbufs from own on */
 	uint32_t mask;
 
 	uint32_t most;       /* packets the driver can be offered in one call */
@@ -133,6 +165,7 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
  * the last pio_rx_copy did. f covers the queue's own frames and no others. */
 struct pio_rx_into {
 	struct pio_frames f;
+	struct pio_starts starts; /* of the frames in f */
 	uint64_t supply;     /* the ring the driver takes buffers from: the address */
 	uint64_t index;      /* of its array and of its pio_index */
 	uint64_t returned;   /* the pio_index of the ring it frees into */
@@ -172,6 +205,9 @@ static inline uint64_t pio_frame_of(uint64_t off, uint64_t stride, uint64_t inv)
 		return off & ~(stride - 1);
 	return (uint64_t)(((unsigned __int128)off * inv) >> 64) * stride;
 }
+
+/* pio_no_start, for tests. */
+int pio_no_start_at(uint64_t stride, uint64_t len, uint64_t off);
 
 /* The first of frames frames whose start pio_frame_of gets wrong, for an offset
  * at its start, middle or last byte, or frames if there is none. For tests. */

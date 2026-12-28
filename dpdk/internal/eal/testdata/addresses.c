@@ -62,9 +62,11 @@ int main(void)
 	for (uint32_t k = 0; k < RTE_DIM(bad); k++) {
 		struct pio_rx r = { .f = f, .port = RTE_MAX_ETHPORTS - 1 };
 		struct pio_rx_into ri = { .f = f, .port = RTE_MAX_ETHPORTS - 1, .supply = (uintptr_t)supply,
-					  .index = (uintptr_t)&at, .returned = (uintptr_t)&none, .mask = 63 };
+					  .index = (uintptr_t)&at, .returned = (uintptr_t)&none, .mask = 63,
+					  .starts = pio_starts_of(f.stride, f.region_len) };
 		struct pio_tx t = { .f = f, .port = RTE_MAX_ETHPORTS - 1, .most = UINT16_MAX,
-				    .returned = (uintptr_t)returned, .index = (uintptr_t)&at, .mask = 63, .own = f.region, .own_len = f.region_len };
+				    .returned = (uintptr_t)returned, .index = (uintptr_t)&at, .mask = 63,
+				    .own = f.region, .starts = pio_starts_of(f.stride, f.region_len) };
 
 		for (uint32_t i = 0; i < N; i++) {
 			given[i] = bad[(i + k) % RTE_DIM(bad)];

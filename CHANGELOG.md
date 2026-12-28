@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.3.2
+
+**dpdk: `ReceiveInto` and `TransmitFrom` check buffers and entries with less work.** What
+they accept and what they refuse has not changed.
+
 ## v0.3.1
 
 **dpdk: Mellanox cards may receive with the vector functions of their driver.** The driver

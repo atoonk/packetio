@@ -52,9 +52,9 @@ const (
 // queueSize is what a Tx or an Rx takes in memory. C writes its results into
 // them on every call, and a device allocates those of all its queues one after
 // another, so without the padding one queue's results share a cache line with
-// the next queue's and two processors keep taking it from each other. Two lines
-// rather than one, because processors fetch lines in pairs.
-const queueSize = 128
+// the next queue's and two processors keep taking it from each other. An even
+// number of lines, because processors fetch lines in pairs.
+const queueSize = 256
 
 // A struct that no longer fits makes the length of its padding negative, which
 // does not compile, and neither does any other size than queueSize.
@@ -126,7 +126,7 @@ func (t *Tx) Reuse(returned []uint64, at *count.Index, first uint64, size int) {
 	t.c.returned = C.uint64_t(uintptr(unsafe.Pointer(&returned[0])))
 	t.c.index = C.uint64_t(uintptr(unsafe.Pointer(at)))
 	t.c.mask = C.uint32_t(len(returned) - 1)
-	t.c.own, t.c.own_len = C.uint64_t(first), C.uint64_t(size)
+	t.c.own, t.c.starts = C.uint64_t(first), C.pio_starts_of(t.c.f.stride, C.uint64_t(size))
 }
 
 // CopyFrames implements queue.Copier.
@@ -192,6 +192,7 @@ type RxInto struct {
 func NewRxInto(port, index uint16, region uint64, size int, l mbuf.Layout, supply []uint64, at, returned *count.Index) *RxInto {
 	return &RxInto{c: C.struct_pio_rx_into{
 		f:        framesOf(region, size, l),
+		starts:   C.pio_starts_of(C.uint64_t(l.Stride), C.uint64_t(size)),
 		supply:   C.uint64_t(uintptr(unsafe.Pointer(&supply[0]))),
 		index:    C.uint64_t(uintptr(unsafe.Pointer(at))),
 		returned: C.uint64_t(uintptr(unsafe.Pointer(returned))),
@@ -219,4 +220,10 @@ func (r *RxInto) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64, o
 // half gets wrong, or frames if it gets none wrong. Only tests call it.
 func FrameOfDiffers(stride int, inv uint64, frames int) int {
 	return int(C.pio_frame_of_differs(C.uint64_t(stride), C.uint64_t(inv), C.uint64_t(frames)))
+}
+
+// NoStart says whether off is anything but the start of one of the frames, stride apart, in
+// size bytes of whole frames. Only tests call it.
+func NoStart(stride int, size, off uint64) bool {
+	return C.pio_no_start_at(C.uint64_t(stride), C.uint64_t(size), C.uint64_t(off)) != 0
 }

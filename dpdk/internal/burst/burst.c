@@ -444,20 +444,24 @@ static inline uint64_t pio_entries_bad(const struct pio_desc *d, uint64_t n, uin
 
 /* Copies packets from entries i to n into the frames of the mbufs with the same number,
  * writes those mbufs, and adds the lengths to bytes. It returns where it stopped: at n, or
- * at the first bad entry. reused says that the mbufs have just come back from the driver. */
-static inline uint32_t pio_copy_frames(const struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
-				       const struct pio_desc *from, const uint64_t *mbufs,
-				       uint32_t i, uint32_t n, int reused, uint64_t *bytes)
+ * at the first bad entry. reused says that the mbufs have just come back from the driver.
+ * It is a constant at both calls, so the compiler makes a loop for each. */
+static __rte_always_inline uint32_t
+pio_copy_frames(const struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
+		const struct pio_desc *from, const uint64_t *mbufs,
+		uint32_t i, uint32_t n, const int reused, uint64_t *bytes)
 {
-	const uint64_t room = t->f.buf_len - RTE_PKTMBUF_HEADROOM;
+	const uint64_t room = t->f.buf_len > RTE_PKTMBUF_HEADROOM ? t->f.buf_len - RTE_PKTMBUF_HEADROOM : 0;
+	/* With no more than there is of the memory, mem_len less a length is not below zero. */
+	const uint64_t most = RTE_MIN(room, mem_len);
 	struct rte_mempool *pool = (struct rte_mempool *)(uintptr_t)t->pool;
 	const uint16_t word[4] = { RTE_PKTMBUF_HEADROOM, 1, 1, RTE_MBUF_PORT_INVALID };
-	uint64_t rearm;
+	uint64_t rearm, sum = 0;
 
 	memcpy(&rearm, word, sizeof(rearm));
 	for (; i < n; i++) {
 		struct rte_mbuf *m = (struct rte_mbuf *)(uintptr_t)mbufs[i];
-		const uint64_t addr = from[i].addr, len = from[i].len, left = mem_len - addr;
+		const uint64_t addr = from[i].addr, len = from[i].len;
 
 		if (i + PIO_TX_AHEAD < n) {
 			const char *next = (const char *)(uintptr_t)mbufs[i + PIO_TX_AHEAD];
@@ -467,8 +471,8 @@ static inline uint32_t pio_copy_frames(const struct pio_tx *t, const uint8_t *me
 				__builtin_prefetch(next + offsetof(struct rte_mbuf, next), 1);
 			__builtin_prefetch(next + sizeof(*m) + RTE_PKTMBUF_HEADROOM, 1);
 		}
-		/* As in pio_entries_bad, and no longer than a frame, and whole. */
-		if (unlikely((addr | left | (left - len) | (len - 1) | (room - len)) >> 63 ||
+		/* Not empty, no longer than most, inside the memory, and whole. */
+		if (unlikely(len - 1 >= most || addr > mem_len - len ||
 			     from[i].options & PIO_OPT_CONTINUED))
 			break;
 		pio_copy((uint8_t *)(m + 1) + RTE_PKTMBUF_HEADROOM, mem + addr, len);
@@ -483,8 +487,9 @@ static inline uint32_t pio_copy_frames(const struct pio_tx *t, const uint8_t *me
 			m->next = NULL;
 			m->pool = pool;
 		}
-		*bytes += len;
+		sum += len;
 	}
+	*bytes += sum;
 	return i;
 }
 
@@ -496,8 +501,9 @@ static inline int pio_returned_take(const struct pio_tx *t, uint64_t *mbufs, uin
 	const uint64_t *buf = (const uint64_t *)(uintptr_t)t->returned;
 	uint32_t *head = &pio_at(t->index)->head;
 	const uint32_t start = *head, at = start & t->mask, first = RTE_MIN(n, t->mask + 1 - at);
-	const uint64_t own = t->own, own_len = t->own_len, stride = t->f.stride, inv = t->f.inv;
-	uint64_t bad = 0;
+	const struct pio_starts starts = t->starts;
+	const uint64_t own = t->own;
+	int bad = 0;
 	uint32_t i;
 
 	if (pio_tx_tail(t) - start < n || unlikely(pio_overflowed(pio_at(t->index))))
@@ -505,11 +511,8 @@ static inline int pio_returned_take(const struct pio_tx *t, uint64_t *mbufs, uin
 	memcpy(mbufs, buf + at, first * sizeof(*buf));
 	memcpy(mbufs + first, buf, (n - first) * sizeof(*buf));
 	/* The check pool.PushAll makes: exactly an mbuf, however far apart they are. */
-	for (i = 0; i < n; i++) {
-		uint64_t off = mbufs[i] - own;
-
-		bad |= (off >= own_len) | (off ^ pio_frame_of(off, stride, inv));
-	}
+	for (i = 0; i < n; i++)
+		bad |= pio_no_start(&starts, mbufs[i] - own);
 	if (unlikely(bad))
 		return 0;
 	__atomic_store_n(head, start + n, __ATOMIC_RELEASE);
@@ -574,9 +577,8 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 		 struct pio_desc *into, uint64_t entries, uint32_t max, uint32_t out,
 		 uint64_t *mbufs)
 {
-	const uint64_t stride = r->f.stride, inv = r->f.inv;
-	const uint64_t region = r->f.region, region_len = r->f.region_len;
-	const uint64_t mbuf_off = r->f.mbuf_off, buf_len = r->f.buf_len;
+	const struct pio_starts starts = r->starts;
+	const uint64_t first = r->f.region + r->f.mbuf_off, buf_len = r->f.buf_len;
 	struct pio_desc *d = into;
 	uint32_t got = 0, too_long = 0, budget, i;
 	uint64_t bytes = 0;
@@ -614,12 +616,12 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 	}
 	for (i = 0; i < got; i++) {
 		const struct rte_mbuf *m = (const struct rte_mbuf *)(uintptr_t)mbufs[i];
-		uint64_t off = mbufs[i] - region, rearm, flags;
+		uint64_t rearm, flags;
 		uint32_t within, len;
 
 		/* The mbuf of one of this queue's frames and nothing else, because the
 		 * buffer goes back to the driver without anybody looking again. */
-		if (unlikely(off >= region_len || off != pio_frame_of(off, stride, inv) + mbuf_off))
+		if (unlikely(pio_no_start(&starts, mbufs[i] - first)))
 			break;
 		memcpy(&rearm, &m->rearm_data, sizeof(rearm)); /* data_off, refcnt, nb_segs, port */
 		within = (uint16_t)rearm;
@@ -646,6 +648,13 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 	r->n = d - into;
 	r->too_long = too_long;
 	r->bytes = bytes;
+}
+
+int pio_no_start_at(uint64_t stride, uint64_t len, uint64_t off)
+{
+	const struct pio_starts s = pio_starts_of(stride, len);
+
+	return pio_no_start(&s, off);
 }
 
 uint64_t pio_frame_of_differs(uint64_t stride, uint64_t inv, uint64_t frames)
