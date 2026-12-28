@@ -578,7 +578,12 @@ func (t *Tx) Transmit(descs []packetio.Desc) int {
 func (t *Tx) transmitShared(descs []packetio.Desc, offs []packetio.Offload) (gone int, err error) {
 	// If the driver has freed more than it had, that ends the queue here. Later it might not
 	// show: a frame that was freed twice and is now sent again looks like it has come back.
-	t.NumCompleted()
+	//
+	// The same goes for a frame of another queue that comes back while this one has only sent
+	// its own: after this batch it might be one that was sent.
+	if n := t.NumCompleted(); !t.shared && n > 0 {
+		t.waitingOwn(n)
+	}
 	was := t.shared
 	t.shared = true
 	_, gone, err = t.transmit(descs, offs, t.NumFreeSlots())
@@ -687,6 +692,9 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 	}
 	if len(descs) == 0 {
 		return 0, 0, nil
+	}
+	if pool.Checked() && !t.allLent(t.cfg.Returned.Len()) {
+		return 0, 0, t.state()
 	}
 	n := min(len(descs), room)
 	if n == 0 {
@@ -1170,8 +1178,7 @@ func (t *Tx) collect(n int) []uint64 {
 				// one has only sent its own. Pushing it, or the frame it is in, would
 				// corrupt the free list, and the frame it displaced can never be
 				// found again. So the queue is dead, not merely short a counter.
-				t.Stats.Foreign.Add(1)
-				t.fail(fmt.Errorf("the driver freed address %#x, which is no buffer that this queue sent", va))
+				t.notSent(va)
 				return nil
 			}
 			frames = append(frames, frame)
@@ -1182,6 +1189,25 @@ func (t *Tx) collect(n int) []uint64 {
 	t.cfg.Returned.drop(n)
 	t.completed(n)
 	return frames
+}
+
+// waitingOwn ends the queue unless the n mbufs that wait in the returned ring are those of
+// its own frames.
+func (t *Tx) waitingOwn(n int) {
+	a, b := t.cfg.Returned.front(n)
+	for _, vas := range [2][]uint64{a, b} {
+		for _, va := range vas {
+			if _, ok := t.ownFrame(va); !ok {
+				t.notSent(va)
+				return
+			}
+		}
+	}
+}
+
+func (t *Tx) notSent(va uint64) {
+	t.Stats.Foreign.Add(1)
+	t.fail(fmt.Errorf("the driver freed address %#x, which is no buffer that this queue sent", va))
 }
 
 // SendFunc is the whole transmit cycle in one call: take back what the driver
@@ -1218,7 +1244,8 @@ func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, erro
 	built, bad := t.buildFrames(frames, work.lens, build)
 
 	sent, gone := 0, 0
-	if bad == 0 && built > 0 && !t.closed.Load() && !t.failed() {
+	if bad == 0 && built > 0 && !t.closed.Load() && !t.failed() &&
+		(!pool.Checked() || t.allLent(t.cfg.Returned.Len())) {
 		// build may have sent something itself, and then there is less room.
 		if offer := min(built, t.roomForOwn(0)); offer > 0 {
 			n, fault := t.cfg.Framer.SendFrames(frames[:offer], work.lens[:offer], work.mbufs[:offer], &t.Stats.Tx)

@@ -883,3 +883,100 @@ func (l losing) RxBurst(out []uint64) int {
 	lose(l.returned)
 	return l.fakePMD.RxBurst(out)
 }
+
+// The driver frees frame A a second time while it keeps B, and then gets A once more. The
+// numbers are right, so only the checked build can see it, and only before A is sent.
+func TestFrameFreedAgainWhileAnotherIsOut(t *testing.T) {
+	if !pool.Checked() {
+		t.Skip("only the checked build looks for this")
+	}
+	for name, send := range map[string]func(q *Tx, a []packetio.Desc, stale func()) (int, error){
+		"Transmit": func(q *Tx, a []packetio.Desc, stale func()) (int, error) {
+			stale()
+			return q.Transmit(a), q.Dead()
+		},
+		"TransmitOffload": func(q *Tx, a []packetio.Desc, stale func()) (int, error) {
+			stale()
+			return q.TransmitOffload(a, make([]packetio.Offload, 1))
+		},
+		"SendFunc": func(q *Tx, a []packetio.Desc, stale func()) (int, error) {
+			q.Free(a) // the next one that it takes
+			return q.SendFunc(1, func(int, []byte) int { stale(); return 60 })
+		},
+		"TransmitFrom": func(q *Tx, a []packetio.Desc, stale func()) (int, error) {
+			q.Free(a)
+			stale()
+			return q.TransmitFrom(make([]byte, 60), some(1))
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+				r := build(t, 64)
+				q := r.tx(t, poolA, 0, 64, 32)
+				var has []uint64
+				r.pmd.adverse = func(m []uint64) int { has = append(has, m...); return len(m) }
+				if q.Transmit(lens(q.Alloc(1))) != 1 || q.Transmit(lens(q.Alloc(1))) != 1 {
+					t.Fatal("not sent")
+				}
+				r.pmd.free(has[0])
+				a, _ := q.Reclaim(1, nil)
+				if len(a) != 1 {
+					t.Fatal(a)
+				}
+				r.pmd.adverse = func([]uint64) int { t.Error("the driver was called"); return 0 }
+				n, err := send(q, lens(a), func() { r.pmd.free(has[0]) })
+				if n != 0 || !errors.Is(err, packetio.ErrQueueFailed) {
+					t.Errorf("%d sent, %v", n, err)
+				}
+				if back, _ := q.Reclaim(8, nil); len(back) != 0 {
+					t.Errorf("%d came back", len(back))
+				}
+			})
+		})
+	}
+}
+
+// A queue that has only sent its own frames gets one of another queue back. It may not
+// become a good one because the next batch is one of Transmit.
+func TestTheFirstTransmitDoesNotHideAForeignFrame(t *testing.T) {
+	for name, send := range map[string]func(q *Tx, descs []packetio.Desc) (int, error){
+		"Transmit": func(q *Tx, descs []packetio.Desc) (int, error) { return q.Transmit(descs), q.Dead() },
+		"TransmitOffload": func(q *Tx, descs []packetio.Desc) (int, error) {
+			return q.TransmitOffload(descs, make([]packetio.Offload, len(descs)))
+		},
+	} {
+		for _, foreign := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, foreign %v", name, foreign), func(t *testing.T) {
+				eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+					r := build(t, 128)
+					rx := r.rx(t, poolB, 64, 64, 32)
+					q := r.tx(t, poolA, 0, 64, 32)
+					mine := received(t, r, rx, 1)
+					var has []uint64
+					r.pmd.adverse = func(m []uint64) int { has = append(has, m...); return len(m) }
+					if n, err := q.SendFunc(1, func(int, []byte) int { return 60 }); n != 1 || err != nil {
+						t.Fatal(n, err)
+					}
+					back := has[0]
+					if foreign {
+						back = r.regionVA + uint64(r.l.MbufOffset(int(r.frameOf(mine[0].Addr))))
+					}
+					q.cfg.Returned.PushOne(back)
+					n, err := send(q, lens(q.Alloc(1)))
+					if !foreign {
+						if n != 1 || err != nil {
+							t.Errorf("%d sent, %v", n, err)
+						}
+						return
+					}
+					if n != 0 || !errors.Is(err, packetio.ErrQueueFailed) || q.Stats.Foreign.Load() != 1 || len(has) != 1 {
+						t.Errorf("%d sent, %v, %d foreign, the driver has %d", n, err, q.Stats.Foreign.Load(), len(has))
+					}
+					if got, _ := q.Reclaim(8, nil); len(got) != 0 {
+						t.Errorf("Reclaim gave %v, and the caller has %v", got, mine)
+					}
+				})
+			})
+		}
+	}
+}
