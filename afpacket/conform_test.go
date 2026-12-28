@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/afpacket"
@@ -18,7 +19,61 @@ import (
 // pair so it needs no hardware. Without root it skips, like the other veth
 // tests.
 func TestConformance(t *testing.T) {
-	conform.Run(t, openOnVeth)
+	conform.Run(t, func(t *testing.T) packetio.Device { return openLoop(t) })
+}
+
+// The suite skips what needs packets where none arrive, so whether they do is looked at here.
+func TestLoop(t *testing.T) {
+	d := openLoop(t)
+	if d == nil {
+		t.Skip("cannot open a device here")
+	}
+	defer d.Close()
+	tx, rx := d.TxQueue(0), d.RxQueue(0)
+	rx.Fill(rx.NumFreeFillSlots())
+	packet := make([]byte, 60)
+	packet[0], packet[12], packet[13] = 2, 0x88, 0xb5
+	for range 100 {
+		tx.SendFunc(1, func(_ int, b []byte) int { return copy(b, packet) })
+		rx.Poll(10 * time.Millisecond)
+		if len(rx.Receive(1)) == 1 {
+			return
+		}
+	}
+	t.Error("the far end returns nothing")
+}
+
+// openLoop is a device that receives what it sends: the far end of its pair sends every packet
+// back.
+func openLoop(t *testing.T, opts ...afpacket.Option) packetio.Device {
+	d, peer := openOnVethPeer(t, opts...)
+	if d == nil {
+		return nil
+	}
+	far, err := afpacket.Open(peer, afpacket.WithTxQueues(1), afpacket.WithRxQueues(1))
+	if err != nil {
+		d.Close()
+		t.Fatalf("open the far end: %v", err)
+	}
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		rx, tx := far.RxQueue(0), far.TxQueue(0)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			rx.Fill(rx.NumFreeFillSlots())
+			rx.Poll(10 * time.Millisecond)
+			got := rx.Receive(64)
+			tx.SendFunc(len(got), func(i int, b []byte) int { return copy(b, rx.Region().Frame(got[i])) })
+			rx.Recycle(got)
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done; far.Close() })
+	return d
 }
 
 // TestConformanceTimestamps runs the timestamp suite against the same veth
@@ -62,10 +117,7 @@ func sendEight(t *testing.T, peer string) int {
 // The same two suites over the slot ring WithLowLatency selects. The contract
 // is the backend's, not the ring's, so every line of it has to hold for both.
 func TestConformanceLowLatency(t *testing.T) {
-	conform.Run(t, func(t *testing.T) packetio.Device {
-		d, _ := openOnVethPeer(t, afpacket.WithLowLatency())
-		return d
-	})
+	conform.Run(t, func(t *testing.T) packetio.Device { return openLoop(t, afpacket.WithLowLatency()) })
 }
 
 func TestConformanceTimestampsLowLatency(t *testing.T) {
@@ -102,12 +154,7 @@ func TestConformanceCopies(t *testing.T) {
 	}
 }
 
-func openOnVeth(t *testing.T) packetio.Device {
-	d, _ := openOnVethPeer(t)
-	return d
-}
-
-// openOnVethPeer is openOnVeth, and also names the far end of the pair.
+// openOnVethPeer opens a device on one end of a new veth pair, and names the other.
 func openOnVethPeer(t *testing.T, extra ...afpacket.Option) (packetio.Device, string) {
 	{
 		if os.Geteuid() != 0 {
