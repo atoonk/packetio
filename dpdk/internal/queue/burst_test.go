@@ -500,7 +500,11 @@ func (r *rig) wild(rnd *rand.Rand, frame int) uint64 {
 	rnd.Read(r.region[m+off16["pkt_len"]-4:][:8]) // packet_type and pkt_len
 	rnd.Read(r.region[m+off16["vlan_tci"]:][:12]) // and the hash and the outer VLAN tag
 	va := r.regionVA + uint64(m)
+	at := r.regionVA + uint64(r.l.BufferOffset(frame))
+	mbuf.SetBuffer(r.region, m, at, at, uint16(r.l.BufferLen()))
 	switch rnd.Intn(80) {
+	case 5: // another buffer, and no flag that says so
+		mbuf.SetBuffer(r.region, m, at+1<<rnd.Intn(63), at, uint16(r.l.BufferLen()))
 	case 0:
 		mbuf.SetNbSegs(r.region, m, uint16(rnd.Intn(4)))
 	case 1:

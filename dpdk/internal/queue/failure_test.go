@@ -980,3 +980,51 @@ func TestTheFirstTransmitDoesNotHideAForeignFrame(t *testing.T) {
 		}
 	}
 }
+
+// The mbuf is one of the queue's own and says nothing of other memory, but its buffer is
+// somewhere else.
+func TestReceiveQueueGetsAMovedBuffer(t *testing.T) {
+	into := func(q *Rx) int {
+		n, tooLong, _ := q.ReceiveInto(make([]byte, 64*8), []packetio.Desc{{Len: 64}, {Addr: 64, Len: 64}})
+		return n + tooLong
+	}
+	for name, call := range map[string]func(r *rig, q *Rx, vas []uint64) int{
+		"Receive": func(_ *rig, q *Rx, _ []uint64) int { return len(q.Receive(8)) },
+		"Receive a chain": func(r *rig, q *Rx, vas []uint64) int {
+			link(r, vas)
+			q.cfg.PMD.(*givesPMD).vas = vas[:1]
+			return len(q.Receive(8))
+		},
+		"ReceiveInto": func(_ *rig, q *Rx, _ []uint64) int { return into(q) },
+	} {
+		for _, by := range []uint64{0, 8, 1 << 20, ^uint64(63)} {
+			t.Run(fmt.Sprintf("%s, moved by %#x", name, by), func(t *testing.T) {
+				eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+					r := build(t, 64)
+					q := r.rx(t, poolB, 0, 64, 32)
+					q.Fill(8)
+					var vas []uint64
+					for range 2 {
+						va, _ := r.pmd.take()
+						linkMbuf(r, va, 0)
+						vas = append(vas, va)
+					}
+					m := int(vas[1] - r.regionVA)
+					at := mbuf.BufAddr(r.region, m)
+					mbuf.SetBuffer(r.region, m, at+by, at+by, uint16(r.l.BufferLen()))
+					q.cfg.PMD = &givesPMD{vas: vas}
+					n, out := call(r, q, vas), q.NumOutstanding()
+					if by == 0 {
+						if q.Dead() != nil {
+							t.Error(q.Dead())
+						}
+						return
+					}
+					if n > 1 || !errors.Is(q.Dead(), errElsewhere) || q.Stats.Foreign.Load() != 1 || out < 7 {
+						t.Errorf("%d packets, %v, %d foreign, %d out", n, q.Dead(), q.Stats.Foreign.Load(), out)
+					}
+				})
+			})
+		}
+	}
+}

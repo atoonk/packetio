@@ -1620,7 +1620,7 @@ func (q *Rx) describe(va uint64) (d packetio.Desc, frames int, ok bool) {
 	}
 	m := int(frame) + q.l.ObjHeader
 	dataOff, nbSegs, dataLen, flags := mbuf.RxRead(q.region, m)
-	if flags&mbuf.Elsewhere != 0 {
+	if flags&mbuf.Elsewhere != 0 || q.moved(m) {
 		// The buffer behind the header is ours, but the packet is not in it. Giving
 		// it back would not let go of the other memory, so it stays the driver's.
 		q.Stats.Foreign.Add(1)
@@ -1658,7 +1658,12 @@ func (q *Rx) describe(va uint64) (d packetio.Desc, frames int, ok bool) {
 	return d, 1, true
 }
 
-var errElsewhere = errors.New("other memory than the buffer it was given (an external or indirect mbuf), which is not supported")
+// moved is whether the mbuf at m has another buffer than the one behind it.
+func (q *Rx) moved(m int) bool {
+	return mbuf.BufAddr(q.region, m) != q.cfg.RegionVA+uint64(m+q.l.MbufSize)
+}
+
+var errElsewhere = errors.New("other memory than the buffer it was given (for example an external or indirect mbuf), which is not supported")
 
 // giveBackChain returns every frame of a chained packet to the free list and
 // reports how many there were. Each segment is a buffer this queue posted, so
@@ -1696,7 +1701,7 @@ func (q *Rx) checkChain(head uint64) (segs int, foreign bool, err error) {
 		if !ok || mbuf.Pool(q.region, off) != q.cfg.PoolVA {
 			return 0, true, fmt.Errorf("with segment %d at address %#x, which is not one of this queue's buffers", n, va)
 		}
-		if mbuf.OlFlags(q.region, off)&mbuf.Elsewhere != 0 {
+		if mbuf.OlFlags(q.region, off)&mbuf.Elsewhere != 0 || q.moved(off) {
 			return 0, true, fmt.Errorf("with segment %d in %w", n, errElsewhere)
 		}
 		if n == 0 {

@@ -305,7 +305,8 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
 		len = m->data_len;
 		flags = m->ol_flags;
 		/* What queue.go's describe refuses, by the same arithmetic. */
-		if (unlikely(m->nb_segs != 1 || (flags & PIO_ELSEWHERE) || within >= buf_len ||
+		if (unlikely(m->nb_segs != 1 || (flags & PIO_ELSEWHERE) || m->buf_addr != m + 1 ||
+			     within >= buf_len ||
 			     (uint64_t)len - 1 >= buf_len - within)) {
 			mbufs[refused++] = mbufs[i];
 			continue;
@@ -600,7 +601,7 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 		len = m->data_len;
 		flags = m->ol_flags;
 		/* What queue.go's describe refuses. */
-		if (unlikely((uint16_t)(rearm >> 32) != 1 || (flags & PIO_ELSEWHERE) ||
+		if (unlikely((uint16_t)(rearm >> 32) != 1 || (flags & PIO_ELSEWHERE) || m->buf_addr != m + 1 ||
 			     len == 0 || within + len > buf_len))
 			break;
 		bytes += len;
