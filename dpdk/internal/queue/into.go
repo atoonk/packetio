@@ -76,7 +76,7 @@ func (q *Rx) takeBurst(mem []byte, into []packetio.Desc) (r count.Into) {
 	most := min(len(into), len(q.burst))
 	for r.Got < most {
 		want := min(most-r.Got, driverBurst)
-		if r.Got > 0 && want < smallestBurst {
+		if r.Got > 0 && want < SmallestBurst {
 			break // the packets wait for the next call
 		}
 		k := q.cfg.PMD.RxBurst(q.burst[r.Got : r.Got+want])
@@ -90,11 +90,13 @@ func (q *Rx) takeBurst(mem []byte, into []packetio.Desc) (r count.Into) {
 	return r
 }
 
-// driverBurst is PIO_DRIVER_BURST, and smallestBurst PIO_SMALLEST_BURST.
-const (
-	driverBurst   = 32
-	smallestBurst = 8
-)
+// driverBurst is PIO_DRIVER_BURST.
+const driverBurst = 32
+
+// SmallestBurst is the least a driver is asked for, and PIO_SMALLEST_BURST. The vector ones
+// receive in groups of 4 or 8, and give nothing to a caller who wants less than a group,
+// however many packets wait.
+const SmallestBurst = 8
 
 // copyRest deals with the packets that C did not, in order, and gives all the buffers of the
 // burst back to the driver: C has not given back any, because it does not know how many there

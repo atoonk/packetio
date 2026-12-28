@@ -144,9 +144,11 @@ func (q *TxQueue) skipDry() {
 }
 
 // Transmit hands descriptors to the driver and returns how many it took, always
-// a prefix. Each batch goes to one ring; the next batch goes to the next. If the driver
-// breaks the rules the queue fails, and all frames it was offered are gone: see
-// [packetio.TxQueue].
+// a prefix. Each batch goes to one ring; the next batch goes to the next.
+//
+// If the driver breaks the rules while it has the batch, that ring fails, and the count is of
+// all frames it was offered: see [packetio.TxQueue]. If the ring had failed before, the
+// count is zero and the frames are still the caller's. Other rings go on, so ask Err.
 func (q *TxQueue) Transmit(descs []packetio.Desc) int {
 	if q.closed.Load() {
 		return 0
@@ -204,7 +206,7 @@ func (q *TxQueue) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
 // and an error naming the first descriptor whose Offload was refused --
 // metadata that does not describe the packet it came with, or work this device
 // was not opened for, which is [packetio.ErrUnsupported]. If the queue fails, the count is
-// of all frames that were offered, as with Transmit, and the error is what Err returns.
+// as for Transmit, and the error is what Err returns.
 func (q *TxQueue) TransmitOffload(descs []packetio.Desc, offs []packetio.Offload) (int, error) {
 	if q.closed.Load() {
 		return 0, packetio.ErrClosed
@@ -553,10 +555,7 @@ func (q *RxQueue) Receive(max int) []packetio.Desc {
 	return q.out
 }
 
-// smallestBurst is the least a driver is asked for. The vector ones receive in
-// groups of 4 or 8, and give nothing to a caller who wants less than a group,
-// however many packets wait.
-const smallestBurst = 8
+const smallestBurst = queue.SmallestBurst
 
 // ReceiveInto copies waiting packets into the caller's memory, one for each entry
 // of into. It implements [packetio.BatchReceiver].

@@ -78,7 +78,7 @@ func copyForward(r packetio.BatchReceiver, t packetio.BatchTransmitter, mem []by
 	for i := range batch { // each time: Len is the length of the last packet
 		batch[i] = packetio.Desc{Addr: uint64(i * size), Len: size}
 	}
-	n, dropped, err := r.ReceiveInto(mem, batch) // longer than size, so far
+	n, dropped, err := r.ReceiveInto(mem, batch) // dropped were longer than size
 	for _, d := range batch[:n] {
 		rewrite(mem[d.Addr:][:d.Len])
 	}
@@ -89,14 +89,14 @@ func copyForward(r packetio.BatchReceiver, t packetio.BatchTransmitter, mem []by
 		sent, err := t.TransmitFrom(mem, batch[:n])
 		switch {
 		case errors.Is(err, packetio.ErrBadLength):
-			sent++ // too long for t; each packet is one entry here
+			sent++ // skip this one: t cannot send a packet as long as that
 			dropped++
 		case err != nil:
-			return dropped, err // the queue is at an end
+			return dropped + n - sent, err // the queue has failed
 		default:
 			tries++
 		}
 		batch, n = batch[sent:], n-sent
 	}
-	return dropped + n, nil // what found no room by now is dropped, too
+	return dropped + n, nil // there was no room for the last n
 }

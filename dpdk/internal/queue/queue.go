@@ -108,7 +108,7 @@ type DescReceiver interface {
 // taken than there are entries, or scratch has room for. Nothing is kept.
 //
 // out is how many buffers the driver and the supply have between them. If the driver gave
-// more than it can have had, Lost says how many buffers went nowhere.
+// more than it can have had, Excess is all it says.
 type IntoReceiver interface {
 	CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64, out int) count.Into
 }
@@ -570,9 +570,10 @@ func (t *Tx) alloc(n, room int, pop func(*pool.Frames, int, []uint64) []uint64, 
 // wrote: that is the behaviour of every other backend, and refusing it would
 // make an ARP frame an error.
 //
-// If the driver breaks the rules the queue fails, and it is not known whose the frames of
-// this batch are. All that were offered then count as the prefix, sent or not, so that
-// nobody uses them again.
+// If the driver breaks the rules while it has the batch the queue fails, and it is not known
+// whose the frames are. All that were offered then count as the prefix, sent or not, so that
+// nobody uses them again. If the queue has failed before the driver gets the batch, the
+// result is zero and the frames are still the caller's.
 func (t *Tx) Transmit(descs []packetio.Desc) int {
 	gone, _ := t.transmitShared(descs, nil)
 	return gone
@@ -604,7 +605,7 @@ func (t *Tx) transmitShared(descs []packetio.Desc, offs []packetio.Offload) (gon
 // asking for segmentation and getting a 64 KB frame on the wire has no way to
 // notice until the far end does.
 //
-// If the queue fails, the count is of all frames that were offered, as with Transmit.
+// If the queue fails, the count is as for Transmit.
 func (t *Tx) TransmitOffload(descs []packetio.Desc, offs []packetio.Offload) (int, error) {
 	if len(offs) != len(descs) {
 		return 0, fmt.Errorf("%w: %d descriptors but %d offloads",
@@ -1633,7 +1634,7 @@ func (q *Rx) describe(va uint64) (d packetio.Desc, frames int, ok bool) {
 	frame, ok := q.ownFrame(va)
 	if !ok {
 		// A frame this queue gave the driver has been displaced and cannot be
-		// recovered, so ownership is no longer provable. See frames.
+		// recovered, so ownership is no longer provable.
 		q.notOurs(va)
 		return d, 0, false
 	}

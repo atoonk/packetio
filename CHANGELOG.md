@@ -25,8 +25,9 @@ new ones, so there was more room than that, and the rest of the batch needed a
 second call. After the driver has refused some, `SendFunc` goes back to the room it
 knows of for a while, or it would build most of a batch for nothing each time.
 `TransmitFrom` does the same. `Alloc`, `Transmit` and `NumFreeSlots` have not
-changed. `NumInFlight`, and `in_flight` in the statistics, can now be up to twice the
-depth: some of those frames are finished, and have not been taken back yet.
+changed on a queue that works. `NumInFlight`, and `in_flight` in the statistics, can now
+be up to twice the depth: some of those frames are finished, and have not been taken back
+yet.
 
 **dpdk: a driver may use a queue's buffer rings from another thread on arm64 too.**
 virtio-user does so when it reconnects. The Go side of the rings relied on the order
@@ -39,35 +40,39 @@ rounded down to its start, so that a frame could have two owners.
 
 **dpdk: a packet that is not in the buffer the driver was given ends the queue.** Some
 drivers can attach other memory to a buffer, and the bytes behind the header are then
-not the packet. `Open` refuses the driver arguments that switch this on: `mprq_en`
-(mlx5), `rx_extmbuf_enable` (netvsc) and `ext-buffer` (vhost). It also refuses
-`net_ring`, which always hands over the sender's buffers. Use `net_memif`, or
-`net_vhost` with `net_virtio_user`, to connect two programs.
+not the packet. The queue looks at the flags for that, and at the buffer's address.
+`Open` refuses the driver arguments that switch this on: `mprq_en` (mlx5),
+`rx_extmbuf_enable` (netvsc) and `ext-buffer` (vhost). It also refuses `net_ring`, which
+always hands over the sender's buffers. Use `net_memif`, or `net_vhost` with
+`net_virtio_user`, to connect two programs.
 
 **dpdk: a queue fails when it sees its driver break the rules**, instead of using a frame
-that the driver may still have. It looks for these, and for no others:
+that the driver may still have. It looks for these:
 
 - packets taken out of the middle of a batch
 - the first packet that the driver refused, but has freed
 - more buffers freed or received than the driver can have
 - a count above what was asked for or offered, sending or receiving
 - an address that is not one of the queue's own buffers
+- a packet in a chain of buffers that does not add up
 
 It compares numbers, and does not know which buffers the driver has. So it does not see
 one freed twice while another is kept, or a freed packet behind the first refused one,
 until the number is wrong. For sending, a build with `-tags packetio_checked` looks for
-those as well. Once `Transmit` has sent something, a freed frame may also be one of another
-queue of the device, because `Transmit` can send those.
+those as well. If a frame has been sent again before the driver frees it a second time,
+nobody can tell. Once `Transmit` has sent something, a freed frame may also be one of
+another queue of the device, because `Transmit` can send those.
 
 `SendFunc` and `TransmitFrom` then return the error and how many packets are known to be
-sent. `Transmit` and `TransmitOffload` return all they were offered, because none of the
-frames may be used again. The statistics count only the packets known to be sent, and the
+sent. If the driver had the batch by then, `Transmit` and `TransmitOffload` return all they
+were offered, because none of the frames may be used again. If not, they return zero and the
+frames are still the caller's. The statistics count only the packets known to be sent, and the
 failure in `Errors`.
 
 **dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
-use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before. So frames of
-receive queues can be stuck in a failed transmit queue, and `NumInFlight` stays above
-zero. Close the device and open it again. That does not help if the driver attaches other
+use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, and
+`NumFreeSlots` and `NumFreeFillSlots` are zero. So frames of receive queues can be stuck
+in a failed transmit queue, and `NumInFlight` stays above zero. Close the device and open it again. That does not help if the driver attaches other
 memory to its buffers; `Err` says so then.
 
 **dpdk: bonding modes 0, 2, 4 and 6 are refused by `Open`.** DPDK's driver moves refused
