@@ -100,7 +100,7 @@ never returned in some versions of DPDK, among them 23.11.0. Larger batches go i
 several calls. The same goes for `net_failsafe` and `net_bonding`, which can have a memif
 below them.
 
-**Error texts and counters.** `ErrBadLength` now reads `packetio: invalid packet length`,
+**Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the
 queue and says what to do. The dpdk receive statistics have a new counter `too_long`:
 packets that `ReceiveInto` dropped because the entry was too short.

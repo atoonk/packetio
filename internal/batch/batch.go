@@ -22,7 +22,8 @@ func Inside(d packetio.Desc, size int) bool {
 func CheckInto(mem []byte, into []packetio.Desc) error {
 	for i, d := range into {
 		if !Inside(d, len(mem)) {
-			return bad(i, d, len(mem))
+			return fmt.Errorf("%w: entry %d is room for %d bytes at %d, in memory of %d bytes",
+				packetio.ErrBadLength, i, d.Len, d.Addr, len(mem))
 		}
 	}
 	return nil
@@ -33,7 +34,8 @@ func CheckInto(mem []byte, into []packetio.Desc) error {
 func CheckFrom(mem []byte, i int, d packetio.Desc, room uint64) error {
 	switch {
 	case !Inside(d, len(mem)):
-		return bad(i, d, len(mem))
+		return fmt.Errorf("%w: entry %d is a packet of %d bytes at %d, in memory of %d bytes",
+			packetio.ErrBadLength, i, d.Len, d.Addr, len(mem))
 	case uint64(d.Len) > room:
 		return fmt.Errorf("%w: entry %d is a packet of %d bytes, and a frame carries %d",
 			packetio.ErrBadLength, i, d.Len, room)
@@ -41,11 +43,6 @@ func CheckFrom(mem []byte, i int, d packetio.Desc, room uint64) error {
 		return fmt.Errorf("%w: entry %d is only a part of a packet", packetio.ErrUnsupported, i)
 	}
 	return nil
-}
-
-func bad(i int, d packetio.Desc, size int) error {
-	return fmt.Errorf("%w: entry %d is %d bytes at %d, in memory of %d bytes",
-		packetio.ErrBadLength, i, d.Len, d.Addr, size)
 }
 
 // Rx is a queue with ReceiveInto on top of its Receive.

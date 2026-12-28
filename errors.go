@@ -16,7 +16,7 @@ var (
 	// ErrBadLength is returned when a build callback reports a length outside
 	// the frame it was given, and then nothing is transmitted. It is also returned
 	// for a descriptor that does not name a packet, or room for one.
-	ErrBadLength = errors.New("packetio: invalid packet length")
+	ErrBadLength = errors.New("packetio: invalid length")
 
 	// ErrUnsupported is returned for an option or operation this backend or
 	// this NIC cannot provide.
