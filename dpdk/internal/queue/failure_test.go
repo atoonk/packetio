@@ -1114,11 +1114,11 @@ func TestNoRoomInAFailedQueue(t *testing.T) {
 	}
 	lose(rx.cfg.Returned)
 	lose(tx.cfg.Returned)
-	if rx.Fill(1) != 0 {
-		t.Error("a failed queue took a frame")
-	}
 	if a, b := rx.NumFreeFillSlots(), tx.NumFreeSlots(); a != 0 || b != 0 {
 		t.Errorf("room for %d to receive and %d to send", a, b)
+	}
+	if rx.Fill(1) != 0 {
+		t.Error("a failed queue took a frame")
 	}
 }
 
@@ -1129,10 +1129,10 @@ func TestARefusalNobodyCanExplain(t *testing.T) {
 	r.resets = true
 	rx, tx := r.rx(t, poolB, 64, 64, 32), r.tx(t, poolA, 0, 64, 32)
 	rx.cfg.Into, tx.cfg.Copier = refusesAll{}, refusesAll{}
-	if n, _, err := rx.ReceiveInto(make([]byte, 60), some(1)); n != 0 || err != errRefused || rx.Dead() != nil {
+	if n, _, err := rx.ReceiveInto(make([]byte, 60), some(1)); n != 0 || !errors.Is(err, errRefused) || err != rx.Dead() {
 		t.Errorf("ReceiveInto: %d, %v, %v", n, err, rx.Dead())
 	}
-	if n, err := tx.TransmitFrom(make([]byte, 60), some(1)); n != 0 || err != errRefused || tx.Dead() != nil {
+	if n, err := tx.TransmitFrom(make([]byte, 60), some(1)); n != 0 || !errors.Is(err, errRefused) || err != tx.Dead() {
 		t.Errorf("TransmitFrom: %d, %v, %v", n, err, tx.Dead())
 	}
 }

@@ -30,13 +30,16 @@ func (t *Tx) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 	// something to report. It does not matter why the batch ended there.
 	if err == nil && n < len(from) {
 		if err = batch.CheckFrom(mem, n, from[n], t.room()); err == nil {
-			err = wrong
+			if err = wrong; err != nil {
+				t.fail(err)
+				err = t.state()
+			}
 		}
 	}
 	return n, err
 }
 
-var errRefused = errors.New("packetio: an entry was refused that nothing is wrong with, which is a bug in packetio")
+var errRefused = errors.New("an entry was refused that nothing is wrong with, which is a bug in packetio")
 
 // room is how long a packet in a frame may be.
 func (t *Tx) room() uint64 { return t.bufLen - uint64(t.l.Headroom) }

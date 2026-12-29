@@ -135,8 +135,8 @@ type Config struct {
 	FirstFrame int
 	Frames     int
 
-	// Depth is the driver's descriptor ring depth, which bounds how many
-	// frames can be outstanding at once.
+	// Depth is the driver's descriptor ring depth. A transmit queue can have up to twice
+	// as many frames out: some of them are finished and have not been taken back.
 	Depth int
 
 	// Supply is the ring the driver draws receive buffers from, and Returned
@@ -1563,7 +1563,7 @@ func (q *Rx) fillPlain(n int) int {
 
 // NumFreeFillSlots is how many more frames the supply will accept. A failed queue takes none.
 func (q *Rx) NumFreeFillSlots() int {
-	if q.closed.Load() || q.dead.Load() != nil {
+	if q.closed.Load() || q.failed() {
 		return 0
 	}
 	room := q.cfg.Supply.Room()

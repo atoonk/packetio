@@ -114,7 +114,8 @@ cleanup call may look at a descriptor that is not in use: ixgbe, i40e and ice co
 many, and txgbe and ngbe do not count in one of their two versions. On ixgbe without its
 vector functions (the SIMD code that DPDK takes by default on x86) and without offloads
 the program crashed. With transmit checksum offload a frame could come back before the
-card had sent it. The default was not affected.
+card had sent it. The default was not affected. An idle queue of such a card can now keep up
+to 31 finished frames until it sends again.
 
 **dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it
 never returned in some versions of DPDK, among them 23.11.0. Larger batches go in
