@@ -270,8 +270,8 @@ func TestTransmitFromOnABrokenQueue(t *testing.T) {
 		q.TransmitFrom(mem, some(4))
 		q.cfg.Returned.PushOne(1)
 		n, err := q.TransmitFrom(mem, some(4))
-		if n != 0 || !errors.Is(err, packetio.ErrQueueFailed) {
-			t.Errorf("a foreign frame came back: %d, %v", n, err)
+		if n != 0 || !errors.Is(err, packetio.ErrQueueFailed) || err != q.Dead() {
+			t.Errorf("a foreign frame came back: %d, %v; the queue says %v", n, err, q.Dead())
 		}
 	})
 }

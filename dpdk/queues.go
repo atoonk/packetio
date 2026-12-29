@@ -295,7 +295,14 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 	if q.next++; q.next == len(q.qs) {
 		q.next = 0
 	}
-	return t.SendFunc(count, build)
+	n, err := t.SendFunc(count, build)
+	// t has looked at what came back. build may have sent by the others.
+	for _, other := range q.qs {
+		if other != t {
+			other.Look()
+		}
+	}
+	return n, err
 }
 
 // TransmitFrom implements packetio.BatchTransmitter. Like SendFunc it runs against one

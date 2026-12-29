@@ -262,6 +262,25 @@ func TestReceiveIntoAfterAFailure(t *testing.T) {
 	}
 }
 
+// The good packets before a wrong buffer are handed out with the error, by the call that asked
+// the driver for them.
+func TestReceiveIntoFindsAFailure(t *testing.T) {
+	x := newFakeRx(t, 2048)
+	x.arrive(20)
+	fakeport.Give(slices.Insert(slices.Clone(x.wait), 12, x.wait[0]+8))
+	mem, into := make([]byte, 24*256), make([]packetio.Desc, 24)
+	for i := range into {
+		into[i] = packetio.Desc{Addr: uint64(i * 256), Len: 256}
+	}
+	n, long, err := x.q.ReceiveInto(mem, into)
+	if n != 20 || long != 0 || !errors.Is(err, packetio.ErrQueueFailed) {
+		t.Fatalf("%d, %d, %v; want 20 and ErrQueueFailed", n, long, err)
+	}
+	for _, d := range into[:n] {
+		x.check(mem[d.Addr:][:d.Len])
+	}
+}
+
 // Neither with packets nor without, also when Poll found the first of them or one is too
 // long.
 func TestReceiveIntoDoesNotAllocate(t *testing.T) {

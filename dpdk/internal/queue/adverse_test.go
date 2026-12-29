@@ -241,22 +241,6 @@ func TestDriverThatTakesTooMany(t *testing.T) {
 	})
 }
 
-// What went before the call with the impossible count is known.
-func TestWhatIsKnownAfterAnImpossibleCount(t *testing.T) {
-	r := newRig(t, 64)
-	q := r.tx(t, poolA, 0, 64, 64)
-	q.cfg.Most = 5
-	calls := 0
-	r.pmd.adverse = func(m []uint64) int {
-		if calls++; calls == 3 {
-			return len(m) + 1
-		}
-		return len(m)
-	}
-	n, err := numbered["SendFunc"](r, q, make([]uint64, 16))
-	failed(t, r, q, 0, n, 10, err, "took more packets than the 16")
-}
-
 // The same for a batch that was rearranged in a later call, when all goes through Go. The
 // calls before it were taken whole.
 func TestWhatIsKnownWhenALaterCallRearranges(t *testing.T) {
@@ -915,6 +899,65 @@ func TestReceiveIntoGivesTheDriverWhatIsFree(t *testing.T) {
 		}
 		if q.NumFreeFrames() != 0 || q.cfg.Supply.Len() != 64 {
 			t.Errorf("%d frames are still free, and the driver can have %d", q.NumFreeFrames(), q.cfg.Supply.Len())
+		}
+	})
+}
+
+// bulkPMD takes 64 buffers whenever it looks, as net_memif and net_vhost do, and frees those
+// that no packet needs. With fewer in the supply it receives nothing.
+type bulkPMD struct {
+	*fakePMD
+	q       *Rx
+	waiting int
+}
+
+func (p *bulkPMD) RxBurst(out []uint64) int {
+	var bulk [64]uint64
+	if !p.q.cfg.Supply.PopBulk(bulk[:], len(bulk)) {
+		return 0
+	}
+	n := min(p.waiting, len(out))
+	p.waiting -= n
+	for i, va := range bulk {
+		mbuf.PrepareTx(p.region, int(va-p.regionVA), poolA, uint16(p.l.Headroom), 60)
+		if i >= n {
+			p.free(va)
+		}
+	}
+	copy(out, bulk[:n])
+	return n
+}
+
+// Buffers that the driver gave back unused go to it again, also if the caller only waits
+// after that. A caller of ReceiveInto need not call Fill.
+func TestUnusedBuffersGoBackToTheDriver(t *testing.T) {
+	into := func(q *Rx) int {
+		n, _, _ := q.ReceiveInto(make([]byte, 64*64), rooms(64, 64))
+		return n
+	}
+	wait := func(q *Rx) int { return len(q.ReceiveApart(64)) } // Poll
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for name, then := range map[string]func(*Rx) int{"ReceiveInto": into, "Poll": wait} {
+			for _, first := range []int{0, 1, 5} {
+				r := build(t, 72)
+				q := r.rx(t, poolA, 0, 72, 64)
+				p := &bulkPMD{fakePMD: r.pmd, q: q, waiting: first}
+				q.cfg.PMD = p
+				if n := into(q); n != first {
+					t.Fatalf("%d of %d packets", n, first)
+				}
+				if n := q.cfg.Returned.Len(); first == 0 && n != 0 {
+					t.Errorf("%d buffers wait after a call without a packet", n)
+				}
+				for range 3 {
+					then(q)
+				}
+				p.waiting = 1
+				if n := then(q) + then(q); n != 1 || q.Dead() != nil {
+					t.Errorf("%s after %d packets: %d, %v; the driver can have %d of %d buffers, and %d wait to go back",
+						name, first, n, q.Dead(), q.cfg.Supply.Len(), q.NumOutstanding(), q.cfg.Returned.Len())
+				}
+			}
 		}
 	})
 }

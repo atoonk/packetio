@@ -22,9 +22,15 @@ type shortDriver struct {
 	size    int
 	back    *queue.Ring
 	holding []uint64
+	twice   bool // it takes all, and frees the first two times
 }
 
 func (d *shortDriver) TxBurst(mbufs []uint64) int {
+	if d.twice {
+		d.back.PushOne(mbufs[0])
+		d.back.PushOne(mbufs[0])
+		return len(mbufs)
+	}
 	d.free(len(mbufs) - (d.size - len(d.holding)))
 	n := min(len(mbufs), d.size-len(d.holding))
 	d.holding = append(d.holding, mbufs[:n]...)
@@ -400,6 +406,26 @@ func TestTheReturnedRingHoldsTwiceTheDepth(t *testing.T) {
 				s.pool.Returned.Pop(want, nil)
 			}
 			d.Close()
+		}
+	}
+}
+
+// The callback of SendFunc may send by any ring of the queue, and the queue then looks at what
+// has come back on each, whatever the callback returns.
+func TestWhatTheCallbackSendsOnAnotherRing(t *testing.T) {
+	for _, length := range []int{0, -1, 60} {
+		for _, ring := range []int{0, 1, 2} {
+			q, drivers, _ := testQueue(t, 3, 16, 8, 0)
+			drivers[ring].twice = true
+			q.SendFunc(1, func(int, []byte) int {
+				for range 3 { // each goes to the next ring
+					q.TransmitFrom(make([]byte, 60), []packetio.Desc{{Len: 60}})
+				}
+				return length
+			})
+			if err := q.Err(); !errors.Is(err, packetio.ErrQueueFailed) {
+				t.Errorf("ring %d, the callback returns %d: %v", ring, length, err)
+			}
 		}
 	}
 }

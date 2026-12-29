@@ -67,7 +67,9 @@ this, and a freed packet behind the first refused one. It looks before each call
 driver, also when one batch goes out in several. Use it to test a driver that you do
 not trust yet. If a frame has been sent again before the driver frees it a second time,
 nobody can tell. Once `Transmit` has sent something, a freed frame may also be one of
-another queue of the device, because `Transmit` can send those.
+another queue of the device, because `Transmit` can send those. `SendFunc` and
+`TransmitFrom` can use a freed buffer again at once, and no build then looks whether the
+driver has changed the pool or the next buffer that its mbuf names.
 
 When receiving, only the checked build ends the queue for a packet that says it is in one
 buffer and still names a next one. DPDK does not allow that. The normal build delivers the
@@ -93,7 +95,7 @@ These checks have a price for programs that use neither of the new calls as well
 DPDK's null driver and 64 packets a batch, `SendFunc` needs 222 instructions a packet
 instead of 218, `Alloc`, `Transmit` and `Complete` together 278 instead of 274, and
 receiving 185 instead of 177. With 8 packets a batch it is about 6% more. A `Receive` that
-finds nothing needs 796 instead of 726.
+finds nothing needs 777 instead of 726.
 
 **dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
 use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, `Alloc` and
@@ -127,8 +129,14 @@ The same goes for `net_failsafe` and `net_bonding`, which can have a memif below
 that is to work with every driver. `Receive` passed on the number it was given, and a driver
 may return nothing for one like 9 or 31, for as long as the program asks for it. We found no
 such driver in DPDK 23.11: the vector functions of ixgbe, i40e, ice, iavf, mlx5 and virtio
-round the number down themselves. With the other drivers `Receive(31)` now returns 24 packets
-at most, and the rest with the next call.
+round the number down themselves. With the other drivers `Receive(31)` now asks for 24
+packets, and the rest comes with the next call. Packets that `Poll` or `NumReceived` already
+took are still handed over up to the number you ask for.
+
+**dpdk: a receive call that finds nothing gives the driver its unused buffers again.**
+net_memif and net_vhost take a batch of buffers and free those that no packet needs. They
+came back to the driver only with `Fill`, so `Poll(-1)` could wait for ever on a queue with
+few buffers.
 
 **Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the

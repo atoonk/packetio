@@ -895,7 +895,11 @@ func (t *Tx) broken(why count.Fault, sent, n int, length func(i int) uint32) int
 		}
 		sent = before
 	case count.TooMany:
-		t.fail(fmt.Errorf("the driver says it took more packets than the %d it was offered", n))
+		offered := n - sent // sent is what the calls before took
+		if t.cfg.Most > 0 {
+			offered = min(offered, t.cfg.Most)
+		}
+		t.fail(fmt.Errorf("the driver says it took more packets than the %d it was offered", offered))
 		if sent > n {
 			sent = 0
 		}
@@ -1443,6 +1447,10 @@ func (t *Tx) sendFuncDescs(count int, build func(i int, frame []byte) int) (int,
 	return sent, t.state()
 }
 
+// Look ends the queue if the driver has freed more than it had, as every call that sends does
+// first.
+func (t *Tx) Look() { t.mayOffer() }
+
 // Free returns this queue's frames to the free list without transmitting them. A
 // frame of another queue is refused and counted.
 func (t *Tx) Free(descs []packetio.Desc) {
@@ -1602,7 +1610,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 			if tooMany {
 				q.gaveTooMany()
 			}
-			q.enough(0, nil) // something can have come back all the same
+			q.giveBack()
 			return nil
 		}
 	} else {
@@ -1611,7 +1619,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 			q.gaveTooMany()
 		}
 		if got <= 0 || got > max {
-			q.enough(0, nil)
+			q.giveBack()
 			return nil
 		}
 		left = q.burst[:got]

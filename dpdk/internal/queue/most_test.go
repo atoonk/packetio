@@ -186,3 +186,30 @@ func TestCheckedBuildLooksBetweenTheCalls(t *testing.T) {
 		}
 	}
 }
+
+// What went before the call with the impossible count is known, and the error is about what the
+// driver was offered in that call.
+func TestWhatIsKnownAfterAnImpossibleCount(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for _, c := range []struct{ most, wrong, offered int }{{0, 1, 16}, {5, 1, 5}, {5, 3, 5}, {5, 4, 1}} {
+			for name, send := range numbered {
+				t.Run(fmt.Sprintf("%d a call, call %d/%s", c.most, c.wrong, name), func(t *testing.T) {
+					r := build(t, 64)
+					q := r.tx(t, poolA, 0, 64, 64)
+					if c.most > 0 {
+						offerAtMost(q, c.most)
+					}
+					calls := 0
+					r.pmd.adverse = func(m []uint64) int {
+						if calls++; calls == c.wrong {
+							return len(m) + 1
+						}
+						return len(m)
+					}
+					n, err := send(r, q, make([]uint64, 16))
+					failed(t, r, q, 0, n, c.most*(c.wrong-1), err, fmt.Sprintf("took more packets than the %d it was offered", c.offered))
+				})
+			}
+		}
+	})
+}
