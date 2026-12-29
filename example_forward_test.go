@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -14,29 +15,31 @@ import (
 type fakePair struct {
 	lens  []uint32
 	takes []int
-	fails bool // after the last of takes
-	sent  []uint32
+	fails bool  // after the last of takes
+	inErr error // what ReceiveInto returns with them
+	sent  []int // which of them, in this order
 }
 
 const fakeMost = 1000 // bytes that can be sent in one packet
 
-var errFake = errors.New("failed")
+var errFake, errIn = errors.New("failed"), errors.New("receive queue failed")
 
 type fakeIn struct {
 	packetio.RxQueue
 	*fakePair
 }
 
-func (f fakeIn) ReceiveInto(_ []byte, into []packetio.Desc) (n, tooLong int, err error) {
-	for _, l := range f.lens {
+func (f fakeIn) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err error) {
+	for i, l := range f.lens {
 		if l > into[n].Len {
 			tooLong++
 			continue
 		}
 		into[n].Len = l
+		mem[into[n].Addr] = byte(i)
 		n++
 	}
-	return n, tooLong, nil
+	return n, tooLong, f.inErr
 }
 
 type fakeOut struct {
@@ -44,7 +47,7 @@ type fakeOut struct {
 	*fakePair
 }
 
-func (f fakeOut) TransmitFrom(_ []byte, from []packetio.Desc) (int, error) {
+func (f fakeOut) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 	if len(f.takes) == 0 {
 		if f.fails {
 			return 0, errFake
@@ -60,33 +63,36 @@ func (f fakeOut) TransmitFrom(_ []byte, from []packetio.Desc) (int, error) {
 		if d.Len > fakeMost {
 			return i, packetio.ErrBadLength
 		}
-		f.sent = append(f.sent, d.Len)
+		f.sent = append(f.sent, int(mem[d.Addr]))
 	}
 	return len(from), nil
 }
 
-// Every packet is sent or counted as dropped, in order, whatever goes wrong.
+// Every packet is sent once or counted as dropped, in order, whatever goes wrong.
 func TestExampleForwardsOrCounts(t *testing.T) {
 	for _, c := range []struct {
-		name    string
-		lens    []uint32
-		takes   []int
-		fails   bool
-		dropped int
-		err     error
+		name  string
+		lens  []uint32
+		takes []int
+		fails bool
+		inErr error
+		sent  []int
+		err   error
 	}{
-		{"all go", []uint32{60, 61, 62}, []int{9}, false, 0, nil},
-		{"nothing comes", nil, nil, false, 0, nil},
-		{"longer than an entry", []uint32{60, 3000, 61}, []int{9}, false, 1, nil},
-		{"longer than t can send", []uint32{60, 1500, 61, 1500}, []int{9, 9, 9}, false, 2, nil},
-		{"in parts", []uint32{60, 61, 62, 63}, []int{1, 2, 9}, false, 0, nil},
-		{"no room for the last", []uint32{60, 61, 62, 63}, []int{1, 1, 1}, false, 1, nil},
-		{"the queue fails", []uint32{60, 3000, 61, 62, 63}, []int{2}, true, 3, errFake},
+		{"all go", []uint32{60, 61, 62}, []int{9}, false, nil, []int{0, 1, 2}, nil},
+		{"nothing comes", nil, nil, false, nil, nil, nil},
+		{"longer than an entry", []uint32{60, 3000, 61}, []int{9}, false, nil, []int{0, 2}, nil},
+		{"longer than t can send", []uint32{60, 1500, 61, 1500}, []int{9, 9, 9}, false, nil, []int{0, 2}, nil},
+		{"in parts", []uint32{60, 61, 62, 63}, []int{1, 2, 9}, false, nil, []int{0, 1, 2, 3}, nil},
+		{"no room for the last", []uint32{60, 61, 62, 63}, []int{1, 1, 1}, false, nil, []int{0, 1, 2}, nil},
+		{"the queue fails", []uint32{60, 3000, 61, 62, 63}, []int{2}, true, nil, []int{0, 2}, errFake},
+		{"the receive queue fails", []uint32{60, 3000, 61, 62}, []int{1, 9}, false, errIn, []int{0, 2, 3}, errIn},
+		{"both fail", []uint32{60, 61, 62}, []int{1}, true, errIn, []int{0}, errFake},
 	} {
-		f := &fakePair{lens: c.lens, takes: c.takes, fails: c.fails}
+		f := &fakePair{lens: c.lens, takes: c.takes, fails: c.fails, inErr: c.inErr}
 		dropped, err := copyForward(fakeIn{fakePair: f}, fakeOut{fakePair: f}, make([]byte, 32*2048), make([]packetio.Desc, 32))
-		if dropped != c.dropped || err != c.err || len(f.sent)+dropped != len(c.lens) {
-			t.Errorf("%s: %d dropped, %v, sent %v; want %d and %v", c.name, dropped, err, f.sent, c.dropped, c.err)
+		if err != c.err || !slices.Equal(f.sent, c.sent) || len(f.sent)+dropped != len(c.lens) {
+			t.Errorf("%s: %d dropped of %d, %v, sent %v; want %v and %v", c.name, dropped, len(c.lens), err, f.sent, c.sent, c.err)
 		}
 	}
 }
