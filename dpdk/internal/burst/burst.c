@@ -176,10 +176,10 @@ void pio_tx_send(struct pio_tx *t, const struct pio_desc *descs, uint32_t n,
 		sent = pio_tx_offer(t, mbufs, i, out);
 	t->sent = sent;
 	if (sent < i && likely(!t->fault)) {
-		if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
-			t->fault = PIO_TX_FREED;
-		else if (unlikely(pio_tx_excess(t, out, sent)))
+		if (unlikely(pio_tx_excess(t, out, sent)))
 			t->fault = PIO_TX_EXCESS;
+		else if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
+			t->fault = PIO_TX_FREED;
 		for (k = sent; k < i; k++)
 			if (unlikely(mbufs[k] != mbuf0 + pio_frame_of(descs[k].addr, stride, inv)))
 				t->fault = PIO_TX_MIXED;
@@ -238,10 +238,10 @@ uint32_t pio_tx_frames(struct pio_tx *t, const uint64_t *frames, const uint32_t 
 	sent = pio_tx_offer(t, mbufs, n, pio_out(c));
 	if (sent < n) {
 		if (likely(!t->fault)) {
-			if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
-				t->fault = PIO_TX_FREED;
-			else if (unlikely(pio_tx_excess(t, pio_out(c), sent)))
+			if (unlikely(pio_tx_excess(t, pio_out(c), sent)))
 				t->fault = PIO_TX_EXCESS;
+			else if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
+				t->fault = PIO_TX_FREED;
 			for (i = sent; i < n; i++)
 				if (unlikely(mbufs[i] != mbuf0 + frames[i]))
 					t->fault = PIO_TX_MIXED;
@@ -541,10 +541,10 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 	if (sent < i) {
 		if (likely(!t->fault)) {
 			excess = pio_tx_excess(t, pio_out(c) - reuse, sent);
-			if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
-				t->fault = PIO_TX_FREED;
-			else if (unlikely(excess))
+			if (unlikely(excess))
 				t->fault = PIO_TX_EXCESS;
+			else if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
+				t->fault = PIO_TX_FREED;
 			/* What was taken from the ring is still there, unless the driver has
 			 * freed too many: from start on it has had room for all that is out,
 			 * and for the packets that this burst took. */

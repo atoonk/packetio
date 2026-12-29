@@ -313,6 +313,51 @@ func TestWhatTheCallbackSendsHidesNothing(t *testing.T) {
 	})
 }
 
+// freesAll is a driver that takes everything and frees it at once.
+func freesAll(r *rig) func(m []uint64) int {
+	return func(m []uint64) int {
+		for _, va := range m {
+			r.pmd.free(va)
+		}
+		return len(m)
+	}
+}
+
+// A driver that has freed too much may have put the batch in another order as well. After that
+// not everybody can look, so nothing of that call is known to be sent.
+func TestWhatIsKnownWhenTooMuchWasFreed(t *testing.T) {
+	for _, reuse := range []bool{false, true} {
+		for _, swap := range []bool{false, true} {
+			eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
+				before := 0
+				if reuse {
+					r.pmd.adverse = freesAll(r)
+					before, _ = send(r, q, make([]uint64, 16))
+				}
+				r.pmd.adverse = func(m []uint64) int {
+					if swap {
+						m[0], m[1] = m[1], m[0]
+					}
+					for range 2 + len(m) {
+						r.pmd.free(m[0])
+					}
+					return 1
+				}
+				n, err := send(r, q, make([]uint64, 16))
+				want := 0
+				if strings.HasSuffix(t.Name(), "/Transmit") {
+					want = 16 // none of them is the caller's any more
+				}
+				if n != want || !errors.Is(err, packetio.ErrQueueFailed) ||
+					q.Stats.Packets.Load() != uint64(before) || q.Stats.Bytes.Load() != uint64(60*before) {
+					t.Errorf("used before: %v, swapped: %v: sent %d, %v, counted %d packets and %d bytes, want %d", reuse, swap, n, err,
+						q.Stats.Packets.Load(), q.Stats.Bytes.Load(), before)
+				}
+			})
+		}
+	}
+}
+
 // A full ring is counted, whichever way the batch would have gone.
 func TestTheCallbackFillsTheRing(t *testing.T) {
 	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {

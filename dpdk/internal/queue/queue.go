@@ -848,12 +848,12 @@ func (t *Tx) fault(descs []packetio.Desc, sent, built int) count.Fault {
 			return count.Mixed
 		}
 	}
+	if t.excess(sent) {
+		return count.Excess
+	}
 	a, b := t.cfg.Returned.front(t.cfg.Returned.Len())
 	if slices.Contains(a, t.mbufs[sent]) || slices.Contains(b, t.mbufs[sent]) {
 		return count.Freed
-	}
-	if t.excess(sent) {
-		return count.Excess
 	}
 	return 0
 }
@@ -873,23 +873,25 @@ func (t *Tx) excess(sent int) bool {
 // To add a fault, name it in count.Fault and as PIO_TX_ in burst.h, have burst.go compare
 // the two, look for it in burst.c and in fault above, and say here what it is.
 //
-// It returns how many packets are known to be sent. Of those in a call that rearranged them
-// that is none: which ones the driver took is not certain. It took all of the calls before.
+// It returns how many packets are known to be sent. Of those in a call that rearranged them,
+// or after which too much was freed, that is none: which ones the driver took is not certain,
+// and after the second fault not everybody can look. It took all of the calls before.
 func (t *Tx) broken(why count.Fault, sent, n int, length func(i int) uint32) int {
+	before := 0
+	if t.cfg.Most > 0 {
+		before = sent - sent%t.cfg.Most
+	}
 	switch why {
 	case count.Mixed:
 		t.fail(fmt.Errorf("the driver took packets out of the middle of a batch of %d", n))
-		if t.cfg.Most > 0 {
-			sent -= sent % t.cfg.Most
-		} else {
-			sent = 0
-		}
+		sent = before
 	case count.Freed:
 		t.fail(fmt.Errorf("the driver freed a packet of a batch of %d that it says it did not take", n))
 	case count.Excess:
 		if !t.failed() { // an overflow of the returned ring says more
 			t.fail(errFreedMore)
 		}
+		sent = before
 	case count.TooMany:
 		t.fail(fmt.Errorf("the driver says it took more packets than the %d it was offered", n))
 		if sent > n {

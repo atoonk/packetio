@@ -49,7 +49,8 @@ always hands over the sender's buffers. Use `net_memif`, or `net_vhost` with
 **dpdk: a queue fails when it sees its driver break the rules**, instead of using a frame
 that the driver may still have. It looks for these:
 
-- packets taken out of the middle of a batch
+- packets taken out of the middle of a batch. The driver has then moved the ones it refused,
+  and that is what the queue sees
 - the first packet that the driver refused, but has freed
 - more buffers freed or received than the driver can have. When sending this is compared
   before each batch, after the callback of `SendFunc` has run, and when receiving once at
@@ -76,9 +77,11 @@ buffer each time, until it stops receiving. No frame gets two owners. You would 
 program has given all its frames back.
 
 `SendFunc` and `TransmitFrom` then return the error and how many packets are known to be
-sent. If the driver had the batch by then, `Transmit` and `TransmitOffload` return all they
-were offered, because none of the frames may be used again. If not, they return zero and the
-frames are still the caller's. The statistics count only the packets known to be sent, and the
+sent. If the driver took packets out of the middle of a batch, freed too many or gave a wrong
+count, nothing is known of the last call to it, and none of those packets are counted, unless
+it said that it took them all. If the driver had the batch by then, `Transmit` and
+`TransmitOffload` return all they were offered, because none of the frames may be used again.
+If not, they return zero and the frames are still the caller's. The statistics count only the packets known to be sent, and the
 failure in `Errors`. If several hardware rings behind one queue fail, `Err` stays with the
 error of the first. `NumCompleted` can also be the call that finds the fault and ends the
 queue. Like the rest of a queue it is for the goroutine that uses the queue, and not for one

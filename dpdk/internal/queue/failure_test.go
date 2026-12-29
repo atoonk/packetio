@@ -374,8 +374,12 @@ func TestMoreFreedThanWasTaken(t *testing.T) {
 							return took
 						}
 						n, err := q.TransmitFrom(make([]byte, 60), some(batch))
-						if n != took || (err != nil) != (more > 0) {
-							t.Fatalf("%d, %v; want %d", n, err, took)
+						want := took
+						if more > 0 {
+							want = 0 // which ones it took is not certain
+						}
+						if n != want || (err != nil) != (more > 0) {
+							t.Fatalf("%d, %v; want %d", n, err, want)
 						}
 						if err != nil {
 							census(t, r, q, nil, nil)
@@ -836,7 +840,7 @@ func TestOverflowDuringABurst(t *testing.T) {
 		took := 0
 		r.pmd.adverse = func(m []uint64) int { lose(q.cfg.Returned); took = len(m) - 1; return took }
 		n, err := send(r, q, make([]uint64, 16))
-		failed(t, r, q, 0, n, 15, err, "")
+		failed(t, r, q, 0, n, 0, err, "")
 		if q.NumCompleted() != 0 || q.NumFreeSlots() != 0 || q.NumInFlight() != 16 { // the refused one, too
 			t.Errorf("the queue goes on, with %d in flight", q.NumInFlight())
 		}
@@ -1213,7 +1217,7 @@ func TestOverflowDuringABurstThatIsPartlyRefused(t *testing.T) {
 				lose(q.cfg.Returned)
 				return len(m) - 2
 			}
-			if n, err := q.SendFunc(8, func(int, []byte) int { return 60 }); n != 6 || !errors.Is(err, errOverflow) {
+			if n, err := q.SendFunc(8, func(int, []byte) int { return 60 }); n != 0 || !errors.Is(err, errOverflow) {
 				t.Errorf("wrong number %v: %d, %v", more, n, err)
 			}
 		}
