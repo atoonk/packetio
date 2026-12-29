@@ -511,11 +511,11 @@ func TestJoinedQueuesHaveOneError(t *testing.T) {
 	}
 }
 
-// A driver may receive in groups of eight, so it is asked for no fewer, and the rest
-// waits for the next call.
+// A driver may want to be asked for a multiple of eight, so it is, and the rest waits for the
+// next call.
 func TestReceiveIntoAsksForAGroup(t *testing.T) {
 	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
-		for entries, want := range map[int]int{8: 8, 31: 31, 32: 32, 33: 32, 39: 32, 40: 40, 64: 64, 71: 64, 72: 72} {
+		for entries, want := range map[int]int{8: 8, 9: 8, 15: 8, 16: 16, 31: 24, 32: 32, 33: 32, 39: 32, 40: 40, 64: 64, 71: 64, 72: 72} {
 			r := build(t, 128)
 			q := r.rx(t, poolA, 0, 128, 128)
 			receivedInC = 0
@@ -528,6 +528,9 @@ func TestReceiveIntoAsksForAGroup(t *testing.T) {
 			}
 			if n, _, err := q.ReceiveInto(mem, into); n != want || err != nil {
 				t.Errorf("%d entries: %d packets, %v; want %d", entries, n, err, want)
+			}
+			if n := len(q.Receive(entries)); n != min(want, 100-want) {
+				t.Errorf("Receive(%d) after that: %d packets; want %d", entries, n, min(want, 100-want))
 			}
 			if inC := strings.HasSuffix(t.Name(), "/C"); inC != (receivedInC > 0) {
 				t.Errorf("%d calls into C", receivedInC)

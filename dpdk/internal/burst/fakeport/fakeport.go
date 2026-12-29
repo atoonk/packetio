@@ -92,8 +92,8 @@ func Left() int { return int(C.pio_fake_left()) }
 // BurstMax is the most a receive burst returns, however many are asked for.
 func BurstMax(n int) { C.pio_fake_burst_max(C.uint32_t(n)) }
 
-// Group makes receive bursts give packets in groups of n only, as vector drivers do:
-// nothing to whoever asks for less than a group.
+// Group makes receive bursts give packets in groups of n only, as vector drivers do. With
+// n above 1 they also give nothing to whoever asks for a number that 8 does not divide.
 func Group(n int) { C.pio_fake_group(C.uint32_t(n)) }
 
 // Give is what the next receive bursts return, in this order. What bursts have

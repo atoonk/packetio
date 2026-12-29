@@ -45,6 +45,8 @@ static uint16_t fake_rx(void *q, struct rte_mbuf **pkts, uint16_t n)
 		return pioFakeRxDriver((uint64_t *)pkts, n);
 	if (lie && next_given == n_given)
 		return n + 1;
+	if (group > 1 && n % 8 != 0)
+		return 0; /* as rte_ethdev.h allows a driver */
 	if (n > burst_max)
 		n = burst_max;
 	if (n > n_given - next_given)

@@ -366,6 +366,9 @@ func (f *fakePMD) post() bool {
 }
 
 func (f *fakePMD) RxBurst(out []uint64) int {
+	if len(out) > 8 && len(out)%8 != 0 { // tests of a few packets ask for a few
+		panic(fmt.Sprintf("asked for %d packets, and some drivers want a multiple of 8", len(out)))
+	}
 	if f.tooMany && len(f.pending) == 0 {
 		return len(out) + 1
 	}

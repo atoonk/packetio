@@ -280,7 +280,7 @@ func initBase(b *base, cfg Config) error {
 	b.bufStart = uint64(l.ObjHeader + l.MbufSize)
 	b.bufLen = uint64(l.BufferLen())
 	b.mbufVA = cfg.RegionVA + uint64(l.ObjHeader)
-	n := cfg.Depth
+	n := max(cfg.Depth, SmallestBurst)
 	b.addrs = make([]uint64, 0, 2*n) // see roomForOwn
 	b.descs = make([]packetio.Desc, 0, n)
 	b.mbufs = make([]uint64, n)
@@ -1589,9 +1589,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 	if q.closed.Load() || max <= 0 || q.failed() {
 		return nil
 	}
-	if max > len(q.burst) {
-		max = len(q.burst)
-	}
+	max = wholeGroups(min(max, len(q.burst)))
 	// What is left for the loop below: every mbuf, or with a Receiver those that
 	// C would not describe. C has moved them to the front of q.burst.
 	var left []uint64

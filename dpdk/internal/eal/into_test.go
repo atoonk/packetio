@@ -403,11 +403,11 @@ func (x *intoRig) receive(into []packetio.Desc, burst int) (n, tooLong int, err 
 	// How far the call may go.
 	look := 0
 	most := min(len(into), intoDepth)
+	if most >= 8 { // the driver is asked for a multiple of eight
+		most -= most % 8
+	}
 	for look < most {
 		want := min(32, most-look)
-		if look > 0 && want < 8 { // no driver is asked for fewer
-			break
-		}
 		k := min(want, burst, len(x.wait)-look)
 		if look += k; k < want {
 			break
@@ -878,7 +878,7 @@ func TestNothingIsUsedOfAnImpossibleBatch(t *testing.T) {
 			for len(given) > 0 {
 				k := min(len(given), 32)
 				fakeport.Give(given[:k])
-				if got := x.q.Receive(k); len(got) != k {
+				if got := x.q.Receive(32); len(got) != k {
 					t.Fatalf("received %d of %d: %v", len(got), k, x.q.Dead())
 				}
 				given = given[k:]

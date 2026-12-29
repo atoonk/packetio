@@ -185,8 +185,8 @@ func TestCloseWithAFrameTooMany(t *testing.T) {
 	}
 }
 
-// groupDriver receives in groups of eight, as a vector driver does: of what it is
-// asked for it leaves out what is less than a group.
+// groupDriver receives in groups of eight, and gives nothing to whoever asks for a number
+// that is not a multiple of that. rte_ethdev.h allows it.
 type groupDriver struct {
 	shortDriver
 	supply  *queue.Ring
@@ -196,8 +196,8 @@ type groupDriver struct {
 }
 
 func (g *groupDriver) RxBurst(out []uint64) int {
-	n := min(len(out)&^7, g.waiting)
-	if n == 0 || !g.supply.PopBulk(out, n) {
+	n := min(len(out), g.waiting)
+	if len(out)%8 != 0 || n == 0 || !g.supply.PopBulk(out, n) {
 		return 0
 	}
 	g.waiting -= n
@@ -214,6 +214,12 @@ func (g *groupDriver) RxBurst(out []uint64) int {
 // A program that has room for one packet, or for three, gets that many, each of
 // them once and in order, whatever the driver wants to be asked for.
 func TestReceiveAFew(t *testing.T) {
+	for _, depth := range []int{4, 32} { // 4 is less than a driver is asked for
+		t.Run(fmt.Sprintf("depth %d", depth), func(t *testing.T) { receiveAFew(t, depth) })
+	}
+}
+
+func receiveAFew(t *testing.T, depth int) {
 	tq, _, _ := testQueue(t, 1, 64, 8, 0)
 	d := tq.dev
 	supply, err := queue.NewRing(64)
@@ -226,7 +232,7 @@ func TestReceiveAFew(t *testing.T) {
 	}
 	drv := &groupDriver{d: d, supply: supply}
 	rx, err := queue.NewRx(queue.Config{Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout, PoolVA: 1,
-		Frames: 64, Depth: 32, Supply: supply, Returned: back, PMD: drv})
+		Frames: 64, Depth: depth, Supply: supply, Returned: back, PMD: drv})
 	if err != nil {
 		t.Fatal(err)
 	}

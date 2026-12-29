@@ -93,7 +93,7 @@ These checks have a price for programs that use neither of the new calls as well
 DPDK's null driver and 64 packets a batch, `SendFunc` needs 222 instructions a packet
 instead of 218, `Alloc`, `Transmit` and `Complete` together 278 instead of 274, and
 receiving 185 instead of 177. With 8 packets a batch it is about 6% more. A `Receive` that
-finds nothing needs 792 instead of 726.
+finds nothing needs 796 instead of 726.
 
 **dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
 use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, `Alloc` and
@@ -122,6 +122,13 @@ queue of such a card can now keep up to 62 finished frames until it sends again.
 returned in some versions of DPDK, among them 23.11.0. Larger batches go in several calls.
 The same goes for `net_failsafe` and `net_bonding`, which can have a memif below them.
 `Batches` in the statistics counts each driver call that took at least one packet.
+
+**dpdk: a driver is asked for a multiple of eight packets.** DPDK requires that of a program
+that is to work with every driver. `Receive` passed on the number it was given, and a driver
+may return nothing for one like 9 or 31, for as long as the program asks for it. We found no
+such driver in DPDK 23.11: the vector functions of ixgbe, i40e, ice, iavf, mlx5 and virtio
+round the number down themselves. With the other drivers `Receive(31)` now returns 24 packets
+at most, and the rest with the next call.
 
 **Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the

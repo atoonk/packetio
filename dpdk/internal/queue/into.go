@@ -32,11 +32,12 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 		}
 		return 0, 0, q.Dead()
 	}
+	burst := q.burst[:wholeGroups(min(len(into), len(q.burst)))]
 	var r count.Into
 	if q.cfg.Into != nil {
-		r = q.cfg.Into.CopyBurst(mem, into, q.burst, q.NumOutstanding())
+		r = q.cfg.Into.CopyBurst(mem, into, burst, q.NumOutstanding())
 	} else {
-		r = q.takeBurst(mem, into)
+		r = q.takeBurst(mem, into, burst)
 	}
 	switch {
 	case r.Bad:
@@ -72,17 +73,13 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 
 // takeBurst is what an IntoReceiver does, for a driver without one. It checks the entries
 // and takes packets from the driver, but copies none: they are left to copyRest.
-func (q *Rx) takeBurst(mem []byte, into []packetio.Desc) (r count.Into) {
+func (q *Rx) takeBurst(mem []byte, into []packetio.Desc, burst []uint64) (r count.Into) {
 	if batch.CheckInto(mem, into) != nil {
 		return count.Into{Bad: true}
 	}
-	most := min(len(into), len(q.burst))
-	for r.Got < most {
-		want := min(most-r.Got, driverBurst)
-		if r.Got > 0 && want < SmallestBurst {
-			break // the packets wait for the next call
-		}
-		k := q.cfg.PMD.RxBurst(q.burst[r.Got : r.Got+want])
+	for r.Got < len(burst) {
+		want := min(len(burst)-r.Got, driverBurst)
+		k := q.cfg.PMD.RxBurst(burst[r.Got : r.Got+want])
 		if k < 0 || k > want {
 			return count.Into{TooMany: true}
 		}
@@ -96,10 +93,19 @@ func (q *Rx) takeBurst(mem []byte, into []packetio.Desc) (r count.Into) {
 // driverBurst is PIO_DRIVER_BURST.
 const driverBurst = 32
 
-// SmallestBurst is the least a driver is asked for, and PIO_SMALLEST_BURST. The vector ones
-// receive in groups of 4 or 8, and give nothing to a caller who wants less than a group,
-// however many packets wait.
+// SmallestBurst is the least a driver is asked for. The vector ones receive in groups of 4 or
+// 8, and give nothing to a caller who wants less than a group, however many packets wait.
 const SmallestBurst = 8
+
+// wholeGroups is n without what 8 does not divide, because rte_ethdev.h says that not every
+// driver works otherwise. The packets that are left out wait for the next call. A caller who
+// wants fewer than SmallestBurst asks for that and keeps the rest.
+func wholeGroups(n int) int {
+	if n > SmallestBurst {
+		n &^= SmallestBurst - 1
+	}
+	return n
+}
 
 // copyRest deals with the packets that C did not, in order, and gives all the buffers of the
 // burst back to the driver: C has not given back any, because it does not know how many there

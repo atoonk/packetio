@@ -358,9 +358,6 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
  * more than this. */
 #define PIO_DRIVER_BURST 32
 
-/* The least. Some of them receive in groups of 4 or 8 and give nothing for less. */
-#define PIO_SMALLEST_BURST 8
-
 /* Reads and writes exactly len bytes. Between 32 and 128 the moves overlap in the
  * middle, which is cheaper than finding out how many are needed. */
 static inline void pio_copy(uint8_t *to, const uint8_t *from, uint32_t len)
@@ -594,8 +591,6 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 		uint32_t want = RTE_MIN(max - got, (uint32_t)PIO_DRIVER_BURST);
 		uint32_t k;
 
-		if (unlikely(got > 0 && want < PIO_SMALLEST_BURST))
-			break; /* the packets wait for the next call */
 		k = rte_eth_rx_burst(r->port, r->queue, (struct rte_mbuf **)mbufs + got, want);
 		if (unlikely(k > want)) {
 			r->too_many = 1;
