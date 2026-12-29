@@ -1153,3 +1153,32 @@ func TestFreeFramesGoneDuringFill(t *testing.T) {
 		}
 	}
 }
+
+// The returned ring can overflow only with more in it than was sent. Its mark is the better
+// explanation.
+func TestTransmitNamesAnOverflowFirst(t *testing.T) {
+	r := newRig(t, 64)
+	q := r.tx(t, poolA, 0, 64, 32)
+	descs := lens(q.Alloc(1))
+	q.cfg.Returned.PushOne(q.mbufVA)
+	lose(q.cfg.Returned)
+	if n := q.Transmit(descs); n != 0 || !errors.Is(q.Dead(), errOverflow) {
+		t.Errorf("%d, and the queue says %v", n, q.Dead())
+	}
+}
+
+// Complete asks the driver for finished frames, but not for those of a failed queue.
+func TestAFailedQueueLeavesTheDriverAlone(t *testing.T) {
+	r := newRig(t, 64)
+	q := r.tx(t, poolA, 0, 64, 32)
+	r.pmd.adverse = func(m []uint64) int { return len(m) } // and frees nothing
+	if n := q.Transmit(lens(q.Alloc(4))); n != 4 {
+		t.Fatal(n)
+	}
+	q.Complete(4)
+	asked := q.Stats.Pokes.Load()
+	q.fail(errFreedMore)
+	if n := q.Complete(4); n != 0 || asked == 0 || q.Stats.Pokes.Load() != asked {
+		t.Errorf("%d frames, and the driver was asked %d times before and %d in all", n, asked, q.Stats.Pokes.Load())
+	}
+}
