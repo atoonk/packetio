@@ -495,7 +495,8 @@ type Tx struct {
 	held  fifo.Queue[uint64]
 	heldN atomic.Int64
 
-	lent []bool // in the checked build: which of the region's frames the driver has
+	lent    []bool   // in the checked build: which of the region's frames the driver has
+	batchOf []uint64 // and scratch for offered
 
 	Stats TxStats
 }
@@ -755,7 +756,7 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 		if valid < n {
 			refused = t.badDesc(valid, descs[valid])
 		}
-		return t.recordBurst(valid, sent, bytes, refused)
+		return t.recordBurst(descs, valid, sent, bytes, refused)
 	}
 
 	built, bytes := 0, uint64(0)
@@ -807,7 +808,7 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 	for i := sent; i < built; i++ {
 		bytes -= uint64(descs[i].Len)
 	}
-	return t.recordBurst(built, sent, bytes, refused)
+	return t.recordBurst(descs, built, sent, bytes, refused)
 }
 
 // offer has the driver take the first of mbufs, in several calls if it cannot be offered all
@@ -926,14 +927,14 @@ func (t *Tx) badDesc(i int, d packetio.Desc) error {
 		"not inside one frame's packet area", packetio.ErrBadLength, i, d.Len, d.Addr)
 }
 
-// recordBurst counts a burst that offered the driver built packets, of which it took
-// sent, and is what transmit returns.
-func (t *Tx) recordBurst(built, sent int, bytes uint64, refused error) (_, gone int, err error) {
+// recordBurst counts a burst that offered the driver the first built packets of descs, of
+// which it took sent, and is what transmit returns.
+func (t *Tx) recordBurst(descs []packetio.Desc, built, sent int, bytes uint64, refused error) (_, gone int, err error) {
 	if built == 0 {
 		return 0, 0, refused
 	}
 	if sent > 0 {
-		t.lend(t.mbufs[:sent])
+		t.lendDescs(descs, sent)
 		t.Stats.InFlight.Add(int64(sent))
 		t.Stats.Packets.Add(uint64(sent))
 		t.Stats.Bytes.Add(bytes)
@@ -1330,7 +1331,7 @@ func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, erro
 				gone = offer
 				sent = t.broken(fault, sent, offer, func(i int) uint32 { return work.lens[i] })
 			} else {
-				t.lend(work.mbufs[:sent])
+				t.lend(frames, sent)
 				gone = t.gone(sent, offer)
 			}
 			t.took(sent, offer)

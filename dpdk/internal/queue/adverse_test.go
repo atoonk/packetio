@@ -313,6 +313,33 @@ func TestWhatTheCallbackSendsHidesNothing(t *testing.T) {
 	})
 }
 
+// The driver changes the batch it was given, so that the packet it took looks like one that it
+// refused and freed. The checked build knows what it was offered.
+func TestCheckedBuildKnowsWhatWasOffered(t *testing.T) {
+	if !pool.Checked() {
+		t.Skip("only the checked build knows which frames the driver has")
+	}
+	for _, reuse := range []bool{false, true} {
+		eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
+			if reuse {
+				r.pmd.adverse = freesAll(r)
+				send(r, q, make([]uint64, 3))
+			}
+			r.pmd.adverse = func(m []uint64) int {
+				m[0] = m[2]
+				r.pmd.free(m[2])
+				return 1
+			}
+			if _, err := send(r, q, make([]uint64, 3)); !errors.Is(err, packetio.ErrQueueFailed) {
+				t.Errorf("used before: %v: %v", reuse, err)
+			}
+			if ds := q.Alloc(256); len(ds) != 0 {
+				t.Errorf("a failed queue gave %d frames", len(ds))
+			}
+		})
+	}
+}
+
 // freesAll is a driver that takes everything and frees it at once.
 func freesAll(r *rig) func(m []uint64) int {
 	return func(m []uint64) int {

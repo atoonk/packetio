@@ -83,6 +83,7 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) (int, error) {
 	if reuse < n {
 		frames = t.pool.PopOwn(n-reuse, frames)
 	}
+	offered := t.offered(reuse, frames)
 	t.setFrontLent(reuse, false) // C takes them, and the driver may write others there
 	valid, sent, fault, ok := t.cfg.Copier.CopyFrames(mem, from, reuse, frames, work.mbufs, &t.Stats.Tx)
 	if !ok {
@@ -100,7 +101,7 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) (int, error) {
 		gone = valid
 		sent = t.broken(fault, sent, valid, func(i int) uint32 { return from[i].Len })
 	} else {
-		t.lend(work.mbufs[:sent])
+		t.lend(offered, sent)
 		gone = t.gone(sent, valid)
 	}
 	if valid > 0 {

@@ -3,6 +3,7 @@ package queue
 import (
 	"errors"
 
+	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/internal/pool"
 )
 
@@ -22,8 +23,46 @@ func (t *Tx) lentFrame(va uint64) (int, bool) {
 	return off / t.l.Stride, true
 }
 
-// lend notes what the driver took.
-func (t *Tx) lend(mbufs []uint64) { t.setLent(mbufs, true) }
+// lend notes that the driver took the first n of these frames. They are named by where they
+// start, from before the driver had the batch: it may write to the array of mbufs.
+func (t *Tx) lend(frames []uint64, n int) {
+	if pool.Checked() {
+		for _, frame := range frames[:n] {
+			t.lent[frame/uint64(t.l.Stride)] = true
+		}
+	}
+}
+
+// lendDescs is lend for the frames that descriptors are in.
+func (t *Tx) lendDescs(descs []packetio.Desc, n int) {
+	if pool.Checked() {
+		for _, d := range descs[:n] {
+			t.lent[t.frameOf(d.Addr)/uint64(t.l.Stride)] = true
+		}
+	}
+}
+
+// offered is, for lend, the frames of a batch that begins with the first reuse mbufs in the
+// returned ring. The normal build does not need them.
+func (t *Tx) offered(reuse int, frames []uint64) []uint64 {
+	if !pool.Checked() {
+		return nil
+	}
+	return t.frontFrames(reuse, frames)
+}
+
+func (t *Tx) frontFrames(n int, frames []uint64) []uint64 {
+	all := t.batchOf[:0]
+	a, b := t.cfg.Returned.front(n)
+	for _, vas := range [][]uint64{a, b} {
+		for _, va := range vas {
+			i, _ := t.lentFrame(va) // if it is no frame, C sends nothing
+			all = append(all, uint64(i*t.l.Stride))
+		}
+	}
+	t.batchOf = append(all, frames...)
+	return t.batchOf
+}
 
 // setLent notes that the driver has mbufs, or not any more.
 func (t *Tx) setLent(mbufs []uint64, lent bool) {
@@ -76,8 +115,8 @@ func (t *Tx) areLent(n int) bool {
 		t.fail(errFreedNotOut)
 		return false
 	}
-	t.lend(a)
-	t.lend(b)
+	t.setLent(a, true)
+	t.setLent(b, true)
 	return true
 }
 
