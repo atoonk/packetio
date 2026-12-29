@@ -744,7 +744,7 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 		n = len(t.mbufs)
 	}
 
-	if offs == nil && !t.cfg.Checksums && t.cfg.Sender != nil {
+	if offs == nil && !t.cfg.Checksums && t.cfg.Sender != nil && !t.inGo(n) {
 		// A copy, because what goes into C has to be on the heap: without it
 		// every caller with a batch on its stack would allocate.
 		copy(t.batch, descs[:n])
@@ -798,7 +798,7 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 		return 0, 0, refused
 	}
 
-	sent, fault := t.offer(t.mbufs[:built])
+	sent, fault := t.offer(descs, t.mbufs[:built])
 	if fault == 0 {
 		fault = t.fault(descs, sent, built)
 	}
@@ -811,10 +811,11 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 	return t.recordBurst(descs, built, sent, bytes, refused)
 }
 
-// offer has the driver take the first of mbufs, in several calls if it cannot be offered all
-// in one, and returns how many it took. Between two calls it looks at the returned ring for the
-// same reason as mayOffer. pio_tx_offer in burst.c is the same.
-func (t *Tx) offer(mbufs []uint64) (sent int, fault count.Fault) {
+// offer has the driver take the first of mbufs, which are those of descs, in several calls if
+// it cannot be offered all in one, and returns how many it took. Between two calls it looks at
+// the returned ring for the same reason as mayOffer. pio_tx_offer in burst.c is the same, only
+// that it cannot look at which frames have come back: see inGo.
+func (t *Tx) offer(descs []packetio.Desc, mbufs []uint64) (sent int, fault count.Fault) {
 	most := t.cfg.Most
 	if most <= 0 {
 		most = len(mbufs)
@@ -829,7 +830,7 @@ func (t *Tx) offer(mbufs []uint64) (sent int, fault count.Fault) {
 		if n < want || sent == len(mbufs) {
 			return sent, 0
 		}
-		if t.excess(sent) {
+		if t.excess(sent) || !t.lentSoFar(descs, sent) {
 			return sent, count.Excess
 		}
 	}
@@ -1313,7 +1314,7 @@ func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, erro
 	if t.closed.Load() {
 		return 0, packetio.ErrClosed
 	}
-	if t.cfg.Framer == nil || t.cfg.Checksums {
+	if t.cfg.Framer == nil || t.cfg.Checksums || t.inGo(count) {
 		return t.sendFuncDescs(count, build)
 	}
 	// Counted before build runs, which may ask how much room there is.

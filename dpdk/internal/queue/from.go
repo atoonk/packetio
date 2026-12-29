@@ -20,7 +20,7 @@ func (t *Tx) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 	}
 	var n int // what is known to be sent, also if the queue fails in this call
 	var wrong error
-	if t.cfg.Copier == nil || t.cfg.Checksums {
+	if t.cfg.Copier == nil || t.cfg.Checksums || t.inGo(len(from)) {
 		n = t.copyDescs(mem, from)
 	} else {
 		n, wrong = t.copyFrames(mem, from)

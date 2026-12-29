@@ -64,6 +64,17 @@ func (t *Tx) frontFrames(n int, frames []uint64) []uint64 {
 	return t.batchOf
 }
 
+// inGo is whether a batch of n has to be sent without C, which cannot look between two calls of
+// the driver at which frames have come back. The checked build does that, in offer.
+func (t *Tx) inGo(n int) bool { return pool.Checked() && t.cfg.Most > 0 && n > t.cfg.Most }
+
+// lentSoFar is mayOffer for the next call of the same batch, of which the driver has taken the
+// first sent of descs: one of the frames that it gets next may have come back too early.
+func (t *Tx) lentSoFar(descs []packetio.Desc, sent int) bool {
+	t.lendDescs(descs, sent)
+	return t.allLent(t.cfg.Returned.Len())
+}
+
 // setLent notes that the driver has mbufs, or not any more.
 func (t *Tx) setLent(mbufs []uint64, lent bool) {
 	if pool.Checked() {

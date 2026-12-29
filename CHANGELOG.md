@@ -63,7 +63,8 @@ that the driver may still have. It looks for these:
 and B are with the driver, and it frees A twice and keeps B. Two went out and two came
 back, so the queue sees nothing wrong, and may write two new packets into the one frame. For
 sending, a build with `-tags packetio_checked` knows which buffers the driver has. It finds
-this, and a freed packet behind the first refused one. Use it to test a driver that you do
+this, and a freed packet behind the first refused one. It looks before each call to the
+driver, also when one batch goes out in several. Use it to test a driver that you do
 not trust yet. If a frame has been sent again before the driver frees it a second time,
 nobody can tell. Once `Transmit` has sent something, a freed frame may also be one of
 another queue of the device, because `Transmit` can send those.

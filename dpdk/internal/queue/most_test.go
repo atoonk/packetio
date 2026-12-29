@@ -4,10 +4,13 @@ package queue
 
 import (
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/internal/pool"
 )
 
 // A driver that can only be offered so many packets in a call gets a batch in several,
@@ -63,9 +66,9 @@ func offerAtMost(q *Tx, most int) {
 	}
 }
 
-// A frame that is freed twice in one of these calls is found before the next, which could
-// make the number a possible one again.
-func TestTheNextCallHidesNothing(t *testing.T) {
+// If more has been freed after one of these calls than was out, that is found before the next,
+// which could make the number a possible one again.
+func TestTooManyFreesBetweenTheCalls(t *testing.T) {
 	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
 		for name, send := range numbered {
 			t.Run(name, func(t *testing.T) {
@@ -103,4 +106,80 @@ func TestTheNextCallHidesNothing(t *testing.T) {
 			})
 		}
 	})
+}
+
+// Frame A was sent and came back, and is now in the last of the calls that one batch takes.
+// The driver frees it a second time during the first call, when it does not have it. The
+// numbers are right, so only the checked build can see it, and only before that last call.
+func TestCheckedBuildLooksBetweenTheCalls(t *testing.T) {
+	if !pool.Checked() {
+		t.Skip("only the checked build looks for this")
+	}
+	const most, batch = 4, 5
+	for name, send := range map[string]func(q *Tx, a, others []packetio.Desc) (int, error){
+		"Transmit": func(q *Tx, a, others []packetio.Desc) (int, error) {
+			return q.Transmit(append(others, a...)), q.Dead()
+		},
+		"TransmitOffload": func(q *Tx, a, others []packetio.Desc) (int, error) {
+			return q.TransmitOffload(append(others, a...), make([]packetio.Offload, batch))
+		},
+		"SendFunc": func(q *Tx, a, others []packetio.Desc) (int, error) {
+			q.Free(others)
+			q.Free(a)
+			return q.SendFunc(batch, sixty)
+		},
+		"TransmitFrom": func(q *Tx, a, others []packetio.Desc) (int, error) {
+			q.Free(others)
+			q.Free(a)
+			return q.TransmitFrom(make([]byte, 60), some(batch))
+		},
+	} {
+		for _, stale := range []bool{false, true} { // otherwise A comes back once it was sent
+			t.Run(fmt.Sprintf("%s, freed too early %v", name, stale), func(t *testing.T) {
+				eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+					r := build(t, 64)
+					q := r.tx(t, poolA, 0, 64, 32)
+					offerAtMost(q, most)
+					others := lens(slices.Clone(q.Alloc(batch - 1)))
+					var a uint64
+					r.pmd.adverse = func(m []uint64) int { a = m[0]; r.pmd.free(a); return 1 }
+					if n := q.Transmit(lens(q.Alloc(1))); n != 1 {
+						t.Fatal(n)
+					}
+					back, _ := q.Reclaim(1, nil)
+					if len(back) != 1 {
+						t.Fatal(back)
+					}
+					calls := 0
+					r.pmd.adverse = func(m []uint64) int {
+						calls++
+						if had := slices.Contains(m, a); had != (calls == 2) {
+							t.Fatalf("call %d has the frame: %v", calls, had)
+						}
+						if stale == (calls == 1) {
+							r.pmd.free(a)
+						}
+						return len(m)
+					}
+					n, err := send(q, lens(back), others)
+					if !stale {
+						if n != batch || err != nil || calls != 2 || q.Complete(batch) != 1 || q.Dead() != nil {
+							t.Errorf("%d sent in %d calls, %v, then %v", n, calls, err, q.Dead())
+						}
+						return
+					}
+					want := most
+					if strings.HasPrefix(name, "Transmit") && name != "TransmitFrom" {
+						want = batch // none of them is the caller's any more
+					}
+					if n != want || calls != 1 || !errors.Is(err, packetio.ErrQueueFailed) || q.Stats.Packets.Load() != 1+most {
+						t.Errorf("%d sent in %d calls, %d counted, %v", n, calls, q.Stats.Packets.Load(), err)
+					}
+					if back, _ := q.Reclaim(8, nil); len(back) != 0 {
+						t.Errorf("%d came back", len(back))
+					}
+				})
+			})
+		}
+	}
 }
