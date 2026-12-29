@@ -196,7 +196,9 @@ type RxQueue interface {
 	Region() Region
 
 	// Fill posts up to n frames from the pool for the NIC to receive into and
-	// returns how many it posted.
+	// returns how many it posted. On dpdk it also posts again the frames that
+	// the driver has given back unused, and what that makes beyond n is not in
+	// the result.
 	Fill(n int) int
 
 	// Poll waits until at least one packet has arrived or timeout elapses, and
@@ -234,7 +236,8 @@ type RxQueue interface {
 	// Recycle returns received frames to the pool.
 	Recycle(descs []Desc)
 
-	// NumFreeFillSlots is how many more frames the receive ring can hold.
+	// NumFreeFillSlots is how many more frames the receive ring can hold. On
+	// dpdk and afpacket it is never more than there are in the free pool.
 	NumFreeFillSlots() int
 
 	// NumReceived is how many packets are ready for Receive right now.

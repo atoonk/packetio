@@ -905,8 +905,9 @@ func TestReceiveIntoGivesTheDriverWhatIsFree(t *testing.T) {
 	})
 }
 
-// bulkPMD takes 64 buffers whenever it looks, as net_memif and net_vhost do, and frees those
-// that no packet needs. With fewer in the supply it receives nothing.
+// bulkPMD takes 64 buffers whenever it looks, and frees those that no packet needs. With fewer
+// in the supply it receives nothing. net_memif and net_vhost do the same with 32 at most, so
+// this is the stricter test.
 type bulkPMD struct {
 	*fakePMD
 	q       *Rx

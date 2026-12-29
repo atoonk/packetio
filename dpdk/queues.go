@@ -473,16 +473,19 @@ func (q *RxQueue) autoPin() (int, error) {
 	return pinOnce(&q.pinOnce, &q.pinCPU, &q.pinErr, q.dev.place)
 }
 
-// Fill makes frames available for the driver to receive into and returns how
-// many.
+// Fill gives the driver up to n free frames to receive into.
 //
 // The driver takes them when it wants them, in bulks it chooses, and a bulk it
 // cannot satisfy in full it does not take at all -- so keep the supply
 // comfortably full rather than topping it up a frame at a time.
 //
-// Buffers that the driver has given back unused go to it again as well, on top of n. The
-// result is never more than n. So a frame that Receive never returned goes back to the driver
-// without your counting it, and those that you hold back stay out.
+// Buffers that the driver has given back unused go to it again as well, all of them, on top
+// of n. So a frame that Receive never returned goes back to the driver without your counting
+// it, and those that you hold back stay out.
+//
+// The result is how many frames the driver got, but never more than n: what it got beyond n
+// is not reported. With no free frame, and none given back unused, it is 0. Stats counts all
+// of them, as Filled.
 func (q *RxQueue) Fill(n int) int {
 	if q.closed.Load() {
 		return 0
@@ -600,8 +603,10 @@ func (q *RxQueue) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int,
 // Recycle returns received frames to the pool.
 func (q *RxQueue) Recycle(descs []packetio.Desc) { q.q.Recycle(descs) }
 
-// NumFreeFillSlots is how many more frames the supply will accept, and zero once the queue
-// has failed.
+// NumFreeFillSlots is how many free frames Fill can give the driver now: those in the pool, or
+// fewer if the supply has no room for all. Buffers that the driver has given back unused are
+// not in it until they are taken back, and Fill gives them to the driver without being asked.
+// It is zero once the queue has failed.
 func (q *RxQueue) NumFreeFillSlots() int {
 	if q.closed.Load() {
 		return 0

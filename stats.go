@@ -48,7 +48,9 @@ type RxStats struct {
 	Packets uint64
 	Bytes   uint64
 
-	// Filled is how many frames were posted for the NIC to receive into.
+	// Filled is how many frames were posted for the NIC to receive into. On
+	// dpdk a frame that the driver gave back unused counts again when it is
+	// posted again, so this can be more than the results of Fill add up to.
 	Filled uint64
 
 	// Batches is how many times packets were taken from the hardware, whether

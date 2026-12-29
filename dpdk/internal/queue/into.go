@@ -183,10 +183,11 @@ func (q *Rx) CopyOut(mem []byte, into, descs []packetio.Desc) (n, tooLong int) {
 // The rule is that a frame the caller never saw goes back to the driver without the caller:
 // those of a dropped packet at once, and those that the driver did not use at the next Fill,
 // or before that when a call brings nothing. If they stayed free the caller would not know,
-// and the driver would have fewer and fewer. Some, such as net_memif, take 64 at a time or
-// none, so with fewer the queue stops. The frames that are free because the caller recycled
-// them or never gave them away stay free until Fill. Only ReceiveInto, whose caller need not
-// call Fill, gives the driver these as well.
+// and the driver would have fewer and fewer. Some take many at a time or none, so with fewer
+// the queue stops: net_memif takes 32, unless its packet buffers are larger than the room in a
+// frame, and net_vhost with a packed ring as many as it is asked for, up to 32. The frames
+// that are free because the caller recycled them or never gave them away stay free until Fill.
+// Only ReceiveInto, whose caller need not call Fill, gives the driver these as well.
 func (q *Rx) giveBack(dropped int) {
 	if dropped > 0 || q.cfg.Returned.Len() != 0 {
 		q.Fill(dropped)

@@ -1499,8 +1499,7 @@ func NewRx(cfg Config) (*Rx, error) {
 	return q, nil
 }
 
-// Fill makes up to n frames available for the driver to receive into and
-// reports how many it made available.
+// Fill gives the driver up to n free frames to receive into.
 //
 // This is where the DPDK receive model differs from every other backend's, and
 // the difference is worth stating: nothing is posted to a ring here. The driver
@@ -1509,8 +1508,8 @@ func NewRx(cfg Config) (*Rx, error) {
 // should keep the supply comfortably full rather than topping it up a frame at
 // a time.
 //
-// What the driver has given back unused goes to it again, on top of n and not counted
-// beyond it: see giveBack.
+// What the driver has given back unused goes to it again, on top of n: see giveBack. The
+// result is how many frames the driver got, but never more than n. Stats.Filled counts all.
 func (q *Rx) Fill(n int) int {
 	if q.closed.Load() || q.failed() {
 		return 0
@@ -1594,7 +1593,8 @@ func (q *Rx) fillPlain(n int) int {
 	return n
 }
 
-// NumFreeFillSlots is how many more frames the supply will accept. A failed queue takes none.
+// NumFreeFillSlots is how many of the frames in the pool the supply has room for. What waits in
+// the returned ring is not in it. A failed queue takes none.
 func (q *Rx) NumFreeFillSlots() int {
 	if q.closed.Load() || q.failed() {
 		return 0

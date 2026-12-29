@@ -720,9 +720,10 @@ func TestErrAndStatsSeeAnOverflow(t *testing.T) {
 	}
 }
 
-// bulk has the driver take 64 buffers, as net_memif does, or none if there are fewer. The
-// first of them is a packet if one waits, and then the next two are one if there is to be a
-// chain. The driver frees the others. It is called before the queue asks for packets.
+// bulk has the driver take 64 buffers, or none if there are fewer. That is stricter than
+// net_memif and net_vhost, which take at most 32 at a time. The first of them is a packet if
+// one waits, and then the next two are one if there is to be a chain. The driver frees the
+// others. It is called before the queue asks for packets.
 func (x *fakeRx) bulk(packet *bool, chain bool) {
 	vas, ok := x.m.Take(64)
 	if !ok {
