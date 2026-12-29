@@ -8,6 +8,7 @@ import (
 	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
+	"github.com/atoonk/packetio/internal/pool"
 )
 
 const (
@@ -849,6 +850,13 @@ func TestAChainThatDoesNotAddUp(t *testing.T) {
 			}
 			c.chain(rigged{r, h[0], h[1], h[2], r.regionVA + uint64(r.l.MbufOffset(9*r.l.Stride))})
 			q.cfg.PMD = &oneShotPMD{va: h[0]}
+			if strings.HasPrefix(c.name, "one buffer claimed") && !pool.Checked() {
+				// Only the checked build looks. The other buffers stay counted as the driver's.
+				if got := q.Receive(4); len(got) != 1 || q.Dead() != nil || q.NumOutstanding() != 7 {
+					t.Errorf("%d descriptors, %v, %d outstanding; want 1, none and 7", len(got), q.Dead(), q.NumOutstanding())
+				}
+				return
+			}
 			if got := q.Receive(4); len(got) != 0 {
 				t.Errorf("delivered as %d descriptors", len(got))
 			}

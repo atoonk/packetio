@@ -67,6 +67,14 @@ not trust yet. If a frame has been sent again before the driver frees it a secon
 nobody can tell. Once `Transmit` has sent something, a freed frame may also be one of
 another queue of the device, because `Transmit` can send those.
 
+When receiving, only the checked build ends the queue for a packet that says it is in one
+buffer and still names a next one. DPDK does not allow that. The normal build delivers the
+packet, and does not look at `next`: it is in the second cache line of the mbuf, and to read
+it cost 2 to 5 cycles a packet on an X550. With a driver that does this the queue loses a
+buffer each time, until it stops receiving. No frame gets two owners. You would see
+`supply_empty` rise in the queue's statistics while `outstanding` stays high, although the
+program has given all its frames back.
+
 `SendFunc` and `TransmitFrom` then return the error and how many packets are known to be
 sent. If the driver had the batch by then, `Transmit` and `TransmitOffload` return all they
 were offered, because none of the frames may be used again. If not, they return zero and the

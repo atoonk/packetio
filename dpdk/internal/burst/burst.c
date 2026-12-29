@@ -273,6 +273,20 @@ static inline uint32_t pio_checksums(uint64_t flags)
  * the driver attached. mbuf.Elsewhere is the same in Go. */
 #define PIO_ELSEWHERE (RTE_MBUF_F_EXTERNAL | RTE_MBUF_F_INDIRECT)
 
+/* Whether a buffer that says it is a whole packet has another one behind it. DPDK does not
+ * allow that, and the second one is lost. But next is in the mbuf's second cache line, and
+ * nothing else here needs that: reading it cost 2 to 5 cycles a packet on an X550. So only
+ * the checked build looks, here and in describe in queue.go. */
+static inline int pio_linked(const struct rte_mbuf *m)
+{
+#ifdef PIO_CHECKED
+	return m->next != NULL;
+#else
+	(void)m;
+	return 0;
+#endif
+}
+
 /* How far ahead a received mbuf is fetched. The driver has just written most of
  * them, so this matters only where it has not. */
 #define PIO_RX_AHEAD 4
@@ -315,7 +329,7 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
 		len = m->data_len;
 		flags = m->ol_flags;
 		/* What queue.go's describe refuses, by the same arithmetic. */
-		if (unlikely(m->nb_segs != 1 || m->next != NULL ||
+		if (unlikely(m->nb_segs != 1 || pio_linked(m) ||
 			     (flags & PIO_ELSEWHERE) || m->buf_addr != m + 1 || within >= buf_len ||
 			     (uint64_t)len - 1 >= buf_len - within)) {
 			mbufs[refused++] = mbufs[i];
@@ -611,7 +625,7 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 		len = m->data_len;
 		flags = m->ol_flags;
 		/* What queue.go's describe refuses. */
-		if (unlikely((uint16_t)(rearm >> 32) != 1 || m->next != NULL ||
+		if (unlikely((uint16_t)(rearm >> 32) != 1 || pio_linked(m) ||
 			     (flags & PIO_ELSEWHERE) || m->buf_addr != m + 1 || len == 0 || within + len > buf_len))
 			break;
 		bytes += len;

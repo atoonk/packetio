@@ -1707,7 +1707,7 @@ func (q *Rx) describe(va uint64) (d packetio.Desc, frames int, ok bool) {
 		q.fail(fmt.Errorf("the driver delivered a packet in %w", errElsewhere))
 		return d, 0, false
 	}
-	if nbSegs != 1 || mbuf.Next(q.region, m) != 0 {
+	if nbSegs != 1 || pool.Checked() && mbuf.Next(q.region, m) != 0 {
 		q.Stats.Chained.Add(1)
 		return d, q.giveBackChain(va), false
 	}

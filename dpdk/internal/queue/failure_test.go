@@ -624,6 +624,9 @@ func TestReceiveQueueGetsMoreThanIsOut(t *testing.T) {
 		for _, has := range []int{0, 1} { // what the driver does have, and gives as well
 			for _, supplied := range []int{0, 5} {
 				t.Run(fmt.Sprintf("%s, with %d and %d", name, has, supplied), func(t *testing.T) {
+					if strings.HasSuffix(name, "claims to be one") && has == 1 && !pool.Checked() {
+						t.Skip("only the checked build looks at the next buffer")
+					}
 					eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
 						r := build(t, 128)
 						q := r.rx(t, poolB, 64, 24, 32)
