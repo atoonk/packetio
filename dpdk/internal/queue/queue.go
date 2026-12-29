@@ -1510,8 +1510,7 @@ func NewRx(cfg Config) (*Rx, error) {
 // a time.
 //
 // What the driver has given back unused goes to it again, on top of n and not counted
-// beyond it. The caller cannot know of those, and if they became free a little at a time
-// they would all end up here, where a caller who only waits never fetches them.
+// beyond it: see giveBack.
 func (q *Rx) Fill(n int) int {
 	if q.closed.Load() || q.failed() {
 		return 0
@@ -1616,8 +1615,8 @@ func (q *Rx) NumOutstanding() int { return int(q.outstanding.Load()) }
 // A packet spanning more than one mbuf is refused rather than delivered: this
 // backend keeps the MTU inside one frame precisely so that cannot happen, and a
 // chained packet would mean the queue was configured differently from what this
-// code assumes. Its frames go straight back: to the free list, and to the driver
-// if the call has no other packet.
+// code assumes. Its frames go straight back to the driver, as do those of every other
+// packet that is dropped here: see giveBack.
 func (q *Rx) Receive(max int) []packetio.Desc {
 	if q.closed.Load() || max <= 0 || q.failed() {
 		return nil
@@ -1674,8 +1673,9 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 		q.Stats.Packets.Add(uint64(len(q.descs)))
 		q.Stats.Bytes.Add(bytes)
 		q.Stats.Batches.Add(1)
-	} else {
-		q.giveBack(taken)
+	}
+	if dropped := taken - len(q.descs); dropped != 0 {
+		q.giveBack(dropped)
 	}
 	return q.descs
 }

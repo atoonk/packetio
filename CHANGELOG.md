@@ -141,19 +141,22 @@ round the number down themselves. With the other drivers `Receive(31)` now asks 
 packets, and the rest comes with the next call. Packets that `Poll` or `NumReceived` already
 took are still handed over up to the number you ask for.
 
-**dpdk: buffers that the driver has not used go to it again.**
-net_memif and net_vhost take a batch of buffers and free those that no packet needs. A
-receive call that finds nothing did not give those to the driver again, and `Fill` made them
-free but gave the driver only as many as it was asked for. So the driver ran out while most
-of the frames were free, however many the queue had, and `Poll(-1)` could wait for ever. Now
-both give them back, `Fill` on top of the number you pass. It still returns no more than
-that number. The same goes for the buffers of packets that the queue drops, such as those
-that span several, when a call brings nothing else.
+**dpdk: frames that your program never saw go back to the driver.**
+net_memif and net_vhost take a batch of buffers and free those that no packet needs. `Fill`
+made these free, but gave the driver only as many frames as it was asked for, and a receive
+call that found nothing did nothing with them. The buffers of packets that the queue drops,
+such as those that span several, stayed free as well. So the driver could run out while most
+of the frames were free, however many the queue had, and `Poll(-1)` waited for ever. Now
+every frame that your program never saw goes back to the driver without your counting it: at
+once if the packet was dropped, and otherwise with the next `Fill`, on top of the number you
+pass, or with a receive call that finds nothing. `Fill` still returns no more than that
+number, and frames that you hold back stay out.
 
-One fault of net_memif in DPDK 23.11 can still stop a queue that has few frames, fewer than
-about three times as many as it asks for packets in a call. When the driver finds no buffer
-for the rest of a packet that spans several, it loses those that it had filled. net_vhost
-drops the packet then, and counts it nowhere.
+One fault of net_memif in DPDK 23.11 is left. If its packet buffers (`bsize`) are larger
+than the room in a frame, and it finds no buffer for the rest of a packet that spans
+several, it loses the ones that it had filled. A queue with few frames, fewer than about
+three times as many as it asks for packets in a call, can stop that way. net_vhost drops the
+packet then, and counts it nowhere.
 
 **Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the

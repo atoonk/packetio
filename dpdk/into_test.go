@@ -720,45 +720,60 @@ func TestErrAndStatsSeeAnOverflow(t *testing.T) {
 	}
 }
 
-// A program that receives several times before it calls Fill still finds the next packet with
-// Poll, also with a driver that takes 64 buffers each time and frees those it does not need.
-func TestPollAfterSeveralReceivesAndAFill(t *testing.T) {
-	for name, fill := range map[string]func(q *RxQueue, recycled int){
-		"all that is free": func(q *RxQueue, _ int) { q.Fill(q.NumFreeFillSlots()) },
-		"what it recycled": func(q *RxQueue, recycled int) { q.Fill(recycled) },
+// bulk has the driver take 64 buffers, as net_memif does, or none if there are fewer. The
+// first of them is a packet if one waits, and then the next two are one if there is to be a
+// chain. The driver frees the others. It is called before the queue asks for packets.
+func (x *fakeRx) bulk(packet *bool, chain bool) {
+	vas, ok := x.m.Take(64)
+	if !ok {
+		fakeport.Give(nil)
+		return
+	}
+	b, base := x.q.dev.region.Bytes, x.q.dev.region.VA
+	var got []uint64
+	if *packet {
+		mbuf.PrepareTx(b, int(vas[0]-base), x.m.VA, mbuf.Headroom, 60)
+		got, vas, *packet = vas[:1:1], vas[1:], false
+	}
+	if chain {
+		for _, va := range vas[:2] {
+			mbuf.PrepareTx(b, int(va-base), x.m.VA, mbuf.Headroom, 60)
+		}
+		mbuf.SetNbSegs(b, int(vas[0]-base), 2)
+		mbuf.SetNext(b, int(vas[0]-base), vas[1])
+		got, vas = append(got, vas[0]), vas[2:]
+	}
+	fakeport.Give(got)
+	x.m.Give(vas)
+}
+
+// A program that has just called Fill finds the next packet with Poll, whatever the driver
+// did not use and the queue dropped before, and whether it calls Fill after each Receive.
+func TestPollFindsTheNextPacketAfterAnyFill(t *testing.T) {
+	for name, c := range map[string]struct {
+		receives int
+		chain    bool
+		fill     func(q *RxQueue, recycled int)
+	}{
+		"all that is free, 3 receives":  {3, false, func(q *RxQueue, _ int) { q.Fill(q.NumFreeFillSlots()) }},
+		"what it recycled, 3 receives":  {3, false, func(q *RxQueue, recycled int) { q.Fill(recycled) }},
+		"what it recycled, with chains": {1, true, func(q *RxQueue, recycled int) { q.Fill(recycled) }},
 	} {
 		t.Run(name, func(t *testing.T) {
 			x := newFakeRx(t, 2048)
-			r := x.q.dev.region
-			waiting := false
-			look := func() { // the driver is about to be asked for packets
-				vas, ok := x.m.Take(64)
-				if !ok {
-					fakeport.Give(nil)
-					return
-				}
-				used := 0
-				if waiting {
-					mbuf.PrepareTx(r.Bytes, int(vas[0]-r.VA), x.m.VA, mbuf.Headroom, 60)
-					waiting, used = false, 1
-				}
-				fakeport.Give(vas[:used])
-				x.m.Give(vas[used:])
-			}
-			for round := range 30 {
+			for round := range 100 {
 				recycled := 0
-				for range 3 {
-					waiting = true
-					look()
+				for range c.receives {
+					waiting := true
+					x.bulk(&waiting, c.chain)
 					got := x.q.Receive(64)
 					recycled += len(got)
 					x.q.Recycle(got)
 				}
-				fill(x.q, recycled)
-				waiting = true
-				found := 0
+				c.fill(x.q, recycled)
+				waiting, found := true, 0
 				for try := 0; try < 3 && found == 0; try++ {
-					look()
+					x.bulk(&waiting, false)
 					n, err := x.q.Poll(0)
 					if err != nil {
 						t.Fatal(err)

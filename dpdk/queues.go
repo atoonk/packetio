@@ -481,7 +481,8 @@ func (q *RxQueue) autoPin() (int, error) {
 // comfortably full rather than topping it up a frame at a time.
 //
 // Buffers that the driver has given back unused go to it again as well, on top of n. The
-// result is never more than n.
+// result is never more than n. So a frame that Receive never returned goes back to the driver
+// without your counting it, and those that you hold back stay out.
 func (q *RxQueue) Fill(n int) int {
 	if q.closed.Load() {
 		return 0
@@ -549,7 +550,7 @@ func (q *RxQueue) pollOnce() (n int, closed bool) {
 const pollBatch = 64
 
 // Receive takes up to max received packets. The frames belong to the caller
-// until Recycle.
+// until Recycle. Those of a packet that the queue drops go back to the driver at once.
 func (q *RxQueue) Receive(max int) []packetio.Desc {
 	if q.closed.Load() || max <= 0 {
 		return nil

@@ -178,10 +178,15 @@ func (q *Rx) CopyOut(mem []byte, into, descs []packetio.Desc) (n, tooLong int) {
 }
 
 // giveBack gives the driver again what it has returned unused, and the buffers of the packets
-// that the queue has just dropped, which are free. ReceiveInto always does that, because its
-// caller need not call Fill. The others do when they bring nothing: a caller who only waits
-// does not call it either, and would wait for ever once the driver has too few. Some, such as
-// net_memif, take 64 buffers at once and free those that no packet needs.
+// that the queue has just dropped, which are free.
+//
+// The rule is that a frame the caller never saw goes back to the driver without the caller:
+// those of a dropped packet at once, and those that the driver did not use at the next Fill,
+// or before that when a call brings nothing. If they stayed free the caller would not know,
+// and the driver would have fewer and fewer. Some, such as net_memif, take 64 at a time or
+// none, so with fewer the queue stops. The frames that are free because the caller recycled
+// them or never gave them away stay free until Fill. Only ReceiveInto, whose caller need not
+// call Fill, gives the driver these as well.
 func (q *Rx) giveBack(dropped int) {
 	if dropped > 0 || q.cfg.Returned.Len() != 0 {
 		q.Fill(dropped)

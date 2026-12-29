@@ -911,6 +911,9 @@ type bulkPMD struct {
 	*fakePMD
 	q       *Rx
 	waiting int
+	// In each call there are as many packets of three buffers besides, and as many that do
+	// not fit in theirs.
+	chains, wrong int
 }
 
 func (p *bulkPMD) RxBurst(out []uint64) int {
@@ -918,15 +921,32 @@ func (p *bulkPMD) RxBurst(out []uint64) int {
 	if !p.q.cfg.Supply.PopBulk(bulk[:], len(bulk)) {
 		return 0
 	}
-	n := min(p.waiting, len(out))
-	p.waiting -= n
-	for i, va := range bulk {
+	for _, va := range bulk {
 		mbuf.PrepareTx(p.region, int(va-p.regionVA), poolA, uint16(p.l.Headroom), 60)
-		if i >= n {
-			p.free(va)
-		}
 	}
-	copy(out, bulk[:n])
+	left, n := bulk[:], 0
+	take := func() int {
+		out[n] = left[0]
+		n, left = n+1, left[1:]
+		return int(out[n-1] - p.regionVA)
+	}
+	for range p.chains {
+		head := take()
+		mbuf.SetNbSegs(p.region, head, 3)
+		mbuf.SetNext(p.region, head, left[0])
+		mbuf.SetNext(p.region, int(left[0]-p.regionVA), left[1])
+		left = left[2:]
+	}
+	for p.waiting > 0 && n < len(out)-p.wrong {
+		take()
+		p.waiting--
+	}
+	for range p.wrong {
+		mbuf.PrepareTx(p.region, take(), poolA, uint16(p.l.Headroom), 5000)
+	}
+	for _, va := range left {
+		p.free(va)
+	}
 	return n
 }
 
@@ -999,9 +1019,9 @@ func TestBuffersOfDroppedPacketsGoBackToTheDriver(t *testing.T) {
 	})
 }
 
-// With another packet in the same call the buffers of a dropped one only become free. The
-// caller calls Fill then, and gives the driver as many as it wants.
-func TestBuffersOfADroppedPacketBesideAnotherAreFree(t *testing.T) {
+// The buffers of a dropped packet go to the driver again also when the call has another one.
+// Frames that the caller has not given to the driver stay free.
+func TestBuffersOfADroppedPacketBesideAnotherGoBack(t *testing.T) {
 	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
 		for name, receive := range map[string]func(*Rx, int) []packetio.Desc{"Receive": (*Rx).Receive, "Poll": (*Rx).ReceiveApart} {
 			r := build(t, 100)
@@ -1010,9 +1030,50 @@ func TestBuffersOfADroppedPacketBesideAnotherAreFree(t *testing.T) {
 			r.pmd.chainEvery = 2 // the first of these, which has two buffers
 			r.pmd.deliver(make([]byte, 64), binary.LittleEndian.AppendUint64(nil, 1))
 			got := receive(q, 64)
-			if has, free := q.NumOutstanding(), q.NumFreeFrames(); len(got) != 1 || q.Stats.Chained.Load() != 1 || has != 87 || free != 12 {
-				t.Errorf("%s: %d packets and %d dropped, the driver has %d buffers, want 87, and %d are free, want 12",
+			if has, free := q.NumOutstanding(), q.NumFreeFrames(); len(got) != 1 || q.Stats.Chained.Load() != 1 || has != 89 || free != 10 {
+				t.Errorf("%s: %d packets and %d dropped, the driver has %d buffers, want 89, and %d are free, want 10",
 					name, len(got), q.Stats.Chained.Load(), has, free)
+			}
+		}
+	})
+}
+
+// A caller gives the driver 100 of 256 frames, and later as many as it has recycled. Whatever
+// the queue drops and the driver does not use, the driver has 100 after each round.
+func TestFramesTheCallerNeverSawAreTheDriversAgain(t *testing.T) {
+	const given = 100
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for name, receive := range map[string]func(*Rx, int) []packetio.Desc{"Receive": (*Rx).Receive, "Poll": (*Rx).ReceiveApart} {
+			r := build(t, 256)
+			q := r.rx(t, poolA, 0, 256, 64)
+			q.Fill(given)
+			p := &bulkPMD{fakePMD: r.pmd, q: q}
+			q.cfg.PMD = p
+			rnd := rand.New(rand.NewSource(1))
+			good, received := 0, 0
+			for round := range 200 {
+				recycled := 0
+				for range 1 + rnd.Intn(3) {
+					more := rnd.Intn(4)
+					good += more
+					p.waiting += more // some may wait since the last call
+					p.chains, p.wrong = rnd.Intn(4), rnd.Intn(4)
+					got := receive(q, 64)
+					recycled += len(got)
+					q.Recycle(got)
+				}
+				received += recycled
+				if n := q.Fill(recycled); n != recycled {
+					t.Fatalf("%s, round %d: filled %d of %d", name, round, n, recycled)
+				}
+				if has, free := q.cfg.Supply.Len(), q.NumFreeFrames(); has != given || q.NumOutstanding() != given || free != 256-given || q.Dead() != nil {
+					t.Fatalf("%s, round %d: the driver can have %d buffers and has %d, want %d, and %d are free, %v",
+						name, round, has, q.NumOutstanding(), given, free, q.Dead())
+				}
+			}
+			if received+p.waiting != good || q.Stats.Chained.Load() == 0 || q.Stats.BadLen.Load() == 0 {
+				t.Errorf("%s: %d of %d packets, %d chains and %d with a wrong length dropped",
+					name, received, good, q.Stats.Chained.Load(), q.Stats.BadLen.Load())
 			}
 		}
 	})
