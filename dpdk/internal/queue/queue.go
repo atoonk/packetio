@@ -797,8 +797,9 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 }
 
 // fault looks at a burst of built packets that the driver says it took sent of. No frame
-// that is offered is in the returned ring, unless the driver put it there in this burst.
-// burst.c does the same for the batches C sends, and says why. Change both:
+// that is offered is in the returned ring, unless the driver put it there in this burst, or
+// has freed it twice. burst.c looks for the same faults in the batches C sends, and says why.
+// It only searches what came into the ring during the burst, and this the whole ring. Change both:
 // TestDriverThatDoesNotKeepToAPrefix and those after it have both send.
 func (t *Tx) fault(descs []packetio.Desc, sent, built int) count.Fault {
 	if sent < 0 || sent > built {
@@ -851,7 +852,9 @@ func (t *Tx) broken(why count.Fault, sent, n int, length func(i int) uint32) int
 	case count.Freed:
 		t.fail(fmt.Errorf("the driver freed a packet of a batch of %d that it says it did not take", n))
 	case count.Excess:
-		t.fail(errFreedMore)
+		if !t.failed() { // an overflow of the returned ring says more
+			t.fail(errFreedMore)
+		}
 	case count.TooMany:
 		t.fail(fmt.Errorf("the driver says it took more packets than the %d it was offered", n))
 		if sent > n {

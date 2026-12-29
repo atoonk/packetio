@@ -1182,3 +1182,25 @@ func TestAFailedQueueLeavesTheDriverAlone(t *testing.T) {
 		t.Errorf("%d frames, and the driver was asked %d times before and %d in all", n, asked, q.Stats.Pokes.Load())
 	}
 }
+
+// The same in a burst of which the driver takes a part.
+func TestOverflowDuringABurstThatIsPartlyRefused(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for _, more := range []bool{false, true} { // whether the number is wrong as well
+			r := build(t, 64)
+			q := r.tx(t, poolA, 0, 64, 32)
+			r.pmd.adverse = func(m []uint64) int {
+				if more {
+					for range len(m) {
+						q.cfg.Returned.PushOne(m[0] + 1)
+					}
+				}
+				lose(q.cfg.Returned)
+				return len(m) - 2
+			}
+			if n, err := q.SendFunc(8, func(int, []byte) int { return 60 }); n != 6 || !errors.Is(err, errOverflow) {
+				t.Errorf("wrong number %v: %d, %v", more, n, err)
+			}
+		}
+	})
+}

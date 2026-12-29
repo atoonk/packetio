@@ -51,7 +51,8 @@ that the driver may still have. It looks for these:
 
 - packets taken out of the middle of a batch
 - the first packet that the driver refused, but has freed
-- more buffers freed or received than the driver can have
+- more buffers freed or received than the driver can have, compared once at the end of a
+  call when receiving
 - a count above what was asked for or offered, sending or receiving
 - an address that is not one of the queue's own buffers
 - a packet in a chain of buffers that does not add up
@@ -67,7 +68,9 @@ another queue of the device, because `Transmit` can send those.
 sent. If the driver had the batch by then, `Transmit` and `TransmitOffload` return all they
 were offered, because none of the frames may be used again. If not, they return zero and the
 frames are still the caller's. The statistics count only the packets known to be sent, and the
-failure in `Errors`.
+failure in `Errors`. `NumCompleted` can also be the call that finds the fault and ends the
+queue. Like the rest of a queue it is for the goroutine that uses the queue, and not for one
+that watches it.
 
 These checks have a price for programs that use neither of the new calls as well. With
 DPDK's null driver and 64 packets a batch, `SendFunc` needs 221 instructions a packet
@@ -75,8 +78,8 @@ instead of 218, `Alloc`, `Transmit` and `Complete` together 278 instead of 274, 
 receiving 185 instead of 177. With 8 packets a batch it is about 6% more.
 
 **dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
-use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, and
-`NumFreeSlots` and `NumFreeFillSlots` are zero. So frames of receive queues can be stuck
+use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, `Alloc`
+and `Fill` do nothing, and `NumFreeSlots` and `NumFreeFillSlots` are zero. So frames of receive queues can be stuck
 in a failed transmit queue, and `NumInFlight` stays above zero. Close the device and open it again. That does not help if the driver attaches other
 memory to its buffers; `Err` says so then.
 
