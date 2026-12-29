@@ -1412,7 +1412,7 @@ func (t *Tx) sendFuncDescs(count int, build func(i int, frame []byte) int) (int,
 		built++
 	}
 	offer := min(built, t.roomForOwn(0))
-	sent, gone, _ := t.transmit(descs[:offer], nil, offer)
+	sent, gone, _ := t.transmit(descs[:built], nil, offer)
 	if offer > 0 {
 		t.took(sent, offer)
 	}

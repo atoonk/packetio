@@ -313,6 +313,28 @@ func TestWhatTheCallbackSendsHidesNothing(t *testing.T) {
 	})
 }
 
+// A full ring is counted, whichever way the batch would have gone.
+func TestTheCallbackFillsTheRing(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for _, csum := range []bool{false, true} {
+			r := build(t, 64)
+			q := r.txOffload(t, poolA, 0, 64, 8, csum, false)
+			full := uint64(0)
+			n, err := q.SendFunc(1, func(int, []byte) int {
+				for q.roomForOwn(0) > 0 {
+					q.SendFunc(8, sixty)
+				}
+				full = q.Stats.RingFull.Load()
+				return 60
+			})
+			if n != 0 || err != nil || q.Stats.RingFull.Load() != full+1 {
+				t.Errorf("checksums %v: sent %d, %v, and the ring was full %d times, want %d",
+					csum, n, err, q.Stats.RingFull.Load(), full+1)
+			}
+		}
+	})
+}
+
 // A driver may receive in groups of eight, so it is asked for no fewer, and the rest
 // waits for the next call.
 func TestReceiveIntoAsksForAGroup(t *testing.T) {
