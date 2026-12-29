@@ -77,15 +77,15 @@ buffer each time, until it stops receiving. No frame gets two owners. You would 
 program has given all its frames back.
 
 `SendFunc` and `TransmitFrom` then return the error and how many packets are known to be
-sent. If the driver took packets out of the middle of a batch, freed too many or gave a wrong
-count, nothing is known of the last call to it, and none of those packets are counted, unless
-it said that it took them all. If the driver had the batch by then, `Transmit` and
-`TransmitOffload` return all they were offered, because none of the frames may be used again.
-If not, they return zero and the frames are still the caller's. The statistics count only the packets known to be sent, and the
-failure in `Errors`. If several hardware rings behind one queue fail, `Err` stays with the
-error of the first. `NumCompleted` can also be the call that finds the fault and ends the
-queue. Like the rest of a queue it is for the goroutine that uses the queue, and not for one
-that watches it.
+sent. If the driver took packets out of the middle of a batch, freed too many or gave a
+wrong count, nothing is known of the last call to it, and none of those packets are
+counted, unless it said that it took them all. If the driver had the batch by then,
+`Transmit` and `TransmitOffload` return all they were offered, because none of the frames
+may be used again. If not, they return zero and the frames are still the caller's. The
+statistics count only the packets known to be sent, and the failure in `Errors`. If several
+hardware rings behind one queue fail, `Err` stays with the error of the first.
+`NumCompleted` can also be the call that finds the fault and ends the queue. Like the rest
+of a queue it is for the goroutine that uses the queue, and not for one that watches it.
 
 These checks have a price for programs that use neither of the new calls as well. With
 DPDK's null driver and 64 packets a batch, `SendFunc` needs 222 instructions a packet
@@ -94,10 +94,11 @@ receiving 185 instead of 177. With 8 packets a batch it is about 6% more. A `Rec
 finds nothing needs 792 instead of 726.
 
 **dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
-use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, `Alloc`
-and `Fill` do nothing, and `NumFreeSlots` and `NumFreeFillSlots` are zero. So frames of receive queues can be stuck
-in a failed transmit queue, and `NumInFlight` stays above zero. Close the device and open it again. That does not help if the driver attaches other
-memory to its buffers; `Err` says so then.
+use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, `Alloc` and
+`Fill` do nothing, and `NumFreeSlots` and `NumFreeFillSlots` are zero. So frames of receive
+queues can be stuck in a failed transmit queue, and `NumInFlight` stays above zero. Close
+the device and open it again. That does not help if the driver attaches other memory to its
+buffers; `Err` says so then.
 
 **dpdk: bonding modes 0, 2, 4 and 6 are refused by `Open`.** DPDK's driver moves refused
 packets to the end of the batch there, so a frame could be used again while it was being

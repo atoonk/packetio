@@ -355,35 +355,40 @@ func freesAll(r *rig) func(m []uint64) int {
 // A driver that has freed too much may have put the batch in another order as well. After that
 // not everybody can look, so nothing of that call is known to be sent.
 func TestWhatIsKnownWhenTooMuchWasFreed(t *testing.T) {
-	for _, reuse := range []bool{false, true} {
-		for _, swap := range []bool{false, true} {
-			eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
-				before := 0
-				if reuse {
-					r.pmd.adverse = freesAll(r)
-					before, _ = send(r, q, make([]uint64, 16))
+	for _, c := range []struct{ reuse, swap, refused bool }{
+		{false, false, false}, {false, true, false}, {false, false, true}, {false, true, true},
+		{true, false, false}, {true, true, false}, {true, false, true}, {true, true, true},
+	} {
+		eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
+			before := 0
+			if c.reuse {
+				r.pmd.adverse = freesAll(r)
+				before, _ = send(r, q, make([]uint64, 16))
+			}
+			r.pmd.adverse = func(m []uint64) int {
+				if c.swap {
+					m[0], m[1] = m[1], m[0]
 				}
-				r.pmd.adverse = func(m []uint64) int {
-					if swap {
-						m[0], m[1] = m[1], m[0]
-					}
-					for range 2 + len(m) {
-						r.pmd.free(m[0])
-					}
-					return 1
+				again := m[0]
+				if c.refused { // a fault too, but after that one the packet taken would count
+					again = m[1]
 				}
-				n, err := send(r, q, make([]uint64, 16))
-				want := 0
-				if strings.HasSuffix(t.Name(), "/Transmit") {
-					want = 16 // none of them is the caller's any more
+				for range 2 + len(m) {
+					r.pmd.free(again)
 				}
-				if n != want || !errors.Is(err, packetio.ErrQueueFailed) ||
-					q.Stats.Packets.Load() != uint64(before) || q.Stats.Bytes.Load() != uint64(60*before) {
-					t.Errorf("used before: %v, swapped: %v: sent %d, %v, counted %d packets and %d bytes, want %d", reuse, swap, n, err,
-						q.Stats.Packets.Load(), q.Stats.Bytes.Load(), before)
-				}
-			})
-		}
+				return 1
+			}
+			n, err := send(r, q, make([]uint64, 16))
+			want := 0
+			if strings.HasSuffix(t.Name(), "/Transmit") {
+				want = 16 // none of them is the caller's any more
+			}
+			if n != want || !errors.Is(err, packetio.ErrQueueFailed) ||
+				q.Stats.Packets.Load() != uint64(before) || q.Stats.Bytes.Load() != uint64(60*before) {
+				t.Errorf("%+v: sent %d, %v, counted %d packets and %d bytes, want %d", c, n, err,
+					q.Stats.Packets.Load(), q.Stats.Bytes.Load(), before)
+			}
+		})
 	}
 }
 
