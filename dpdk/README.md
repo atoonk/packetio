@@ -123,17 +123,14 @@ for {
         for i := range descs {          // each time: Len is the packet's length afterwards
                 descs[i] = packetio.Desc{Addr: uint64(i * slot), Len: slot}
         }
-        n, tooLong, err := rx.ReceiveInto(mem, descs)
-        if err != nil {
-                return err
-        }
+        n, tooLong, rxErr := rx.ReceiveInto(mem, descs)
         dropped += tooLong              // longer than a slot
-        // descs[:n] say where the packets are, and how long. Change them here.
-        sent, err := tx.TransmitFrom(mem, descs[:n])
-        if err != nil {
+        // descs[:n] say where the packets are, and how long, also with an error. Change them here.
+        sent, txErr := tx.TransmitFrom(mem, descs[:n])
+        dropped += n - sent             // no room now; this program does not try again
+        if err := errors.Join(rxErr, txErr); err != nil {
                 return err
         }
-        dropped += n - sent             // no room now; this program does not try again
 }
 ```
 
