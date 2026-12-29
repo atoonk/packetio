@@ -19,7 +19,10 @@ type intelRing struct {
 	early, null               bool // freed before it was sent; freed a null pointer
 }
 
-const step = 32 // tx_rs_thresh
+const (
+	step    = 32 // tx_rs_thresh
+	mayKeep = 62 // finished frames: with 63 the driver is asked for 32
+)
 
 func newIntelRing(n int) *intelRing {
 	r := &intelRing{done: make([]bool, n), asked: make([]bool, n), frame: make([]int, n), sent: map[int]bool{},
@@ -151,7 +154,7 @@ func TestCleanupThatMiscounts(t *testing.T) {
 				wrong++
 			}
 			bad, kept := run(seed, func(held int) (int, bool) { _, most, ok := q.poke(held); return most, ok })
-			if bad || kept >= 2*step {
+			if bad || kept > mayKeep {
 				t.Fatalf("%s, seed %d: went wrong %v, and at the end %d finished frames were kept", name, seed, bad, kept)
 			}
 		}
@@ -165,6 +168,7 @@ func TestCleanupThatMiscounts(t *testing.T) {
 // started, after the card has sent them all.
 func TestCleanupAroundAStep(t *testing.T) {
 	q := Queue{TxCleanup: true, TxCleanupPart: true}
+	kept := 0
 	for name, cleanup := range map[string]func(*intelRing, int) int{"simple": (*intelRing).simple, "full": (*intelRing).full} {
 		for _, frames := range []int{1, 30, 31, 32, 33, 62, 63, 64, 65, 95, 96, 97, 126} {
 			r := newIntelRing(128)
@@ -178,9 +182,49 @@ func TestCleanupAroundAStep(t *testing.T) {
 					left -= cleanup(r, most)
 				}
 			}
-			if r.wrong() || left >= 2*step {
+			if r.wrong() || left > mayKeep {
 				t.Errorf("%s, %d frames: wrong %v, and %d are kept", name, frames, r.wrong(), left)
 			}
+			kept = max(kept, left)
+		}
+	}
+	if kept != mayKeep {
+		t.Errorf("at most %d are kept, and the documentation says up to %d", kept, mayKeep)
+	}
+}
+
+// With offloads a packet can take a second descriptor, for what the card is to compute, so 31
+// descriptors may be fewer than 31 frames. Asked for all whole steps of 32 frames, the driver
+// then goes on to a descriptor that is not in use. That is why cleanupMost asks for fewer, also
+// if without offloads some more could be had: which way a queue goes the driver does not say.
+func TestCleanupWithTwoDescriptorsAPacket(t *testing.T) {
+	q := Queue{TxCleanup: true, TxCleanupPart: true}
+	for name, ask := range map[string]func(held int) int{
+		"cleanupMost": func(held int) int { _, most, _ := q.poke(held); return most },
+		"whole steps": func(held int) int { return held - held%step },
+	} {
+		wrong := 0
+		for frames := 1; frames <= 63; frames++ {
+			r := newIntelRing(128)
+			for i := range frames {
+				if i != step/2 { // one needs nothing computed
+					r.put(0)
+				}
+				r.put(i + 1)
+			}
+			r.run(2 * frames)
+			left := frames
+			for range 5 {
+				if most := ask(left); most > 0 {
+					left -= r.full(most)
+				}
+			}
+			if r.wrong() {
+				wrong++
+			}
+		}
+		if (wrong > 0) != (name == "whole steps") {
+			t.Errorf("%s: wrong for %d numbers of frames", name, wrong)
 		}
 	}
 }

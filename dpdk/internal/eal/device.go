@@ -712,6 +712,10 @@ func TxCleanupMiscounts(driver string) bool {
 // cleanupMost is how many frames to ask such a driver for when it has held of them. It goes
 // on only while it has freed fewer, so with 31 left out it never looks when fewer than 32 are
 // out. Zero is not to ask: to the driver it would mean all.
+//
+// Up to 62 can be left: without offloads the driver only frees whole 32s of what it is asked
+// for, and 62 held is to ask for 31. All whole 32s of held would do there, but not with
+// offloads. A packet can take two descriptors then, and 31 of those are fewer than 31 frames.
 func cleanupMost(held int) int { return max(held-31, 0) }
 
 // TxEmptyBurstHelps reports whether this driver frees finished frames in a burst
