@@ -175,12 +175,12 @@ func (s *fakeSender) ready(n int) {
 	fakeport.Took() // forget what an earlier test left there
 }
 
-func (s *fakeSender) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, n uint64, fault count.Fault) {
+func (s *fakeSender) SendDescs(descs []packetio.Desc, scratch []uint64, out int) (valid, sent int, n uint64, fault count.Fault) {
 	if s.pmd.adverse != nil {
 		sentInC++
 		fakeport.Drive(s.pmd.adverse)
 		defer fakeport.Drive(nil)
-		return s.c.SendDescs(descs, scratch)
+		return s.c.SendDescs(descs, scratch, out)
 	}
 	good := len(descs)
 	if s.pmd.ring.size > 0 {
@@ -188,13 +188,13 @@ func (s *fakeSender) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, 
 		// the port takes nothing of tells, and leaves nothing behind.
 		fakeport.Accept(0)
 		fakeport.Took()
-		s.c.SendDescs(descs, scratch)
+		s.c.SendDescs(descs, scratch, out)
 		offered, _ := fakeport.Took()
 		good = len(offered)
 	}
 	s.ready(good)
 	sentInC++
-	valid, sent, n, fault = s.c.SendDescs(descs, scratch)
+	valid, sent, n, fault = s.c.SendDescs(descs, scratch, out)
 	offered, taken := fakeport.Took()
 	if len(offered) != valid {
 		s.pmd.fault = fmt.Errorf("%d descriptors were good and the driver was offered %d", valid, len(offered))
@@ -310,7 +310,7 @@ func TestSendInCDoesNotBelieveALyingDriver(t *testing.T) {
 	fakeport.Lie(true)
 	defer fakeport.Lie(false)
 	d := []packetio.Desc{{Addr: uint64(r.l.DataStart()), Len: 60}}
-	if valid, sent, n, fault := tx.SendDescs(d, make([]uint64, 1)); valid != 1 || sent != 0 || n != 0 || fault != count.TooMany {
+	if valid, sent, n, fault := tx.SendDescs(d, make([]uint64, 1), 0); valid != 1 || sent != 0 || n != 0 || fault != count.TooMany {
 		t.Errorf("%d good, %d sent, %d bytes, fault %d; want 1, 0, 0 and %d", valid, sent, n, fault, count.TooMany)
 	}
 }
@@ -592,7 +592,7 @@ func TestSendInCNeverOffersMoreThanABurstCanCount(t *testing.T) {
 		descs[i] = packetio.Desc{Addr: uint64(r.l.DataStart()), Len: 60}
 	}
 	fakeport.Accept(1 << 16)
-	valid, sent, bytes, _ := tx.SendDescs(descs, make([]uint64, n))
+	valid, sent, bytes, _ := tx.SendDescs(descs, make([]uint64, n), 0)
 	offered, _ := fakeport.Took()
 	if valid != 1<<16-1 || sent != valid || bytes != uint64(sent)*60 || len(offered) != valid {
 		t.Errorf("valid %d, sent %d, %d bytes, offered %d", valid, sent, bytes, len(offered))

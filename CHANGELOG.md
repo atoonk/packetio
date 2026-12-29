@@ -51,16 +51,19 @@ that the driver may still have. It looks for these:
 
 - packets taken out of the middle of a batch
 - the first packet that the driver refused, but has freed
-- more buffers freed or received than the driver can have, compared once at the end of a
-  call when receiving
+- more buffers freed or received than the driver can have. When sending this is compared
+  before each batch, after the callback of `SendFunc` has run, and when receiving once at
+  the end of a call
 - a count above what was asked for or offered, sending or receiving
 - an address that is not one of the queue's own buffers
 - a packet in a chain of buffers that does not add up
 
-It compares numbers, and does not know which buffers the driver has. So it does not see
-one freed twice while another is kept, or a freed packet behind the first refused one,
-until the number is wrong. For sending, a build with `-tags packetio_checked` looks for
-those as well. If a frame has been sent again before the driver frees it a second time,
+**The normal build goes by the number of buffers, and that can be fooled.** Say packets A
+and B are with the driver, and it frees A twice and keeps B. Two went out and two came
+back, so the queue sees nothing wrong, and may write two new packets into the one frame. For
+sending, a build with `-tags packetio_checked` knows which buffers the driver has. It finds
+this, and a freed packet behind the first refused one. Use it to test a driver that you do
+not trust yet. If a frame has been sent again before the driver frees it a second time,
 nobody can tell. Once `Transmit` has sent something, a freed frame may also be one of
 another queue of the device, because `Transmit` can send those.
 
@@ -73,7 +76,7 @@ queue. Like the rest of a queue it is for the goroutine that uses the queue, and
 that watches it.
 
 These checks have a price for programs that use neither of the new calls as well. With
-DPDK's null driver and 64 packets a batch, `SendFunc` needs 221 instructions a packet
+DPDK's null driver and 64 packets a batch, `SendFunc` needs 222 instructions a packet
 instead of 218, `Alloc`, `Transmit` and `Complete` together 278 instead of 274, and
 receiving 185 instead of 177. With 8 packets a batch it is about 6% more.
 

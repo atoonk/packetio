@@ -80,10 +80,10 @@ int main(void)
 		n_given = N;
 		pio_rx_copy(&ri, mem, sizeof(mem), into, N, N, N, mbufs);
 		EXPECT(ri.got == N && ri.seen == 0 && ri.n == 0 && at.head == at.tail);
-		pio_tx_send(&t, out, N, mbufs);
+		pio_tx_send(&t, out, N, mbufs, 0);
 		EXPECT(t.sent == 0 && t.valid == 0);
 		/* And a good length, so that only the address is wrong. */
-		pio_tx_send(&t, &(struct pio_desc){ .addr = bad[k], .len = 60 }, 1, mbufs);
+		pio_tx_send(&t, &(struct pio_desc){ .addr = bad[k], .len = 60 }, 1, mbufs, 0);
 		EXPECT(t.sent == 0 && t.valid == 0);
 		if (bad[k] >= sizeof(mem)) {
 			pio_tx_copy(&t, mem, sizeof(mem), &(struct pio_desc){ .addr = bad[k], .len = 60 },

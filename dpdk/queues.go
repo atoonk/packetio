@@ -325,6 +325,11 @@ func (q *TxQueue) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 // Nor does that ring give anything back: its driver may still use what it says is free.
 // All frames it has, those of receive queues too, stay counted in NumInFlight until the
 // device is closed.
+//
+// A driver can break the rules and not be noticed. If it frees one buffer twice and keeps
+// another, the number of buffers is right, and one of them may then be used for two packets. A
+// build with -tags packetio_checked finds this when sending, because it knows which buffers
+// the driver has.
 func (q *TxQueue) Err() error {
 	if q.closed.Load() {
 		return packetio.ErrClosed

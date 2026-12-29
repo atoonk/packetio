@@ -18,25 +18,6 @@
 #include <emmintrin.h>
 #endif
 
-/* pio_tx_offer has the driver take the first of n packets, and says how many it took. Not
- * all drivers can be offered any number in one call: see most. */
-static inline uint32_t pio_tx_offer(struct pio_tx *t, uint64_t *mbufs, uint32_t n)
-{
-	uint32_t sent = 0, want, k;
-
-	t->fault = 0;
-	do {
-		want = RTE_MIN(n - sent, t->most);
-		k = rte_eth_tx_burst(t->port, t->queue, (struct rte_mbuf **)mbufs + sent, want);
-		if (unlikely(k > want)) {
-			t->fault = PIO_TX_TOO_MANY;
-			break;
-		}
-		sent += k;
-	} while (unlikely(k == want && sent < n));
-	return sent;
-}
-
 static inline struct pio_index *pio_at(uint64_t index)
 {
 	return (struct pio_index *)(uintptr_t)index;
@@ -90,12 +71,39 @@ static inline int pio_tx_excess(const struct pio_tx *t, uint32_t out, uint32_t s
 	return t->returned && (pio_tx_tail(t) - at->head > out + sent || pio_overflowed(at));
 }
 
+/* pio_tx_offer has the driver take the first of n packets, and says how many it took. Not
+ * all drivers can be offered any number in one call: see most. Between two calls it looks at
+ * the returned ring: what the driver takes next could make a wrong number a possible one again.
+ * out is as for pio_tx_excess. Tx.offer in queue.go is the same. */
+static inline uint32_t pio_tx_offer(struct pio_tx *t, uint64_t *mbufs, uint32_t n, uint32_t out)
+{
+	uint32_t sent = 0, want, k;
+
+	t->fault = 0;
+	for (;;) {
+		want = RTE_MIN(n - sent, t->most);
+		k = rte_eth_tx_burst(t->port, t->queue, (struct rte_mbuf **)mbufs + sent, want);
+		if (unlikely(k > want)) {
+			t->fault = PIO_TX_TOO_MANY;
+			break;
+		}
+		sent += k;
+		if (likely(k < want || sent == n))
+			break;
+		if (unlikely(pio_tx_excess(t, out, sent))) {
+			t->fault = PIO_TX_EXCESS;
+			break;
+		}
+	}
+	return sent;
+}
+
 /* How far ahead mbufs are fetched. They were last written when the driver
  * freed them, a ring ago. */
 #define PIO_TX_AHEAD 4
 
 void pio_tx_send(struct pio_tx *t, const struct pio_desc *descs, uint32_t n,
-		 uint64_t *mbufs)
+		 uint64_t *mbufs, uint32_t out)
 {
 	const uint64_t stride = t->f.stride, inv = t->f.inv;
 	const uint64_t region_len = t->f.region_len;
@@ -165,11 +173,13 @@ void pio_tx_send(struct pio_tx *t, const struct pio_desc *descs, uint32_t n,
 	sent = t->fault = 0;
 	before = pio_tx_tail(t);
 	if (i > 0)
-		sent = pio_tx_offer(t, mbufs, i);
+		sent = pio_tx_offer(t, mbufs, i, out);
 	t->sent = sent;
 	if (sent < i && likely(!t->fault)) {
 		if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
 			t->fault = PIO_TX_FREED;
+		else if (unlikely(pio_tx_excess(t, out, sent)))
+			t->fault = PIO_TX_EXCESS;
 		for (k = sent; k < i; k++)
 			if (unlikely(mbufs[k] != mbuf0 + pio_frame_of(descs[k].addr, stride, inv)))
 				t->fault = PIO_TX_MIXED;
@@ -225,7 +235,7 @@ uint32_t pio_tx_frames(struct pio_tx *t, const uint64_t *frames, const uint32_t 
 	}
 
 	before = pio_tx_tail(t);
-	sent = pio_tx_offer(t, mbufs, n);
+	sent = pio_tx_offer(t, mbufs, n, pio_out(c));
 	if (sent < n) {
 		if (likely(!t->fault)) {
 			if (unlikely(pio_tx_freed(t, mbufs[sent], before)))
@@ -305,8 +315,7 @@ void pio_rx_recv(struct pio_rx *r, struct pio_desc *out, uint32_t max,
 		len = m->data_len;
 		flags = m->ol_flags;
 		/* What queue.go's describe refuses, by the same arithmetic. */
-		if (unlikely(m->nb_segs != 1 || (flags & PIO_ELSEWHERE) || m->buf_addr != m + 1 ||
-			     within >= buf_len ||
+		if (unlikely(m->nb_segs != 1 || (flags & PIO_ELSEWHERE) || m->buf_addr != m + 1 || within >= buf_len ||
 			     (uint64_t)len - 1 >= buf_len - within)) {
 			mbufs[refused++] = mbufs[i];
 			continue;
@@ -513,7 +522,7 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 	t->valid = i;
 	before = pio_tx_tail(t);
 	if (i > 0)
-		sent = pio_tx_offer(t, mbufs, i);
+		sent = pio_tx_offer(t, mbufs, i, pio_out(c) - reuse);
 	if (sent < i) {
 		if (likely(!t->fault)) {
 			excess = pio_tx_excess(t, pio_out(c) - reuse, sent);
@@ -601,8 +610,7 @@ void pio_rx_copy(struct pio_rx_into *r, uint8_t *mem, uint64_t mem_len,
 		len = m->data_len;
 		flags = m->ol_flags;
 		/* What queue.go's describe refuses. */
-		if (unlikely((uint16_t)(rearm >> 32) != 1 || (flags & PIO_ELSEWHERE) || m->buf_addr != m + 1 ||
-			     len == 0 || within + len > buf_len))
+		if (unlikely((uint16_t)(rearm >> 32) != 1 || (flags & PIO_ELSEWHERE) || m->buf_addr != m + 1 || len == 0 || within + len > buf_len))
 			break;
 		bytes += len;
 		if (unlikely(len > d->len)) {

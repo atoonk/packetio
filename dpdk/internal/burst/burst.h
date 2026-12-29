@@ -60,9 +60,9 @@ struct pio_tx {
 	uint32_t most;       /* packets the driver can be offered in one call */
 };
 
-/* What is in fault after the next three functions, of which pio_tx_send leaves the last
- * one to its caller. They have then counted nothing of the batch, and none of its frames may be used
- * again. count.Fault has the same numbers. */
+/* What is in fault after the next three functions. They have then counted nothing of
+ * the batch, and none of its frames may be used again. count.Fault has the same
+ * numbers. */
 #define PIO_TX_MIXED    1 /* the packets it took are not the first ones */
 #define PIO_TX_FREED    2 /* it has freed the first one that it did not take */
 #define PIO_TX_TOO_MANY 3 /* it says it took more than it was offered; sent is without that call */
@@ -72,9 +72,9 @@ struct pio_tx {
  * the driver in one burst. It stops at the first descriptor that does not name
  * a packet inside one buffer, and offers those before it. It looks at no more
  * than UINT16_MAX, which no queue is deep enough to reach. mbufs is scratch for
- * n addresses. Neither array is kept. */
+ * n addresses, and out how many mbufs the driver has or has freed. Neither array is kept. */
 void pio_tx_send(struct pio_tx *t, const struct pio_desc *descs, uint32_t n,
-		 uint64_t *mbufs);
+		 uint64_t *mbufs, uint32_t out);
 
 /* pio_tx_count is count.Tx, field for field. */
 struct pio_tx_count {

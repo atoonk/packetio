@@ -316,7 +316,7 @@ func TestOffloadRefusalConservesFrames(t *testing.T) {
 // countingSender counts the batches it is given and sends none.
 type countingSender int
 
-func (c *countingSender) SendDescs(descs []packetio.Desc, _ []uint64) (int, int, uint64, count.Fault) {
+func (c *countingSender) SendDescs(descs []packetio.Desc, _ []uint64, _ int) (int, int, uint64, count.Fault) {
 	*c++
 	return len(descs), 0, 0, 0
 }

@@ -442,10 +442,11 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 		// it for some batches and C for the others.
 		pmd := eal.Queue{Port: d.port, Index: uint16(pmdIdx), TxCleanup: eal.TxCleanupWorks(d.info.Driver),
 			TxCleanupPart: eal.TxCleanupMiscounts(d.info.Driver),
-			TxEmptyBurst:  eal.TxEmptyBurstHelps(d.info.Driver), TxMost: eal.TxBurstMost(d.info.Driver)}
+			TxEmptyBurst:  eal.TxEmptyBurstHelps(d.info.Driver)}
+		most := eal.TxBurstMost(d.info.Driver)
 		tx := burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
 			len(d.region.Bytes), d.layout, s.pool.VA)
-		tx.Most(pmd.TxMost)
+		tx.Most(most)
 		returned, at := s.pool.Returned.Raw()
 		tx.Reuse(returned, at, d.region.VA+uint64(d.layout.MbufOffset(s.first*d.layout.Stride)),
 			s.frames*d.layout.Stride)
@@ -454,7 +455,7 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,
 			Name:     d.queueName("transmit", pmdIdx),
 			Returned: s.pool.Returned, PMD: pmd,
-			Most:      pmd.TxMost,
+			Most:      most,
 			Checksums: d.txChecksums, TSO: d.tso,
 			Sender: tx, Framer: tx, Copier: tx,
 		})

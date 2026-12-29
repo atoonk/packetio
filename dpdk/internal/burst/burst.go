@@ -95,12 +95,12 @@ func NewTx(port, index uint16, region uint64, size int, l mbuf.Layout, poolVA ui
 }
 
 // SendDescs implements queue.DescSender.
-func (t *Tx) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, bytes uint64, fault count.Fault) {
+func (t *Tx) SendDescs(descs []packetio.Desc, scratch []uint64, out int) (valid, sent int, bytes uint64, fault count.Fault) {
 	if len(descs) == 0 || len(scratch) < len(descs) {
 		return 0, 0, 0, 0
 	}
 	C.pio_tx_send(&t.c, (*C.struct_pio_desc)(unsafe.Pointer(&descs[0])),
-		C.uint32_t(len(descs)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])))
+		C.uint32_t(len(descs)), (*C.uint64_t)(unsafe.Pointer(&scratch[0])), C.uint32_t(out))
 	return int(t.c.valid), int(t.c.sent), uint64(t.c.bytes), count.Fault(t.c.fault)
 }
 

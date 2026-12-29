@@ -663,10 +663,6 @@ type Queue struct {
 	// TxEmptyBurst says that Poke is to send a burst of nothing; see
 	// TxEmptyBurstHelps.
 	TxEmptyBurst bool
-
-	// TxMost is how many packets the driver can be offered in one call; see
-	// TxBurstMost.
-	TxMost int
 }
 
 // TxBurstMost is how many packets this driver can be offered in one call. net_memif counts
@@ -724,24 +720,14 @@ func cleanupMost(held int) int { return max(held-31, 0) }
 // all in an empty burst.
 func TxEmptyBurstHelps(driver string) bool { return driver == "net_bnxt" }
 
-// TxBurst hands mbuf addresses to the driver and returns how many it took. If the driver
-// says that it took more than it was offered, the result is ^n, below zero, with n from the
-// calls before that one.
+// TxBurst hands mbuf addresses to the driver in one call, no more than TxBurstMost, and
+// returns how many it says it took.
 func (q Queue) TxBurst(mbufs []uint64) int {
-	sent := 0
-	for sent < len(mbufs) {
-		want := min(len(mbufs)-sent, q.TxMost)
-		n := int(C.pio_tx_burst(C.uint16_t(q.Port), C.uint16_t(q.Index),
-			(*C.uint64_t)(unsafe.Pointer(&mbufs[sent])), C.uint16_t(want)))
-		if n > want {
-			return ^sent
-		}
-		sent += n
-		if n < want || n == 0 {
-			break
-		}
+	if len(mbufs) == 0 {
+		return 0
 	}
-	return sent
+	return int(C.pio_tx_burst(C.uint16_t(q.Port), C.uint16_t(q.Index),
+		(*C.uint64_t)(unsafe.Pointer(&mbufs[0])), C.uint16_t(len(mbufs))))
 }
 
 // RxBurst fills out with received mbuf addresses and returns how many.

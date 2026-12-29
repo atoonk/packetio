@@ -23,8 +23,8 @@ import (
 type PMD interface {
 	// TxBurst hands mbuf addresses to the driver and returns how many it
 	// accepted, always a prefix. The driver owns those buffers until it frees
-	// them, which it does into the mempool each mbuf names. ^n, below zero, is n and
-	// then a count that cannot be.
+	// them, which it does into the mempool each mbuf names. It is one call of the driver,
+	// with no more packets than Config.Most.
 	TxBurst(mbufs []uint64) int
 
 	// RxBurst fills out with the addresses of received mbufs and returns how
@@ -50,12 +50,12 @@ type PMD interface {
 // It stops at the first descriptor transmit would refuse, and valid is how many
 // came before that one. sent is how many of those the driver took, and bytes
 // what is in them. scratch has room for as many addresses as there are
-// descriptors. Neither slice is kept.
+// descriptors, and out is how many frames are in flight. Neither slice is kept.
 //
 // With a fault, here and in the next two, sent is what the driver says, and scratch the
 // batch as it left it.
 type DescSender interface {
-	SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, bytes uint64, fault count.Fault)
+	SendDescs(descs []packetio.Desc, scratch []uint64, out int) (valid, sent int, bytes uint64, fault count.Fault)
 }
 
 // FrameSender sends packets that are in the queue's own frames, so there is
@@ -584,21 +584,13 @@ func (t *Tx) Transmit(descs []packetio.Desc) int {
 
 // transmitShared is transmit for frames that may be the caller's or another queue's.
 func (t *Tx) transmitShared(descs []packetio.Desc, offs []packetio.Offload) (gone int, err error) {
-	// If the driver has freed more than it had, that ends the queue here. Later it might not
-	// show: a frame that was freed twice and is now sent again looks like it has come back.
-	//
-	// The same goes for a frame of another queue that comes back while this one has only sent
-	// its own: after this batch it might be one that was sent.
 	if t.closed.Load() {
 		return 0, packetio.ErrClosed
 	}
-	n := t.cfg.Returned.Len()
-	if more := n > int(t.Stats.InFlight.Load()); (more || !t.shared && n > 0) && !t.failed() {
-		if more {
-			t.fail(errFreedMore)
-		} else {
-			t.waitingOwn(n)
-		}
+	// If this queue has only sent its own frames so far, a frame of another queue that comes
+	// back is one that it did not send. After this batch it might be one that it did.
+	if !t.shared && t.cfg.Returned.Len() > 0 && !t.failed() {
+		t.waitingOwn()
 	}
 	was := t.shared
 	t.shared = true
@@ -698,6 +690,27 @@ func (t *Tx) applyOffload(m int, o packetio.Offload, packet []byte) error {
 	return nil
 }
 
+// mayOffer is whether the driver may be given a batch. Everything that hands it one asks this
+// directly before, when no code of the caller's can run any more.
+//
+// It looks at what the driver has freed. If that is more than it had, or in the checked build
+// something it did not have, the queue ends here. After the batch the number might be a possible
+// one, and a frame that was freed twice and is sent again looks like it has come back.
+func (t *Tx) mayOffer() bool {
+	if t.closed.Load() {
+		return false
+	}
+	n := t.cfg.Returned.Len()
+	if t.failed() {
+		return false
+	}
+	if n > int(t.Stats.InFlight.Load()) {
+		t.fail(errFreedMore)
+		return false
+	}
+	return t.allLent(n)
+}
+
 // transmit offers the driver as many of descs as there is room for. sent is how many it
 // took, and gone how many frames are not the caller's any more. The two differ only when
 // the queue fails in this call.
@@ -708,14 +721,11 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 	// A dead queue takes nothing more. Handing the driver frames after an
 	// ownership violation would only grow the set of frames nobody can
 	// account for, and the caller was promised a failed queue stays failed.
-	if t.closed.Load() || t.failed() {
+	if !t.mayOffer() {
 		return 0, 0, t.Dead()
 	}
 	if len(descs) == 0 {
 		return 0, 0, nil
-	}
-	if pool.Checked() && !t.allLent(t.cfg.Returned.Len()) {
-		return 0, 0, t.state()
 	}
 	n := min(len(descs), room)
 	if n == 0 {
@@ -730,10 +740,7 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 		// A copy, because what goes into C has to be on the heap: without it
 		// every caller with a batch on its stack would allocate.
 		copy(t.batch, descs[:n])
-		valid, sent, bytes, fault := t.cfg.Sender.SendDescs(t.batch[:n], t.mbufs[:n])
-		if fault == 0 && sent < valid && t.excess(sent) {
-			fault = count.Excess
-		}
+		valid, sent, bytes, fault := t.cfg.Sender.SendDescs(t.batch[:n], t.mbufs[:n], int(t.Stats.InFlight.Load()))
 		if fault != 0 {
 			return t.brokenDescs(fault, descs, sent, valid), valid, t.state()
 		}
@@ -783,11 +790,11 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 		return 0, 0, refused
 	}
 
-	sent = t.cfg.PMD.TxBurst(t.mbufs[:built])
-	if fault := t.fault(descs, sent, built); fault != 0 {
-		if sent < 0 {
-			sent = ^sent
-		}
+	sent, fault := t.offer(t.mbufs[:built])
+	if fault == 0 {
+		fault = t.fault(descs, sent, built)
+	}
+	if fault != 0 {
 		return t.brokenDescs(fault, descs, sent, built), built, t.state()
 	}
 	for i := sent; i < built; i++ {
@@ -796,15 +803,36 @@ func (t *Tx) transmit(descs []packetio.Desc, offs []packetio.Offload, room int) 
 	return t.recordBurst(built, sent, bytes, refused)
 }
 
+// offer has the driver take the first of mbufs, in several calls if it cannot be offered all
+// in one, and returns how many it took. Between two calls it looks at the returned ring for the
+// same reason as mayOffer. pio_tx_offer in burst.c is the same.
+func (t *Tx) offer(mbufs []uint64) (sent int, fault count.Fault) {
+	most := t.cfg.Most
+	if most <= 0 {
+		most = len(mbufs)
+	}
+	for {
+		want := min(len(mbufs)-sent, most)
+		n := t.cfg.PMD.TxBurst(mbufs[sent : sent+want])
+		if n < 0 || n > want {
+			return sent, count.TooMany
+		}
+		sent += n
+		if n < want || sent == len(mbufs) {
+			return sent, 0
+		}
+		if t.excess(sent) {
+			return sent, count.Excess
+		}
+	}
+}
+
 // fault looks at a burst of built packets that the driver says it took sent of. No frame
 // that is offered is in the returned ring, unless the driver put it there in this burst, or
 // has freed it twice. burst.c looks for the same faults in the batches C sends, and says why.
 // It only searches what came into the ring during the burst, and this the whole ring. Change both:
 // TestDriverThatDoesNotKeepToAPrefix and those after it have both send.
 func (t *Tx) fault(descs []packetio.Desc, sent, built int) count.Fault {
-	if sent < 0 || sent > built {
-		return count.TooMany
-	}
 	if sent == built {
 		return 0
 	}
@@ -1231,8 +1259,8 @@ func (t *Tx) collect(n int) []uint64 {
 
 // waitingOwn ends the queue unless the n mbufs that wait in the returned ring are those of
 // its own frames.
-func (t *Tx) waitingOwn(n int) {
-	a, b := t.cfg.Returned.front(n)
+func (t *Tx) waitingOwn() {
+	a, b := t.cfg.Returned.front(t.cfg.Returned.Len())
 	for _, vas := range [2][]uint64{a, b} {
 		for _, va := range vas {
 			if _, ok := t.ownFrame(va); !ok {
@@ -1282,8 +1310,7 @@ func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, erro
 	built, bad := t.buildFrames(frames, work.lens, build)
 
 	sent, gone := 0, 0
-	if bad == 0 && built > 0 && !t.closed.Load() && !t.failed() &&
-		(!pool.Checked() || t.allLent(t.cfg.Returned.Len())) {
+	if bad == 0 && built > 0 && t.mayOffer() {
 		// build may have sent something itself, and then there is less room.
 		if offer := min(built, t.roomForOwn(0)); offer > 0 {
 			n, fault := t.cfg.Framer.SendFrames(frames[:offer], work.lens[:offer], work.mbufs[:offer], &t.Stats.Tx)

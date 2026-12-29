@@ -60,7 +60,7 @@ func (t *Tx) copyFrames(mem []byte, from []packetio.Desc) (int, error) {
 	reuse := min(n, freed)
 	t.Complete(freed - reuse)
 	switch {
-	case t.failed():
+	case !t.mayOffer():
 		return 0, nil
 	case n > 0:
 	case batch.CheckFrom(mem, 0, from[0], t.room()) != nil: // that is why, and not the queue

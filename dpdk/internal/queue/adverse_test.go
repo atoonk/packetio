@@ -243,7 +243,14 @@ func TestDriverThatTakesTooMany(t *testing.T) {
 func TestWhatIsKnownAfterAnImpossibleCount(t *testing.T) {
 	r := newRig(t, 64)
 	q := r.tx(t, poolA, 0, 64, 64)
-	r.pmd.adverse = func([]uint64) int { return ^10 }
+	q.cfg.Most = 5
+	calls := 0
+	r.pmd.adverse = func(m []uint64) int {
+		if calls++; calls == 3 {
+			return len(m) + 1
+		}
+		return len(m)
+	}
 	n, err := numbered["SendFunc"](r, q, make([]uint64, 16))
 	failed(t, r, q, 0, n, 10, err, "took more packets than the 16")
 }
@@ -257,12 +264,53 @@ func TestWhatIsKnownWhenALaterCallRearranges(t *testing.T) {
 				r := newRig(t, 64)
 				q := r.tx(t, poolA, 0, 64, 64)
 				q.cfg.Most = 5
-				r.pmd.adverse = func(m []uint64) int { m[14], m[15] = m[15], m[14]; return taken }
+				left := taken
+				r.pmd.adverse = func(m []uint64) int {
+					n := min(left, len(m))
+					if left -= n; n < len(m) {
+						m[3], m[4] = m[4], m[3]
+					}
+					return n
+				}
 				n, err := send(r, q, make([]uint64, 16))
 				failed(t, r, q, 0, n, known, err, "out of the middle")
 			})
 		}
 	}
+}
+
+// The driver frees a frame twice, and before the queue looks again another packet is sent. The
+// number that came back is then a possible one. So the queue looks before each batch, after
+// all code of the caller's has run.
+func TestWhatTheCallbackSendsHidesNothing(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for name, send := range numbered {
+			for _, csum := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s, checksums %v", name, csum), func(t *testing.T) {
+					r := build(t, 64)
+					q := r.txOffload(t, poolA, 0, 64, 16, csum, false)
+					calls := 0
+					r.pmd.adverse = func(m []uint64) int {
+						if calls++; calls == 1 {
+							r.pmd.free(m[0])
+							r.pmd.free(m[0])
+						}
+						return len(m)
+					}
+					n, err := q.SendFunc(1, func(int, []byte) int {
+						send(r, q, make([]uint64, 1))
+						return 60
+					})
+					if n != 0 || !errors.Is(err, packetio.ErrQueueFailed) || calls != 1 || q.Stats.Packets.Load() != 1 {
+						t.Errorf("sent %d in %d calls of the driver, %v", n, calls, err)
+					}
+					if ds := q.Alloc(2); len(ds) != 0 {
+						t.Errorf("a failed queue gave %v", ds)
+					}
+				})
+			}
+		}
+	})
 }
 
 // A driver may receive in groups of eight, so it is asked for no fewer, and the rest
