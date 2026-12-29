@@ -117,7 +117,7 @@ card had sent it. The default was not affected.
 **dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it
 never returned in some versions of DPDK, among them 23.11.0. Larger batches go in
 several calls. The same goes for `net_failsafe` and `net_bonding`, which can have a memif
-below them.
+below them. `Batches` in the statistics counts each of these calls.
 
 **Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the

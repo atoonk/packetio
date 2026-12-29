@@ -910,9 +910,17 @@ func (t *Tx) broken(why count.Fault, sent, n int, length func(i int) uint32) int
 	if sent > 0 {
 		t.Stats.Packets.Add(uint64(sent))
 		t.Stats.Bytes.Add(bytes)
-		t.Stats.Batches.Add(1)
+		t.Stats.Batches.Add(t.calls(sent))
 	}
 	return sent
+}
+
+// calls is in how many calls the driver took sent packets: all but the last of them whole.
+func (t *Tx) calls(sent int) uint64 {
+	if most := t.cfg.Most; most > 0 && sent > most {
+		return uint64((sent + most - 1) / most)
+	}
+	return 1
 }
 
 // brokenDescs is broken for a batch of descriptors.
@@ -938,7 +946,7 @@ func (t *Tx) recordBurst(descs []packetio.Desc, built, sent int, bytes uint64, r
 		t.Stats.InFlight.Add(int64(sent))
 		t.Stats.Packets.Add(uint64(sent))
 		t.Stats.Bytes.Add(bytes)
-		t.Stats.Batches.Add(1)
+		t.Stats.Batches.Add(t.calls(sent))
 	}
 	if gone = t.gone(sent, built); gone != sent {
 		return sent, gone, t.state()

@@ -42,6 +42,10 @@ func batchInSeveralCalls(t *testing.T, build func(testing.TB, int) *rig) {
 					if n, err := send(r, q, nums); n != want || !slices.Equal(got, nums[:want]) || err != nil {
 						t.Fatalf("batch %d, room %d: sent %d, %v", batch, room, n, err)
 					}
+					took := (want + most - 1) / most // calls of which the driver took something
+					if n := q.Stats.Batches.Load(); n != uint64(took) {
+						t.Fatalf("batch %d, room %d: %d batches in calls of %v, want %d", batch, room, n, calls, took)
+					}
 					if slices.Max(calls) > most || q.NumInFlight() != want {
 						t.Fatalf("batch %d, room %d: calls of %v, %d in flight", batch, room, calls, q.NumInFlight())
 					}

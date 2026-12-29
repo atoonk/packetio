@@ -98,6 +98,12 @@ static inline uint32_t pio_tx_offer(struct pio_tx *t, uint64_t *mbufs, uint32_t 
 	return sent;
 }
 
+/* In how many calls the driver took sent packets: all but the last of them whole. */
+static inline uint32_t pio_tx_calls(const struct pio_tx *t, uint32_t sent)
+{
+	return likely(sent <= t->most) ? sent > 0 : (sent - 1) / t->most + 1;
+}
+
 /* How far ahead mbufs are fetched. They were last written when the driver
  * freed them, a ring ago. */
 #define PIO_TX_AHEAD 4
@@ -254,7 +260,7 @@ uint32_t pio_tx_frames(struct pio_tx *t, const uint64_t *frames, const uint32_t 
 
 	pio_count(&c->packets, sent);
 	pio_count(&c->bytes, bytes);
-	pio_count(&c->batches, sent > 0);
+	pio_count(&c->batches, pio_tx_calls(t, sent));
 	pio_count((uint64_t *)&c->in_flight, (uint64_t)sent);
 	return sent;
 }
@@ -561,7 +567,7 @@ uint32_t pio_tx_copy(struct pio_tx *t, const uint8_t *mem, uint64_t mem_len,
 
 	pio_count(&c->packets, sent);
 	pio_count(&c->bytes, bytes);
-	pio_count(&c->batches, sent > 0);
+	pio_count(&c->batches, pio_tx_calls(t, sent));
 	pio_count(&c->completed, reuse);
 	pio_count((uint64_t *)&c->in_flight, (uint64_t)sent - reuse);
 	return sent;
