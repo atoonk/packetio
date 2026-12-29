@@ -116,11 +116,13 @@ func TestDriverThatDoesNotKeepToAPrefix(t *testing.T) {
 		"the third":        func(i int) bool { return i == 2 },
 		"the last but one": func(i int) bool { return i == 14 },
 	} {
-		t.Run(name, func(t *testing.T) { driverThatDoesNotKeepToAPrefix(t, refuses) })
+		t.Run(name, func(t *testing.T) { driverThatDoesNotKeepToAPrefix(t, refuses, 8) })
+		// Then TransmitFrom takes the whole batch from what the driver has freed.
+		t.Run(name+", all used again", func(t *testing.T) { driverThatDoesNotKeepToAPrefix(t, refuses, 0) })
 	}
 }
 
-func driverThatDoesNotKeepToAPrefix(t *testing.T, refuses func(i int) bool) {
+func driverThatDoesNotKeepToAPrefix(t *testing.T, refuses func(i int) bool, complete int) {
 	eachNumbered(t, func(t *testing.T, r *rig, q *Tx, send func(*rig, *Tx, []uint64) (int, error)) {
 		refusing, refused := false, 0
 		r.pmd.adverse = func(mbufs []uint64) int {
@@ -145,7 +147,7 @@ func driverThatDoesNotKeepToAPrefix(t *testing.T, refuses func(i int) bool) {
 				t.Fatalf("sent %d, %v", n, err)
 			}
 			r.pmd.release()
-			q.Complete(8) // leaves some for TransmitFrom to use again
+			q.Complete(complete) // leaves some for TransmitFrom to use again
 		}
 		refusing = true
 		n, err := send(r, q, nums)
@@ -992,6 +994,25 @@ func TestBuffersOfDroppedPacketsGoBackToTheDriver(t *testing.T) {
 			r.pmd.deliver(make([]byte, 64))
 			if n := receive(q); n != 1 || q.Dead() != nil {
 				t.Errorf("%s: received %d of the packet behind them, %v", name, n, q.Dead())
+			}
+		}
+	})
+}
+
+// After an empty receive the driver gets as many buffers again as came back, and not the
+// ones that the caller has not given it.
+func TestAnEmptyReceiveGivesNoMoreThanCameBack(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for name, receive := range map[string]func(*Rx, int) []packetio.Desc{"Receive": (*Rx).Receive, "Poll": (*Rx).ReceiveApart} {
+			r := build(t, 100)
+			q := r.rx(t, poolA, 0, 100, 64)
+			q.Fill(72)
+			q.cfg.PMD = &bulkPMD{fakePMD: r.pmd, q: q}
+			for range 3 {
+				got := receive(q, 64)
+				if has, free := q.cfg.Supply.Len(), q.NumFreeFrames(); len(got) != 0 || has != 72 || free != 28 {
+					t.Errorf("%s: %d packets, the driver can have %d of 72 buffers, and %d are free, want 28", name, len(got), has, free)
+				}
 			}
 		}
 	})

@@ -96,7 +96,7 @@ of a queue it is for the goroutine that uses the queue, and not for one that wat
 These checks have a price for programs that use neither of the new calls as well. With
 DPDK's null driver and 64 packets a batch, `SendFunc` needs 222 instructions a packet
 instead of 218, `Alloc`, `Transmit` and `Complete` together 278 instead of 274, and
-receiving 185 instead of 177. With 8 packets a batch it is about 6% more. A `Receive` that
+receiving 185 instead of 177. With 8 packets a batch it is about 8% more. A `Receive` that
 finds nothing needs 777 instead of 726.
 
 **dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
@@ -131,7 +131,7 @@ Now it computes only the checksum of the IP header, and `TransmitOffload` refuse
 **dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it never
 returned in some versions of DPDK, among them 23.11.0. Larger batches go in several calls.
 The same goes for `net_failsafe` and `net_bonding`, which can have a memif below them.
-`Batches` in the statistics counts each driver call that took at least one packet.
+`Batches` in the transmit statistics counts each driver call that took at least one packet.
 
 **dpdk: a driver is asked for a multiple of eight packets.** DPDK requires that of a program
 that is to work with every driver. `Receive` passed on the number it was given, and a driver
@@ -145,7 +145,10 @@ took are still handed over up to the number you ask for.
 net_memif and net_vhost take a batch of buffers and free those that no packet needs. They
 came back to the driver only with `Fill`, so `Poll(-1)` could wait for ever on a queue with
 few buffers. The same goes for the buffers of packets that the queue drops, such as those
-that span several: enough of them in a row left the driver with none.
+that span several: enough of them in a row left the driver with none. One case is left:
+`Fill(NumFreeFillSlots())` counts the free buffers before it takes back the returned ones,
+so some of those stay behind. If the program then waits with `Poll(-1)`, a queue with fewer
+than 127 frames can still stop on these two drivers.
 
 **Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the

@@ -468,11 +468,13 @@ const testRegionVA = 0x7f0000000000
 // testStride is the distance between the frames of a rig.
 var testStride int
 
-// Every test here runs twice: with frames end to end, as a device has them that
-// cannot do better, and with frames a cache line further apart.
+// testStrides are the distances that every test here runs with: frames end to end, as a
+// device has them that cannot do better, and frames a cache line further apart.
+var testStrides = []int{2048, 2048 + 64}
+
 func TestMain(m *testing.M) {
 	flag.Parse()
-	for _, testStride = range []int{2048, 2048 + 64} {
+	for _, testStride = range testStrides {
 		fmt.Printf("frames of 2048 bytes, %d apart\n", testStride)
 		if code := m.Run(); code != 0 {
 			os.Exit(code)
