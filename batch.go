@@ -35,7 +35,8 @@ type BatchReceiver interface {
 	//
 	// One call handles at most len(into) packets, and dropped ones count. So
 	// n+tooLong is never more than len(into). If there are only a few entries, the queue
-	// may still take more packets from the NIC. It keeps those for the next call.
+	// may still take more packets from the NIC. It keeps the good ones for the next call.
+	// Those that are damaged or lie across several frames it drops at once.
 	//
 	// It does not wait for packets. It may return fewer than have arrived, or none, so
 	// a short count does not mean that the queue is empty. Packets that Poll or
