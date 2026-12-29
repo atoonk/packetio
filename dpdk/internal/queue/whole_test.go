@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"encoding/binary"
 	"fmt"
 	"testing"
 
@@ -15,16 +16,24 @@ func sixty(int, []byte) int { return 60 }
 // sender sends n packets of 60 bytes in q's own frames, and says how many it wrote.
 type sender func(r *rig, q *Tx, n int) (built, sent int, err error)
 
+// mark is different for each TransmitFrom.
+var mark uint64 = 1 << 63
+
 var senders = map[string]sender{
 	"SendFunc": func(_ *rig, q *Tx, n int) (built, sent int, err error) {
 		sent, err = q.SendFunc(n, func(int, []byte) int { built++; return 60 })
 		return built, sent, err
 	},
 	"TransmitFrom": func(r *rig, q *Tx, n int) (built, sent int, err error) {
-		before := len(r.pmd.offers)
-		sent, err = q.TransmitFrom(make([]byte, 60), some(n))
-		for _, o := range r.pmd.offers[before:] {
-			built += o
+		// A copy leaves this in its frame, whatever becomes of the packet.
+		mark++
+		mem := binary.LittleEndian.AppendUint64(nil, mark)
+		sent, err = q.TransmitFrom(append(mem, make([]byte, 60-len(mem))...), some(n))
+		for i := range q.cfg.Frames {
+			at := (q.cfg.FirstFrame+i)*r.l.Stride + r.l.DataStart()
+			if binary.LittleEndian.Uint64(r.region[at:]) == mark {
+				built++
+			}
 		}
 		return built, sent, err
 	},
