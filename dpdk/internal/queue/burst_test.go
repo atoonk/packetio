@@ -214,7 +214,7 @@ func TestSendInCMatchesGo(t *testing.T) {
 	const frames, depth = 64, 48
 	counts := map[string]int{}
 	sentInC = 0
-	for round := 0; round < 20000; round++ {
+	for round := 0; round < rounds(20000); round++ {
 		a, b := newRigSeeded(t, newRig, frames, int64(round)), newRigSeeded(t, newRigC, frames, int64(round))
 		n := []int{0, 1, 2, 7, 8, 31, 32, 33, 48, 60}[rnd.Intn(10)]
 		descs := make([]packetio.Desc, n)
@@ -285,10 +285,10 @@ func TestSendInCMatchesGo(t *testing.T) {
 		}
 	}
 	// A batch of none is not sent, and one round in ten has one.
-	if sentInC < 17000 {
+	if sentInC < rounds(17000) {
 		t.Errorf("C sent %d batches: the queue did the rest in Go", sentInC)
 	}
-	if counts["refused"] < 1000 || counts["partial"] < 1000 {
+	if counts["refused"] < rounds(1000) || counts["partial"] < rounds(1000) {
 		t.Errorf("the batches did not reach every case: %v", counts)
 	}
 }
@@ -392,7 +392,7 @@ func TestReceiveInCMatchesGo(t *testing.T) {
 	rnd := rand.New(rand.NewSource(2))
 	a, b := newRig(t, frames), newRigC(t, frames)
 	counts := map[string]uint64{}
-	for round := 0; round < 20000; round++ {
+	for round := 0; round < rounds(20000); round++ {
 		n, ask := rnd.Intn(49), 1+rnd.Intn(60)
 		if rnd.Intn(12) == 0 {
 			n = 0 // an idle queue
@@ -445,7 +445,7 @@ func TestReceiveInCMatchesGo(t *testing.T) {
 		}
 	}
 	for _, k := range []string{"packets", "chained", "bad length", "foreign", "nothing"} {
-		if counts[k] < 1000 {
+		if counts[k] < uint64(rounds(1000)) {
 			t.Errorf("only %d %s", counts[k], k)
 		}
 	}

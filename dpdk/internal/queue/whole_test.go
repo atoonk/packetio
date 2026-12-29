@@ -229,7 +229,7 @@ func sendFuncBuildsLittleForNothing(t *testing.T, build func(testing.TB, int) *r
 		for _, wire := range []int{4, 8, 16, 32} {
 			r, q := ringRig(t, build, kind, 2048, 1024)
 			built, sent, calls := 0, 0, 0
-			for turn := range 1000 {
+			for turn := range 200 + rounds(800) {
 				if turn == 200 {
 					built, sent, calls = 0, 0, 0
 				}
@@ -242,7 +242,7 @@ func sendFuncBuildsLittleForNothing(t *testing.T, build func(testing.TB, int) *r
 					r.pmd.finish(wire)
 				}
 			}
-			if sent != 800*64 || built*100 > most[name]*sent || calls > sent/wire {
+			if sent != rounds(800)*64 || built*100 > most[name]*sent || calls > sent/wire {
 				t.Errorf("%s, %d finish a call: %d built and %d sent in %d calls", name, wire, built, sent, calls)
 			}
 		}

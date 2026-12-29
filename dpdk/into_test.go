@@ -719,3 +719,59 @@ func TestErrAndStatsSeeAnOverflow(t *testing.T) {
 		}
 	}
 }
+
+// A program that receives several times before it calls Fill still finds the next packet with
+// Poll, also with a driver that takes 64 buffers each time and frees those it does not need.
+func TestPollAfterSeveralReceivesAndAFill(t *testing.T) {
+	for name, fill := range map[string]func(q *RxQueue, recycled int){
+		"all that is free": func(q *RxQueue, _ int) { q.Fill(q.NumFreeFillSlots()) },
+		"what it recycled": func(q *RxQueue, recycled int) { q.Fill(recycled) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := newFakeRx(t, 2048)
+			r := x.q.dev.region
+			waiting := false
+			look := func() { // the driver is about to be asked for packets
+				vas, ok := x.m.Take(64)
+				if !ok {
+					fakeport.Give(nil)
+					return
+				}
+				used := 0
+				if waiting {
+					mbuf.PrepareTx(r.Bytes, int(vas[0]-r.VA), x.m.VA, mbuf.Headroom, 60)
+					waiting, used = false, 1
+				}
+				fakeport.Give(vas[:used])
+				x.m.Give(vas[used:])
+			}
+			for round := range 30 {
+				recycled := 0
+				for range 3 {
+					waiting = true
+					look()
+					got := x.q.Receive(64)
+					recycled += len(got)
+					x.q.Recycle(got)
+				}
+				fill(x.q, recycled)
+				waiting = true
+				found := 0
+				for try := 0; try < 3 && found == 0; try++ {
+					look()
+					n, err := x.q.Poll(0)
+					if err != nil {
+						t.Fatal(err)
+					}
+					found = n
+				}
+				if found != 1 {
+					t.Fatalf("round %d: Poll found %d packets, the driver can have %d of %d buffers, and %d are free",
+						round, found, x.m.Supply.Len(), fakeFrames, x.q.NumFreeFrames())
+				}
+				x.q.Recycle(x.q.Receive(1))
+				x.q.Fill(1)
+			}
+		})
+	}
+}

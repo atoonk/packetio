@@ -29,7 +29,7 @@ func TestTransmitFromInCMatchesGo(t *testing.T) {
 	most := newRig(t, 1).l.MaxPacket()
 	seen := map[string]int{}
 	copiedInC, reusedInC = 0, 0
-	for round := range 3000 {
+	for round := range rounds(3000) {
 		rigs := []*rig{newRigSeeded(t, newRig, frames, int64(round)), newRigSeeded(t, newRigC, frames, int64(round))}
 		var qs []*Tx
 		for _, r := range rigs {
@@ -77,11 +77,11 @@ func TestTransmitFromInCMatchesGo(t *testing.T) {
 			}
 		}
 	}
-	if reusedInC < 100000 {
+	if reusedInC < rounds(100000) {
 		t.Errorf("only %d frames were used again", reusedInC)
 	}
 	for _, what := range []string{"an error", "a short send", "a full batch", "a bad entry on a full ring"} {
-		if seen[what] < 100 || copiedInC < 10000 {
+		if seen[what] < rounds(100) || copiedInC < rounds(10000) {
 			t.Errorf("%d batches in C, and only %d with %s", copiedInC, seen[what], what)
 		}
 	}
@@ -706,13 +706,13 @@ func manyInputsAndACardThatStops(t *testing.T, build func(testing.TB, int) *rig,
 					}
 				}
 				at := fmt.Sprintf("%s, %d queues, %d a turn", name, queues, wire)
-				for range 500 {
+				for range rounds(500) {
 					turn(wire)
 				}
 				going := slices.Clone(sent)
 				for i := range sent {
-					if sent[i] < 500*min(wire, 20)/3 {
-						t.Errorf("%s: queue %d sent %d in 500 turns", at, i, sent[i])
+					if sent[i] < rounds(500)*min(wire, 20)/3 {
+						t.Errorf("%s: queue %d sent %d in %d turns", at, i, sent[i], rounds(500))
 					}
 				}
 				// It stops. The rings fill up, and from then on nothing is taken.
@@ -720,21 +720,21 @@ func manyInputsAndACardThatStops(t *testing.T, build func(testing.TB, int) *rig,
 					turn(0)
 				}
 				full, wasBuilt := slices.Clone(sent), built
-				for range 1000 {
+				for range rounds(1000) {
 					turn(0)
 				}
 				if !slices.Equal(sent, full) {
 					t.Fatalf("%s: sent %v while the card stood still, after %v", at, sent, full)
 				}
-				if n := built - wasBuilt; n > 1000*inputs*queues {
-					t.Errorf("%s: %d packets were written in %d calls that sent nothing", at, n, 1000*inputs*queues)
+				if n := built - wasBuilt; n > rounds(1000)*inputs*queues {
+					t.Errorf("%s: %d packets were written in %d calls that sent nothing", at, n, rounds(1000)*inputs*queues)
 				}
 				// And goes on as before.
 				for i, r := range rs {
 					r.pmd.finish(len(r.pmd.holding))
 					sent[i] = 0
 				}
-				for range 500 {
+				for range rounds(500) {
 					turn(wire)
 				}
 				for i, q := range qs {

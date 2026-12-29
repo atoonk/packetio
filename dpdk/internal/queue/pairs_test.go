@@ -21,7 +21,8 @@ func TestEveryPairOfCallsGoesOn(t *testing.T) {
 }
 
 func everyPairOfCallsGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
-	const depth, turns = 32, 30
+	const depth = 32
+	turns := rounds(30)
 	calls := []struct {
 		name string
 		do   func(*mixedWorld, *logical)
@@ -86,6 +87,9 @@ func everyPairOfCallsGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 				}
 			}
 		}
+	}
+	if divisor > 1 {
+		return // it takes all the turns for every pair to come across everything
 	}
 	for pair, sorts := range reached {
 		if min(sorts[0], sorts[1], sorts[2], sorts[3]) == 0 {

@@ -26,7 +26,7 @@ func TestSendFuncInCMatchesGo(t *testing.T) {
 	rnd := rand.New(rand.NewSource(1))
 	counts := map[string]int{}
 	framedInC = 0
-	for round := 0; round < 3000; round++ {
+	for round := 0; round < rounds(3000); round++ {
 		rigs := []*rig{newRigSeeded(t, newRig, frames, int64(round)), newRigSeeded(t, newRigC, frames, int64(round))}
 		var qs []*Tx
 		for _, r := range rigs {
@@ -73,7 +73,7 @@ func TestSendFuncInCMatchesGo(t *testing.T) {
 			}
 		}
 	}
-	if framedInC < 10000 || counts["bad"] < 100 || counts["short"] < 1000 {
+	if framedInC < rounds(10000) || counts["bad"] < rounds(100) || counts["short"] < rounds(1000) {
 		t.Errorf("%d batches in C, %v: the calls did not reach every case", framedInC, counts)
 	}
 }

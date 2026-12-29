@@ -999,6 +999,25 @@ func TestBuffersOfDroppedPacketsGoBackToTheDriver(t *testing.T) {
 	})
 }
 
+// With another packet in the same call the buffers of a dropped one only become free. The
+// caller calls Fill then, and gives the driver as many as it wants.
+func TestBuffersOfADroppedPacketBesideAnotherAreFree(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for name, receive := range map[string]func(*Rx, int) []packetio.Desc{"Receive": (*Rx).Receive, "Poll": (*Rx).ReceiveApart} {
+			r := build(t, 100)
+			q := r.rx(t, poolA, 0, 100, 64)
+			q.Fill(90)
+			r.pmd.chainEvery = 2 // the first of these, which has two buffers
+			r.pmd.deliver(make([]byte, 64), binary.LittleEndian.AppendUint64(nil, 1))
+			got := receive(q, 64)
+			if has, free := q.NumOutstanding(), q.NumFreeFrames(); len(got) != 1 || q.Stats.Chained.Load() != 1 || has != 87 || free != 12 {
+				t.Errorf("%s: %d packets and %d dropped, the driver has %d buffers, want 87, and %d are free, want 12",
+					name, len(got), q.Stats.Chained.Load(), has, free)
+			}
+		}
+	})
+}
+
 // After an empty receive the driver gets as many buffers again as came back, and not the
 // ones that the caller has not given it.
 func TestAnEmptyReceiveGivesNoMoreThanCameBack(t *testing.T) {

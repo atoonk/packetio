@@ -472,6 +472,12 @@ var testStride int
 // device has them that cannot do better, and frames a cache line further apart.
 var testStrides = []int{2048, 2048 + 64}
 
+// divisor is more than one under the race detector.
+var divisor = 1
+
+// rounds is how often the longest tests repeat what they would do n times.
+func rounds(n int) int { return n / divisor }
+
 func TestMain(m *testing.M) {
 	flag.Parse()
 	for _, testStride = range testStrides {

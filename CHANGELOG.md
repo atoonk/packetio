@@ -150,15 +150,21 @@ both give them back, `Fill` on top of the number you pass. It still returns no m
 that number. The same goes for the buffers of packets that the queue drops, such as those
 that span several, when a call brings nothing else.
 
+One fault of net_memif in DPDK 23.11 can still stop a queue that has few frames, fewer than
+about three times as many as it asks for packets in a call. When the driver finds no buffer
+for the rest of a packet that spans several, it loses those that it had filled. net_vhost
+drops the packet then, and counts it nowhere.
+
 **Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the
 queue and says what to do. The dpdk receive statistics have a new counter `too_long`:
 packets that `ReceiveInto` dropped because the entry was too short.
 
 This release was run on an Intel X550 (ixgbe), with the driver's vector functions and
-without them, and on net_memif, net_virtio_user, net_vhost, net_af_packet and net_null.
-For i40e, ice, iavf, igb, igc, mlx5, ena, vmxnet3, bnxt, netvsc, net_tap, net_af_xdp,
-net_failsafe and net_bonding the driver's source in DPDK 23.11 was read instead.
+without them, on a Mellanox ConnectX-6 Lx (mlx5) and an AWS ENA (ena), and on net_memif,
+net_virtio_user, net_vhost, net_af_packet and net_null. For i40e, ice, iavf, igb, igc,
+vmxnet3, bnxt, netvsc, net_tap, net_af_xdp, net_failsafe and net_bonding the driver's source
+in DPDK 23.11 was read instead.
 
 Known, and not new: net_af_xdp, netvsc, and bnxt while it resets a ring may use a queue's
 buffers from two threads at the same time, which can give a frame two owners. With net_af_xdp and netvsc,
