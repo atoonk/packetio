@@ -828,6 +828,8 @@ func TestAChainThatDoesNotAddUp(t *testing.T) {
 			link(r, 2, r.a, r.b)
 			mbuf.SetPool(r.region, int(r.b-r.regionVA), poolB)
 		}, 1},
+		{"one buffer claimed, and two there", func(r rigged) { link(r, 1, r.a, r.b) }, 0},
+		{"one buffer claimed, in a loop", func(r rigged) { link(r, 1, r.a, r.a) }, 0},
 		{"no buffers claimed", func(r rigged) { link(r, 0, r.a) }, 0},
 		{"no buffers claimed, in a loop", func(r rigged) { link(r, 0, r.a, r.a) }, 0},
 		{"shorter than claimed", func(r rigged) { link(r, 3, r.a, r.b) }, 0},

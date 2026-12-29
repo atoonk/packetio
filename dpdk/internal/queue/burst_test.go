@@ -507,6 +507,8 @@ func (r *rig) wild(rnd *rand.Rand, frame int) uint64 {
 		mbuf.SetBuffer(r.region, m, at+1<<rnd.Intn(63), at, uint16(r.l.BufferLen()))
 	case 0:
 		mbuf.SetNbSegs(r.region, m, uint16(rnd.Intn(4)))
+	case 6: // one segment, and another behind it
+		mbuf.SetNext(r.region, m, va)
 	case 1:
 		return r.regionVA - 1 - uint64(rnd.Intn(5000))
 	case 2:
@@ -569,6 +571,7 @@ func BenchmarkReceive(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
+					q.outstanding.Store(frames)
 					fakeport.Give(vas[at : at+n])
 					at = (at + n) % frames
 					if len(q.Receive(n)) != n {

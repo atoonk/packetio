@@ -1698,7 +1698,7 @@ func (q *Rx) describe(va uint64) (d packetio.Desc, frames int, ok bool) {
 		q.fail(fmt.Errorf("the driver delivered a packet in %w", errElsewhere))
 		return d, 0, false
 	}
-	if nbSegs != 1 {
+	if nbSegs != 1 || mbuf.Next(q.region, m) != 0 {
 		q.Stats.Chained.Add(1)
 		return d, q.giveBackChain(va), false
 	}
@@ -1777,7 +1777,7 @@ func (q *Rx) checkChain(head uint64) (segs int, foreign bool, err error) {
 		}
 		if n == 0 {
 			segs = int(mbuf.NbSegs(q.region, off))
-			if segs < 2 || segs > q.cfg.Frames {
+			if segs < 1 || segs > q.cfg.Frames {
 				return 0, false, fmt.Errorf("of %d segments, and the queue has %d buffers", segs, q.cfg.Frames)
 			}
 		}

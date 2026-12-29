@@ -599,6 +599,18 @@ func TestReceiveQueueGetsMoreThanIsOut(t *testing.T) {
 			q.cfg.PMD = &givesPMD{vas: vas[:1]}
 			q.Receive(8)
 		},
+		"received in a chain that claims to be one": func(r *rig, q *Rx, vas []uint64) {
+			link(r, vas)
+			mbuf.SetNbSegs(r.region, int(vas[0]-r.regionVA), 1)
+			q.cfg.PMD = &givesPMD{vas: vas[:1]}
+			q.Receive(8)
+		},
+		"received into memory in a chain that claims to be one": func(r *rig, q *Rx, vas []uint64) {
+			link(r, vas)
+			mbuf.SetNbSegs(r.region, int(vas[0]-r.regionVA), 1)
+			q.cfg.PMD = &givesPMD{vas: vas[:1]}
+			q.ReceiveInto(entries(8))
+		},
 		"received into memory": func(r *rig, q *Rx, vas []uint64) {
 			q.cfg.PMD = &givesPMD{vas: vas}
 			q.ReceiveInto(entries(8))
