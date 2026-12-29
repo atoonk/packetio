@@ -1017,3 +1017,78 @@ func TestAnEmptyReceiveGivesNoMoreThanCameBack(t *testing.T) {
 		}
 	})
 }
+
+// A program that fills only now and then still finds the next packet by waiting, also with a
+// driver that takes far more buffers than it needs, whether it fills all that is free or as
+// many as it has recycled.
+func TestSeveralReceivesBetweenFills(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for _, frames := range []int{72, 128, 256, 2048} {
+			for _, max := range []int{64, 1024} {
+				for _, receives := range []int{1, 2, 8, 32} {
+					for name, fill := range map[string]func(q *Rx, recycled int){
+						"all":      func(q *Rx, _ int) { q.Fill(q.NumFreeFillSlots()) },
+						"recycled": func(q *Rx, recycled int) { q.Fill(recycled) },
+					} {
+						r := build(t, frames)
+						q := r.rxSupply(t, poolA, 0, frames, max, 2048)
+						p := &bulkPMD{fakePMD: r.pmd, q: q}
+						q.cfg.PMD = p
+						q.Fill(frames)
+						at := fmt.Sprintf("%d frames, %d at a time, %d receives, then fill %s", frames, max, receives, name)
+						for round := range 40 {
+							recycled := 0
+							for range receives {
+								p.waiting = 1
+								d := q.Receive(max)
+								recycled += len(d)
+								q.Recycle(d)
+							}
+							fill(q, recycled)
+							p.waiting = 1
+							found := 0
+							for range 3 { // Poll
+								d := q.ReceiveApart(64)
+								found += len(d)
+								q.Recycle(d)
+								q.Fill(len(d))
+							}
+							if found != 1 || q.Dead() != nil {
+								t.Fatalf("%s: %d packets found in round %d, the driver can have %d buffers and %d are free, %v",
+									at, found, round, q.cfg.Supply.Len(), q.NumFreeFrames(), q.Dead())
+							}
+							if n := q.NumFreeFrames() + q.NumOutstanding(); n != frames {
+								t.Fatalf("%s: %d frames", at, n)
+							}
+						}
+					}
+				}
+			}
+		}
+	})
+}
+
+// Fill gives the driver n free buffers and all those it has given back, and says how many of
+// the n there were.
+func TestFillAddsWhatCameBack(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for _, back := range []int{0, 1, 40} {
+			for _, free := range []int{0, 10} {
+				for _, n := range []int{-1, 0, 1, 10, 30, 1 << 62} {
+					r := build(t, 100)
+					q := r.rx(t, poolA, 0, 100, 64)
+					q.Fill(100 - free)
+					vas := make([]uint64, back)
+					q.cfg.Supply.PopBulk(vas, back)
+					q.cfg.Returned.Push(vas)
+					fresh := max(0, min(n, free))
+					got, want := q.Fill(n), max(0, min(n, free+back))
+					if has := q.cfg.Supply.Len(); got != want || has != 100-free+fresh || q.NumFreeFrames() != free-fresh || q.NumOutstanding() != has {
+						t.Errorf("Fill(%d) with %d free and %d given back: %d, want %d; the driver can have %d, %d are free, %d out",
+							n, free, back, got, want, has, q.NumFreeFrames(), q.NumOutstanding())
+					}
+				}
+			}
+		}
+	})
+}

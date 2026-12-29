@@ -566,7 +566,7 @@ func (r *rig) rxSupply(t testing.TB, poolVA uint64, first, n, depth, supply int)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ret, err := NewRing(1024)
+	ret, err := NewRing(max(1024, supply))
 	if err != nil {
 		t.Fatal(err)
 	}

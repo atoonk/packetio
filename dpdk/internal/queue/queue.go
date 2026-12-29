@@ -1508,8 +1508,18 @@ func NewRx(cfg Config) (*Rx, error) {
 // bulk it cannot satisfy in full is one it does not take at all. So a receiver
 // should keep the supply comfortably full rather than topping it up a frame at
 // a time.
+//
+// What the driver has given back unused goes to it again, on top of n and not counted
+// beyond it. The caller cannot know of those, and if they became free a little at a time
+// they would all end up here, where a caller who only waits never fetches them.
 func (q *Rx) Fill(n int) int {
-	if q.closed.Load() || n <= 0 || q.failed() {
+	if q.closed.Load() || q.failed() {
+		return 0
+	}
+	if q.cfg.Returned.Len() != 0 {
+		return q.fillAgain(n)
+	}
+	if n <= 0 {
 		return 0
 	}
 	if have := q.pool.Len(); n > have {
@@ -1519,10 +1529,21 @@ func (q *Rx) Fill(n int) int {
 		}
 		n = have
 	}
-	if n == 0 {
+	return q.post(n)
+}
+
+// fillAgain is Fill when the driver has given back buffers.
+func (q *Rx) fillAgain(n int) int {
+	free, n := q.pool.Len(), max(n, 0)
+	again := q.DrainReturned()
+	if q.failed() {
 		return 0
 	}
+	return min(n, q.post(min(n, free)+again))
+}
 
+// post gives the driver n frames, which are free, or as many as the supply takes.
+func (q *Rx) post(n int) int {
 	if q.cfg.SupplyResets {
 		return q.fillPlain(n)
 	}

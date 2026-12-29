@@ -183,8 +183,8 @@ func (q *Rx) CopyOut(mem []byte, into, descs []packetio.Desc) (n, tooLong int) {
 // does not call it either, and would wait for ever once the driver has too few. Some, such as
 // net_memif, take 64 buffers at once and free those that no packet needs.
 func (q *Rx) giveBack(dropped int) {
-	if n := q.DrainReturned() + dropped; n > 0 {
-		q.Fill(n)
+	if dropped > 0 || q.cfg.Returned.Len() != 0 {
+		q.Fill(dropped)
 	}
 }
 
@@ -194,10 +194,7 @@ func (q *Rx) Refill() {
 	if q.closed.Load() {
 		return
 	}
-	if q.cfg.Returned.Len() != 0 {
-		q.DrainReturned()
-	}
-	if n := q.pool.Len(); n != 0 {
+	if n := q.pool.Len(); n != 0 || q.cfg.Returned.Len() != 0 {
 		q.Fill(n)
 	}
 }

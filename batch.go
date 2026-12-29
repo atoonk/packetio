@@ -30,12 +30,14 @@ type BatchReceiver interface {
 	//
 	// A packet that is longer than the entry it would go to is dropped and counted
 	// in tooLong, and the next packet gets that entry. An entry of 2048 bytes has room
-	// for any packet of a link with an MTU of 1500. A packet that is damaged, or lies
-	// across several frames, is dropped too. It may be missing from both counts.
+	// for any packet of a link with an MTU of 1500. A packet that lies across several
+	// frames, or that does not fit in its frame, is dropped too. It may be missing from
+	// both counts. A packet with a wrong checksum is not dropped: it comes without
+	// OptChecksumOK.
 	//
 	// n+tooLong is never more than len(into). The queue may take more packets than that from
 	// the NIC if there are only a few entries. It keeps the good ones for the next call.
-	// Those that are damaged or lie across several frames it drops at once.
+	// Those that lie across several frames or do not fit in one it drops at once.
 	//
 	// It does not wait for packets. It may return fewer than have arrived, or none, so
 	// a short count does not mean that the queue is empty. Packets that Poll or

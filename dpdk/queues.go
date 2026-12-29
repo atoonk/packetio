@@ -479,12 +479,14 @@ func (q *RxQueue) autoPin() (int, error) {
 // The driver takes them when it wants them, in bulks it chooses, and a bulk it
 // cannot satisfy in full it does not take at all -- so keep the supply
 // comfortably full rather than topping it up a frame at a time.
+//
+// Buffers that the driver has given back unused go to it again as well, on top of n. The
+// result is never more than n.
 func (q *RxQueue) Fill(n int) int {
 	if q.closed.Load() {
 		return 0
 	}
 	q.autoPin()
-	q.q.DrainReturned()
 	return q.q.Fill(n)
 }
 

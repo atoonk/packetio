@@ -329,6 +329,7 @@ func TestFragmentsGetNoTransportChecksum(t *testing.T) {
 		{"first", 0x2000, true}, {"middle", 0x2001, true}, {"last", 0x1000, true}, {"last, small offset", 1, true},
 	} {
 		for proto, transport := range map[byte]uint64{17: mbuf.TxUDPChecksum, 6: mbuf.TxTCPChecksum} {
+			at := map[byte]uint16{17: 6, 6: 16}[proto] // of the checksum in the header
 			pkt := make([]byte, 60)
 			pkt[12], pkt[14], pkt[17], pkt[23] = 8, 0x45, 46, proto
 			pkt[20], pkt[21] = byte(c.field>>8), byte(c.field)
@@ -365,7 +366,7 @@ func TestFragmentsGetNoTransportChecksum(t *testing.T) {
 			q := r.txOffload(t, poolA, 0, 16, 16, true, false)
 			ds := lens(q.Alloc(1))
 			copy(r.region[ds[0].Addr:], pkt)
-			n, err := q.TransmitOffload(ds, []packetio.Offload{{Flags: packetio.OffloadNeedsCsum, CsumStart: 34, CsumOff: 6}})
+			n, err := q.TransmitOffload(ds, []packetio.Offload{{Flags: packetio.OffloadNeedsCsum, CsumStart: 34, CsumOff: at}})
 			if c.frag != errors.Is(err, packetio.ErrBadLength) || c.frag != (n == 0) {
 				t.Errorf("%s, protocol %d, TransmitOffload: %d, %v", c.name, proto, n, err)
 			}

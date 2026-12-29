@@ -141,14 +141,14 @@ round the number down themselves. With the other drivers `Receive(31)` now asks 
 packets, and the rest comes with the next call. Packets that `Poll` or `NumReceived` already
 took are still handed over up to the number you ask for.
 
-**dpdk: a receive call that finds nothing gives the driver its unused buffers again.**
-net_memif and net_vhost take a batch of buffers and free those that no packet needs. They
-came back to the driver only with `Fill`, so `Poll(-1)` could wait for ever on a queue with
-few buffers. The same goes for the buffers of packets that the queue drops, such as those
-that span several: enough of them in a row left the driver with none. One case is left:
-`Fill(NumFreeFillSlots())` counts the free buffers before it takes back the returned ones,
-so some of those stay behind. If the program then waits with `Poll(-1)`, a queue with fewer
-than 127 frames can still stop on these two drivers.
+**dpdk: buffers that the driver has not used go to it again.**
+net_memif and net_vhost take a batch of buffers and free those that no packet needs. A
+receive call that finds nothing did not give those to the driver again, and `Fill` made them
+free but gave the driver only as many as it was asked for. So the driver ran out while most
+of the frames were free, however many the queue had, and `Poll(-1)` could wait for ever. Now
+both give them back, `Fill` on top of the number you pass. It still returns no more than
+that number. The same goes for the buffers of packets that the queue drops, such as those
+that span several, when a call brings nothing else.
 
 **Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the
