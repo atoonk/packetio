@@ -75,7 +75,8 @@ packet, and does not look at `next`: it is in the second cache line of the mbuf,
 it cost 2 to 5 cycles a packet on an X550. With a driver that does this the queue loses a
 buffer each time, until it stops receiving. No frame gets two owners. You would see
 `supply_empty` rise in the queue's statistics while `outstanding` stays high, although the
-program has given all its frames back.
+program has given all its frames back. Neither build compares the two lengths that a driver
+writes for a packet in one buffer, `pkt_len` and `data_len`: the packet is `data_len` bytes.
 
 `SendFunc` and `TransmitFrom` then return the error and how many packets are known to be
 sent. If the driver took packets out of the middle of a batch, freed too many or gave a
@@ -109,18 +110,18 @@ because it could free a packet and then refuse it.
 `Open` returns `ErrUnsupported` for these modes, and for the driver and the driver arguments
 above that use other memory.
 
-**dpdk: finished frames are asked for with care on ixgbe, i40e, ice, txgbe and ngbe.** Their
-cleanup call may look at a descriptor that is not in use: ixgbe, i40e and ice count one too
-many, and txgbe and ngbe do not count in one of their two versions. On ixgbe without its
-vector functions (the SIMD code that DPDK takes by default on x86) and without offloads
-the program crashed. With transmit checksum offload a frame could come back before the
-card had sent it. The default was not affected. An idle queue of such a card can now keep up
-to 31 finished frames until it sends again.
+**dpdk: finished frames are asked for with care on ixgbe, i40e, ice, txgbe and ngbe.**
+Their cleanup call may look at a descriptor that is not in use: ixgbe, i40e and ice count
+one too many, and txgbe and ngbe do not count in one of their two versions. On ixgbe
+without its vector functions (the SIMD code that DPDK takes by default on x86) and without
+offloads the program crashed. With transmit checksum offload a frame could come back before
+the card had sent it. The default was not affected. Without the vector functions an idle
+queue of such a card can now keep up to 62 finished frames until it sends again.
 
-**dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it
-never returned in some versions of DPDK, among them 23.11.0. Larger batches go in
-several calls. The same goes for `net_failsafe` and `net_bonding`, which can have a memif
-below them. `Batches` in the statistics counts each of these calls.
+**dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it never
+returned in some versions of DPDK, among them 23.11.0. Larger batches go in several calls.
+The same goes for `net_failsafe` and `net_bonding`, which can have a memif below them.
+`Batches` in the statistics counts each driver call that took at least one packet.
 
 **Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the

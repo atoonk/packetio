@@ -15,8 +15,9 @@ type TxStats struct {
 	Completed uint64
 
 	// Batches is how many times a batch was published to the hardware: one
-	// doorbell on mlx5, one kick or suppressed kick on AF_XDP. Packets divided
-	// by Batches is the effective batch size.
+	// doorbell on mlx5, one kick or suppressed kick on AF_XDP, and on dpdk each
+	// driver call that took at least one packet. Packets divided by Batches is the
+	// effective batch size.
 	Batches uint64
 
 	// Completions is how many completion events were consumed: completion queue

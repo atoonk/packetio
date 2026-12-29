@@ -529,6 +529,28 @@ func TestAPacketInOtherMemoryEndsTheQueue(t *testing.T) {
 // the queue for the first. Otherwise the second buffer is lost each time, and the statistics
 // show it in the end: the driver finds no more, and the queue still counts them as out.
 func TestABufferBehindAWholePacket(t *testing.T) {
+	mem := make([]byte, 8*64)
+	for way, receive := range map[string]func(q *RxQueue) int{
+		"Receive": func(q *RxQueue) int {
+			got := q.Receive(4)
+			q.Recycle(got)
+			q.Fill(q.NumFreeFillSlots())
+			return len(got)
+		},
+		"ReceiveInto": func(q *RxQueue) int {
+			into := make([]packetio.Desc, 8) // as many as one call into C is for
+			for i := range into {
+				into[i] = packetio.Desc{Addr: uint64(i * 64), Len: 64}
+			}
+			n, _, _ := q.ReceiveInto(mem, into)
+			return n
+		},
+	} {
+		t.Run(way, func(t *testing.T) { aBufferBehindAWholePacket(t, receive) })
+	}
+}
+
+func aBufferBehindAWholePacket(t *testing.T, receive func(q *RxQueue) int) {
 	x := newFakeRx(t, 2048)
 	b, base := x.q.dev.region.Bytes, x.q.dev.region.VA
 	seen := 0
@@ -542,10 +564,7 @@ func TestABufferBehindAWholePacket(t *testing.T) {
 		}
 		mbuf.SetNext(b, int(vas[0]-base), vas[1])
 		fakeport.Give(vas[:1])
-		got := x.q.Receive(4)
-		seen += len(got)
-		x.q.Recycle(got)
-		x.q.Fill(x.q.NumFreeFillSlots())
+		seen += receive(x.q)
 		if x.q.Err() != nil {
 			break
 		}
@@ -573,8 +592,9 @@ func TestOnlyTheQueuesOwnBuffersComeBack(t *testing.T) {
 			x.m.Returned.PushOne(x.wait[0] + off)
 			fakeport.Give(nil)
 			x.q.Fill(1)
-			if err := x.q.Err(); !errors.Is(err, packetio.ErrQueueFailed) {
-				t.Errorf("%v, want ErrQueueFailed", err)
+			which := fmt.Sprintf("address %#x,", x.wait[0]+off)
+			if err := x.q.Err(); !errors.Is(err, packetio.ErrQueueFailed) || !strings.Contains(err.Error(), which) {
+				t.Errorf("%v, want ErrQueueFailed for %s", err, which)
 			}
 			if n := x.q.NumFreeFrames() + x.q.NumOutstanding(); n != frames {
 				t.Errorf("%d frames, want %d", n, frames)

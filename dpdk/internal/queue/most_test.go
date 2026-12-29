@@ -27,6 +27,7 @@ func batchInSeveralCalls(t *testing.T, build func(testing.TB, int) *rig) {
 					q := r.tx(t, poolA, 0, 1024, 512)
 					offerAtMost(q, most)
 					var calls []int
+					took := 0 // calls of which the driver took something
 					var got []uint64
 					r.pmd.adverse = func(mbufs []uint64) int {
 						calls = append(calls, len(mbufs))
@@ -35,6 +36,9 @@ func batchInSeveralCalls(t *testing.T, build func(testing.TB, int) *rig) {
 							got = append(got, r.pmd.number(va))
 						}
 						r.pmd.holding = append(r.pmd.holding, mbufs[:n]...)
+						if n > 0 {
+							took++
+						}
 						return n
 					}
 					nums := make([]uint64, batch)
@@ -45,7 +49,6 @@ func batchInSeveralCalls(t *testing.T, build func(testing.TB, int) *rig) {
 					if n, err := send(r, q, nums); n != want || !slices.Equal(got, nums[:want]) || err != nil {
 						t.Fatalf("batch %d, room %d: sent %d, %v", batch, room, n, err)
 					}
-					took := (want + most - 1) / most // calls of which the driver took something
 					if n := q.Stats.Batches.Load(); n != uint64(took) {
 						t.Fatalf("batch %d, room %d: %d batches in calls of %v, want %d", batch, room, n, calls, took)
 					}
