@@ -442,6 +442,9 @@ func TestOnlyTheQueuesOwnBuffersAreReceived(t *testing.T) {
 					if !errors.Is(err, packetio.ErrQueueFailed) {
 						t.Fatalf("%d packets and %v, want ErrQueueFailed", len(got), err)
 					}
+					if which := fmt.Sprintf("address %#x,", region.VA+off); !strings.Contains(err.Error(), which) {
+						t.Errorf("%v, and it was %s", err, which)
+					}
 					if len(got) != 4 {
 						t.Fatalf("%d packets, want the 4 good ones", len(got))
 					}
@@ -519,6 +522,44 @@ func TestAPacketInOtherMemoryEndsTheQueue(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Each packet says that it is one buffer and has another one behind it. The checked build ends
+// the queue for the first. Otherwise the second buffer is lost each time, and the statistics
+// show it in the end: the driver finds no more, and the queue still counts them as out.
+func TestABufferBehindAWholePacket(t *testing.T) {
+	x := newFakeRx(t, 2048)
+	b, base := x.q.dev.region.Bytes, x.q.dev.region.VA
+	seen := 0
+	for range 2 * fakeFrames {
+		vas, ok := x.m.Take(2)
+		if !ok {
+			break
+		}
+		for _, va := range vas {
+			mbuf.PrepareTx(b, int(va-base), x.m.VA, mbuf.Headroom, 60)
+		}
+		mbuf.SetNext(b, int(vas[0]-base), vas[1])
+		fakeport.Give(vas[:1])
+		got := x.q.Receive(4)
+		seen += len(got)
+		x.q.Recycle(got)
+		x.q.Fill(x.q.NumFreeFillSlots())
+		if x.q.Err() != nil {
+			break
+		}
+	}
+	if pool.Checked() {
+		if err := x.q.Err(); seen != 0 || !errors.Is(err, packetio.ErrQueueFailed) {
+			t.Errorf("%d packets, and the queue says %v", seen, err)
+		}
+		return
+	}
+	st, _ := x.q.Stats()
+	if x.q.Err() != nil || seen < fakeFrames/2 || st.Backend["supply_empty"] == 0 ||
+		st.Backend["outstanding"] < fakeFrames-1 || x.q.NumFreeFrames() > 1 {
+		t.Errorf("%d packets, %v, and the statistics are %v", seen, x.q.Err(), st.Backend)
 	}
 }
 

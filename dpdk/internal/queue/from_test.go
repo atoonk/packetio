@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math/rand"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/atoonk/packetio"
@@ -448,6 +449,9 @@ func TestOnlyMbufsComeBack(t *testing.T) {
 						next(q)
 						if n := len(r.pmd.holding); !errors.Is(q.Dead(), packetio.ErrQueueFailed) || n != 0 {
 							t.Fatalf("%s at %d: %v, and %d were sent; want ErrQueueFailed and none", kind, at, q.Dead(), n)
+						}
+						if which := fmt.Sprintf("address %#x,", va); !strings.Contains(q.Dead().Error(), which) {
+							t.Fatalf("%s at %d: %v, and it was %s", kind, at, q.Dead(), which)
 						}
 						got, _ := q.Reclaim(1<<20, nil)
 						if n := q.NumFreeFrames() + len(got); n > own-1 || n < free || q.Stats.Foreign.Load() != 1 || q.PoolRejected() != 0 || q.NumInFlight() < 1 {

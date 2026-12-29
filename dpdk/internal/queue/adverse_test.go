@@ -7,6 +7,7 @@ import (
 	"math/rand"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -731,13 +732,14 @@ func TestFullIdleFullWithWorkers(t *testing.T) {
 	// With C the port is shared by all queues, and it is not safe for threads.
 	r := newRig(t, 2*queues*frames)
 	type pair struct {
-		rx         *Rx
-		tx         *Tx
-		in, out    *fakePMD
-		descs      chan []packetio.Desc
-		back       chan []packetio.Desc // the frames of what was sent
-		done       chan struct{}
-		want, sent uint64
+		rx      *Rx
+		tx      *Tx
+		in, out *fakePMD
+		descs   chan []packetio.Desc
+		back    chan []packetio.Desc // the frames of what was sent
+		done    chan struct{}
+		want    uint64
+		sent    atomic.Uint64
 	}
 	var ps []*pair
 	for i := range queues {
@@ -811,7 +813,7 @@ func TestFullIdleFullWithWorkers(t *testing.T) {
 						}
 						p.want++
 					}
-					p.sent += uint64(n)
+					p.sent.Add(uint64(n))
 					ds = ds[n:]
 					if n == 0 {
 						if !step() {
@@ -831,7 +833,7 @@ func TestFullIdleFullWithWorkers(t *testing.T) {
 		case msg := <-fail:
 			t.Fatal(msg)
 		case <-time.After(60 * time.Second):
-			t.Fatalf("queue %d stopped after %d of %d packets", i, p.sent, total)
+			t.Fatalf("queue %d stopped after %d of %d packets", i, p.sent.Load(), total)
 		}
 	}
 	select {
@@ -840,8 +842,8 @@ func TestFullIdleFullWithWorkers(t *testing.T) {
 	default:
 	}
 	for i, p := range ps {
-		if p.sent != total {
-			t.Errorf("queue %d sent %d of %d", i, p.sent, total)
+		if n := p.sent.Load(); n != total {
+			t.Errorf("queue %d sent %d of %d", i, n, total)
 		}
 		p.out.stop()
 		p.in.stop()

@@ -120,15 +120,15 @@ func (s *fakeSender) SendFrames(frames []uint64, lens []uint32, scratch []uint64
 // Batches of TransmitFrom that C was given.
 var copiedInC int
 
-// Packets of those for which C took a frame from the returned ring.
-var reusedInC int
-
 func (s *fakeSender) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, c *count.Tx) (valid, sent int, fault count.Fault, ok bool) {
 	copiedInC++
 	if s.pmd.adverse != nil {
 		fakeport.Drive(s.pmd.adverse)
 		defer fakeport.Drive(nil)
-		return s.c.CopyFrames(mem, from, reuse, frames, scratch, c)
+		head := *s.returned.head
+		valid, sent, fault, ok = s.c.CopyFrames(mem, from, reuse, frames, scratch, c)
+		reusedInC += int(*s.returned.head - head) // what C has really taken from the ring
+		return valid, sent, fault, ok
 	}
 	good, n := 0, reuse+len(frames)
 	for good < n && batch.CheckFrom(mem, good, from[good], uint64(s.pmd.l.MaxPacket())) == nil {

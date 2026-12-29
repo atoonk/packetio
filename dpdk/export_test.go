@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/eal"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
@@ -83,6 +85,29 @@ func HasC(q any) bool {
 
 // Shared reports whether a queue.Tx no longer lets C take the frames the driver frees.
 func Shared(q *queue.Tx) bool { return reflect.ValueOf(q).Elem().FieldByName("shared").Bool() }
+
+// CountReused counts the frames that C has taken for q from those the driver freed. Without
+// C taking any, every packet still goes out, only slower.
+func CountReused(q *queue.Tx) *int {
+	f := reflect.ValueOf(q).Elem().FieldByName("cfg").FieldByName("Copier")
+	copier := (*queue.Copier)(f.Addr().UnsafePointer())
+	c := &countingCopier{Copier: *copier}
+	*copier = c
+	return &c.reused
+}
+
+type countingCopier struct {
+	queue.Copier
+	reused int
+}
+
+func (c *countingCopier) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, n *count.Tx) (valid, sent int, fault count.Fault, ok bool) {
+	valid, sent, fault, ok = c.Copier.CopyFrames(mem, from, reuse, frames, scratch, n)
+	if ok {
+		c.reused += reuse
+	}
+	return valid, sent, fault, ok
+}
 
 // OwnMbufs is where C believes the mbufs of a queue.Tx to be, as an offset in the region
 // and a length, and what the queue has.

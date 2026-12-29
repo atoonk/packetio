@@ -141,13 +141,18 @@ func (w *mixedWorld) goesOn(want int) {
 				}
 				send(fmt.Sprintf("forwarding from %d to %d", j, i), q.Receive(32))
 			}
-			send(fmt.Sprintf("SendFunc on %d", i), l.qs[l.next].AllocOwn(8))
-			q := l.turn()
-			n, _ := q.TransmitFrom(packet, some(8))
-			l.took(q, n, 60*n)
-			done[fmt.Sprintf("TransmitFrom on %d", i)] += n
-			ways++
-			tidy()
+			for way, call := range map[string]func(q *Tx) (int, error){
+				"SendFunc":     func(q *Tx) (int, error) { return q.SendFunc(8, sixty) },
+				"TransmitFrom": func(q *Tx) (int, error) { return q.TransmitFrom(packet, some(8)) },
+			} {
+				q := l.turn()
+				n, _ := call(q)
+				l.took(q, n, 60*n)
+				done[fmt.Sprintf("%s on %d", way, i)] += n
+				ways++
+				tidy()
+			}
+			send(fmt.Sprintf("AllocOwn and Transmit on %d", i), l.qs[l.next].AllocOwn(8))
 			send(fmt.Sprintf("Alloc and Transmit on %d", i), l.qs[l.next].Alloc(8))
 		}
 		enough := len(done) == ways

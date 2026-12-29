@@ -391,6 +391,9 @@ func TestMoreFreedThanWasTaken(t *testing.T) {
 	}
 }
 
+// Packets of TransmitFrom for which C took a frame from the returned ring.
+var reusedInC int
+
 // A driver that keeps to the rules may finish frames in any order. The returned ring is as
 // small as it gets, so slots that were read are written again in the same call.
 func TestAnyOrderOfCompletion(t *testing.T) {
@@ -436,17 +439,17 @@ func TestAnyOrderOfCompletion(t *testing.T) {
 			}
 			for step := range 200 {
 				head := *q.cfg.Returned.head
-				waiting := q.cfg.Returned.Len()
 				switch n := 1 + rnd.Intn(depth); rnd.Intn(7) {
 				case 0, 1, 5, 6:
 					if rnd.Intn(2) == 0 {
 						n = depth
 					}
+					before := reusedInC
 					q.TransmitFrom(make([]byte, 60), some(n))
 					if int(*q.cfg.Returned.tail-head) > 2*depth {
 						overwritten++
 					}
-					reused[min(n, waiting)] = true
+					reused[reusedInC-before] = true
 				case 2:
 					q.SendFunc(n, func(int, []byte) int { return 60 })
 				case 3:

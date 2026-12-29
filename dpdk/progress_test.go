@@ -314,6 +314,9 @@ func TestAFailedRingBesideAnother(t *testing.T) {
 			if err := q.Err(); err != failed {
 				t.Errorf("%s: Err is now %v, and was %v", name, err, failed)
 			}
+			if st, _ := q.Stats(); st.Errors != 1 {
+				t.Errorf("%s: %d errors counted, want 1", name, st.Errors)
+			}
 		}
 	}
 }
