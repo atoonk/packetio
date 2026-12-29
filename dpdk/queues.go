@@ -306,7 +306,8 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 }
 
 // TransmitFrom implements packetio.BatchTransmitter. Like SendFunc it runs against one
-// ring, and the next call takes the next.
+// ring, and the next call takes the next. Do not use it on a device opened with
+// [WithChecksumOffload] yet: packets can go out with a wrong checksum, as described there.
 func (q *TxQueue) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
 	if q.closed.Load() {
 		return 0, packetio.ErrClosed

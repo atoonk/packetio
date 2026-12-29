@@ -650,6 +650,9 @@ func (t *Tx) applyOffload(m int, o packetio.Offload, packet []byte) error {
 		return fmt.Errorf("%w: offload asked for a packet whose headers this backend "+
 			"does not recognise", packetio.ErrBadLength)
 	}
+	if h.Proto == 0 {
+		return fmt.Errorf("%w: offload asked for an IPv4 fragment", packetio.ErrBadLength)
+	}
 	hdrLen := h.L2Len + h.L3Len
 	if o.Flags&packetio.OffloadNeedsCsum != 0 && int(o.CsumStart) != hdrLen {
 		return fmt.Errorf("%w: CsumStart %d, but the packet's headers end at %d",

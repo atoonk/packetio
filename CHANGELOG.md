@@ -120,6 +120,12 @@ offloads the program crashed. With transmit checksum offload a frame could come 
 the card had sent it. The default was not affected. Without the vector functions an idle
 queue of such a card can now keep up to 62 finished frames until it sends again.
 
+**dpdk: an IPv4 fragment gets no UDP or TCP checksum.** With `WithChecksumOffload` or
+`WithTSO` the card was asked for one, and in a later fragment could write it into the data.
+Now it computes only the checksum of the IP header, and `TransmitOffload` refuses an
+`Offload` for a fragment with `ErrBadLength`. The other known problem of these options is still there: see
+`WithChecksumOffload`.
+
 **dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it never
 returned in some versions of DPDK, among them 23.11.0. Larger batches go in several calls.
 The same goes for `net_failsafe` and `net_bonding`, which can have a memif below them.

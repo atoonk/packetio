@@ -316,6 +316,63 @@ func TestTransmitFromAsksForChecksums(t *testing.T) {
 	}
 }
 
+// A UDP or TCP checksum covers the whole packet, so the NIC cannot compute it for a fragment,
+// and in a later one would write it into the data. The one of the IPv4 header it can.
+func TestFragmentsGetNoTransportChecksum(t *testing.T) {
+	const header = mbuf.TxIPv4 | mbuf.TxIPChecksum
+	for _, c := range []struct {
+		name  string
+		field uint16
+		frag  bool
+	}{
+		{"whole", 0, false}, {"whole, do not fragment", 0x4000, false},
+		{"first", 0x2000, true}, {"middle", 0x2001, true}, {"last", 0x1000, true}, {"last, small offset", 1, true},
+	} {
+		for proto, transport := range map[byte]uint64{17: mbuf.TxUDPChecksum, 6: mbuf.TxTCPChecksum} {
+			pkt := make([]byte, 60)
+			pkt[12], pkt[14], pkt[17], pkt[23] = 8, 0x45, 46, proto
+			pkt[20], pkt[21] = byte(c.field>>8), byte(c.field)
+			want := uint64(header)
+			if !c.frag {
+				want |= transport
+			}
+			for how, send := range map[string]func(*rig, *Tx) (int, error){
+				"TransmitFrom": func(_ *rig, q *Tx) (int, error) { return q.TransmitFrom(pkt, some(1)) },
+				"SendFunc": func(_ *rig, q *Tx) (int, error) {
+					return q.SendFunc(1, func(_ int, b []byte) int { return copy(b, pkt) })
+				},
+				"Transmit": func(r *rig, q *Tx) (int, error) {
+					ds := lens(q.Alloc(1))
+					copy(r.region[ds[0].Addr:], pkt)
+					return q.Transmit(ds), nil
+				},
+			} {
+				r := newRigC(t, 16)
+				q := r.txOffload(t, poolA, 0, 16, 16, true, false)
+				if n, err := send(r, q); n != 1 || err != nil {
+					t.Fatalf("%s: %d sent, %v", how, n, err)
+				}
+				m := int(r.pmd.holding[0] - r.regionVA)
+				if f := mbuf.OlFlags(r.region, m); f != want {
+					t.Errorf("%s, protocol %d, %s: flags %#x, want %#x", c.name, proto, how, f, want)
+				}
+				if l := mbuf.TxOffload(r.region, m); l != 14|20<<7 {
+					t.Errorf("%s, protocol %d, %s: header lengths %#x", c.name, proto, how, l)
+				}
+			}
+			// Whoever asks for the checksum of a fragment is told.
+			r := newRigC(t, 16)
+			q := r.txOffload(t, poolA, 0, 16, 16, true, false)
+			ds := lens(q.Alloc(1))
+			copy(r.region[ds[0].Addr:], pkt)
+			n, err := q.TransmitOffload(ds, []packetio.Offload{{Flags: packetio.OffloadNeedsCsum, CsumStart: 34, CsumOff: 6}})
+			if c.frag != errors.Is(err, packetio.ErrBadLength) || c.frag != (n == 0) {
+				t.Errorf("%s, protocol %d, TransmitOffload: %d, %v", c.name, proto, n, err)
+			}
+		}
+	}
+}
+
 // Inside the callback of SendFunc the arrays of the queue are in use, and TransmitFrom has
 // others. It makes them once, so the same calls allocate no more there than one after the
 // other. The pretend driver allocates in both, about as much.
