@@ -946,8 +946,8 @@ func TestUnusedBuffersGoBackToTheDriver(t *testing.T) {
 				if n := into(q); n != first {
 					t.Fatalf("%d of %d packets", n, first)
 				}
-				if n := q.cfg.Returned.Len(); first == 0 && n != 0 {
-					t.Errorf("%d buffers wait after a call without a packet", n)
+				if n, has := q.cfg.Returned.Len(), q.cfg.Supply.Len(); n != 0 || has != 72 {
+					t.Errorf("after %d packets %d buffers wait, and the driver can have %d of 72", first, n, has)
 				}
 				for range 3 {
 					then(q)
