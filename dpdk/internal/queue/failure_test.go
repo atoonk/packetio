@@ -39,10 +39,6 @@ func census(t *testing.T, r *rig, q *Tx, rx *Rx, caller []packetio.Desc) {
 	for _, d := range caller {
 		put("the caller's", r.frameOf(d.Addr))
 	}
-	for va := range r.pmd.has {
-		put("the driver", r.frameOf(va-r.regionVA))
-		delete(at, r.frameOf(va-r.regionVA)) // it is among those that are counted
-	}
 	all, out := 64, int(q.Stats.InFlight.Load())
 	if rx != nil {
 		list(&rx.base, "free to receive")
@@ -50,6 +46,11 @@ func census(t *testing.T, r *rig, q *Tx, rx *Rx, caller []packetio.Desc) {
 			put("the supply", r.frameOf(va-r.regionVA))
 		}
 		all, out = 128, out+rx.NumOutstanding()-rx.cfg.Supply.Len()
+	}
+	// Last, when all the other places are known.
+	for va := range r.pmd.has {
+		put("the driver", r.frameOf(va-r.regionVA))
+		delete(at, r.frameOf(va-r.regionVA)) // it is among those that are counted
 	}
 	if len(at)+out != all {
 		t.Fatalf("%d frames found and %d counted as out, of %d", len(at), out, all)
@@ -261,11 +262,12 @@ func TestMoreFreedThanAreOut(t *testing.T) {
 					r.pmd.adverse = func(m []uint64) int { return 0 }
 					free(out + 1)
 					next(q)
-					if n := q.NumCompleted(); n != 0 {
-						t.Errorf("%d are said to be finished", n)
-					}
+					// Before NumCompleted, which would find it itself.
 					if err := q.Dead(); !errors.Is(err, packetio.ErrQueueFailed) {
 						t.Errorf("the queue says %v", err)
+					}
+					if n := q.NumCompleted(); n != 0 {
+						t.Errorf("%d are said to be finished", n)
 					}
 				})
 			})

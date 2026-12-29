@@ -211,6 +211,7 @@ func TestTransmitFromOnABrokenQueue(t *testing.T) {
 			r := build(t, 32)
 			q := r.tx(t, poolA, 0, 32, 16)
 			call := func() (n int, err error) { return q.TransmitFrom(mem, some(4)) }
+			failed := call
 			if inside {
 				plain := call
 				call = func() (n int, err error) {
@@ -222,10 +223,29 @@ func TestTransmitFromOnABrokenQueue(t *testing.T) {
 					})
 					return n, err
 				}
+				// The queue has to fail in the callback: before, SendFunc would not call it.
+				failed = func() (n int, err error) {
+					q := r.tx(t, poolA, 0, 32, 16)
+					q.SendFunc(1, func(int, []byte) int {
+						q.fail(errors.New("x"))
+						for range 2 {
+							if n, err = q.TransmitFrom(mem, some(4)); n != 0 || err == nil || err != q.Dead() {
+								t.Errorf("failed in a callback: %d, %v; the queue says %v", n, err, q.Dead())
+							}
+						}
+						return 60
+					})
+					return n, err
+				}
 			}
 			offered := func() int { return r.pmd.sent }
 			q.fail(errors.New("x"))
-			if n, err := q.TransmitFrom(mem, some(4)); n != 0 || !errors.Is(err, packetio.ErrQueueFailed) || offered() != 0 {
+			for range 2 {
+				if n, err := q.TransmitFrom(mem, some(4)); n != 0 || err == nil || err != q.Dead() || offered() != 0 {
+					t.Errorf("failed: %d, %v; the queue says %v", n, err, q.Dead())
+				}
+			}
+			if n, err := failed(); n != 0 || !errors.Is(err, packetio.ErrQueueFailed) || offered() != 0 {
 				t.Errorf("failed: %d, %v", n, err)
 			}
 			q = r.tx(t, poolA, 0, 32, 16)
