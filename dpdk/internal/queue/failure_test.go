@@ -18,7 +18,8 @@ import (
 // census counts every frame of a rig with a transmit queue on frames [0, 64) and, if rx is
 // not nil, a receive queue on [64, 128). Each has to be in exactly one place: free, held for
 // Reclaim, in the supply, with the caller, or out. Those that are out, with the driver or
-// back from it but not taken yet, are only a number, and it has to be the right one.
+// back from it but not taken yet, are only a number, and it has to be the right one. None of
+// what an adverse driver has may be in any of the other places.
 func census(t *testing.T, r *rig, q *Tx, rx *Rx, caller []packetio.Desc) {
 	t.Helper()
 	at := map[uint64]string{}
@@ -37,6 +38,10 @@ func census(t *testing.T, r *rig, q *Tx, rx *Rx, caller []packetio.Desc) {
 	q.held.All(func(f uint64) bool { put("held", f); return true })
 	for _, d := range caller {
 		put("the caller's", r.frameOf(d.Addr))
+	}
+	for va := range r.pmd.has {
+		put("the driver", r.frameOf(va-r.regionVA))
+		delete(at, r.frameOf(va-r.regionVA)) // it is among those that are counted
 	}
 	all, out := 64, int(q.Stats.InFlight.Load())
 	if rx != nil {

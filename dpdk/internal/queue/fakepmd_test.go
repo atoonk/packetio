@@ -71,7 +71,8 @@ type fakePMD struct {
 
 	// adverse, when set, is a driver that does not keep to the rules, instead of all of this.
 	adverse func(mbufs []uint64) int
-	tooMany bool // receive bursts say they gave more than they were asked for
+	has     map[uint64]bool // the mbufs that it said it took, and has not freed since
+	tooMany bool            // receive bursts say they gave more than they were asked for
 }
 
 func newFakePMD(region []byte, regionVA uint64, l mbuf.Layout) *fakePMD {
@@ -159,7 +160,7 @@ func (f *fakePMD) takes(n int) int {
 
 func (f *fakePMD) TxBurst(mbufs []uint64) int {
 	if f.adverse != nil {
-		return f.adverse(mbufs)
+		return f.misbehave(mbufs)
 	}
 	if f.ring.size > 0 {
 		n := f.burst(len(mbufs))
@@ -192,6 +193,21 @@ func (f *fakePMD) TxBurst(mbufs []uint64) int {
 			f.look(va)
 			f.sentBytes = append(f.sentBytes, bytes.Clone(f.packet(va)))
 		}
+	}
+	return n
+}
+
+// misbehave is adverse, and keeps account of what the driver has.
+func (f *fakePMD) misbehave(mbufs []uint64) int {
+	if f.has == nil {
+		f.has = map[uint64]bool{}
+	}
+	for _, va := range mbufs {
+		f.has[va] = true // it may free them in this call
+	}
+	n := f.adverse(mbufs)
+	for _, va := range mbufs[max(0, min(n, len(mbufs))):] {
+		delete(f.has, va)
 	}
 	return n
 }
@@ -269,6 +285,7 @@ var offsets = mbuf.Offsets()
 
 // free returns one mbuf to the pool it names, exactly as rte_mempool_put does.
 func (f *fakePMD) free(va uint64) {
+	delete(f.has, va)
 	m := int(va - f.regionVA)
 	p := mbuf.Pool(f.region, m)
 	r := f.returned[p]
