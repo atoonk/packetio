@@ -961,3 +961,38 @@ func TestUnusedBuffersGoBackToTheDriver(t *testing.T) {
 		}
 	})
 }
+
+// The buffers of packets that the queue drops go to the driver again when the call has no
+// other packet, because a caller who only waits never calls Fill. Frames that the caller has
+// not given to the driver stay free.
+func TestBuffersOfDroppedPacketsGoBackToTheDriver(t *testing.T) {
+	ways := map[string]func(*Rx) int{
+		"Receive": func(q *Rx) int { return len(q.Receive(64)) },
+		"Poll":    func(q *Rx) int { return len(q.ReceiveApart(64)) },
+	}
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for name, receive := range ways {
+			r := build(t, 128)
+			q := r.rx(t, poolA, 0, 128, 128)
+			q.Fill(100)
+			r.pmd.chained = true
+			for i := range 20 {
+				for range 16 { // of two or three buffers each
+					r.pmd.deliver(make([]byte, 64))
+				}
+				if n := receive(q); n != 0 || q.Stats.Chained.Load() != uint64(16*(i+1)) {
+					t.Fatalf("%s: burst %d delivered %d, and %d chained packets were dropped", name, i, n, q.Stats.Chained.Load())
+				}
+			}
+			if n := q.Stats.Chained.Load(); n != 320 || q.NumOutstanding() != 100 || q.NumFreeFrames() != 28 {
+				t.Errorf("%s: dropped %d of 320 packets, the driver has %d of 100 buffers, and %d are free",
+					name, n, q.NumOutstanding(), q.NumFreeFrames())
+			}
+			r.pmd.chained = false
+			r.pmd.deliver(make([]byte, 64))
+			if n := receive(q); n != 1 || q.Dead() != nil {
+				t.Errorf("%s: received %d of the packet behind them, %v", name, n, q.Dead())
+			}
+		}
+	})
+}

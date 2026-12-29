@@ -462,8 +462,10 @@ func TestChainedPacketsAreRefused(t *testing.T) {
 	if q.Stats.Chained.Load() != 2 {
 		t.Errorf("Chained = %d, want 2", q.Stats.Chained.Load())
 	}
-	if q.NumFreeFrames() != free+5 || q.NumOutstanding() != 32-5 {
-		t.Errorf("%d frames came back with %d outstanding, want 5 and 27", q.NumFreeFrames()-free, q.NumOutstanding())
+	// The five buffers went to the driver again.
+	if q.NumFreeFrames() != free || q.NumOutstanding() != 32 || q.Stats.Filled.Load() != 32+5 {
+		t.Errorf("%d frames are free with %d outstanding and %d filled, want %d, 32 and 37",
+			q.NumFreeFrames(), q.NumOutstanding(), q.Stats.Filled.Load(), free)
 	}
 	if err := q.Dead(); err != nil {
 		t.Errorf("a refused packet failed the queue: %v", err)
@@ -937,8 +939,16 @@ func TestAPacketOutsideItsBufferIsRefused(t *testing.T) {
 					if len(got) != 0 {
 						t.Fatalf("frame at %d, offset %d: delivered %+v, which is not in its buffer", frame, off, got)
 					}
+					// The driver can have that frame again, and no other is free.
+					var again [1]uint64
+					if n := q.cfg.Supply.Len(); n != 1 || !q.cfg.Supply.PopBulk(again[:], 1) ||
+						again[0] != r.regionVA+uint64(m) || q.pool.Len() != 0 || q.NumOutstanding() != len(all) {
+						t.Fatalf("frame at %d, offset %d: the driver can have %d, the first at %#x; %d are free and %d outstanding",
+							frame, off, n, again[0], q.pool.Len(), q.NumOutstanding())
+					}
+					continue
 				}
-				// Either way that frame is back, and no other.
+				// That frame is back, and no other.
 				if back := q.pool.Pop(2, nil); len(back) != 1 || back[0] != frame {
 					t.Fatalf("frame at %d, offset %d: %d came back", frame, off, back)
 				}

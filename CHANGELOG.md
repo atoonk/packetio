@@ -136,7 +136,8 @@ took are still handed over up to the number you ask for.
 **dpdk: a receive call that finds nothing gives the driver its unused buffers again.**
 net_memif and net_vhost take a batch of buffers and free those that no packet needs. They
 came back to the driver only with `Fill`, so `Poll(-1)` could wait for ever on a queue with
-few buffers.
+few buffers. The same goes for the buffers of packets that the queue drops, such as those
+that span several: enough of them in a row left the driver with none.
 
 **Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
 because it is also returned for a descriptor. The error of a failed dpdk queue names the

@@ -1592,7 +1592,8 @@ func (q *Rx) NumOutstanding() int { return int(q.outstanding.Load()) }
 // A packet spanning more than one mbuf is refused rather than delivered: this
 // backend keeps the MTU inside one frame precisely so that cannot happen, and a
 // chained packet would mean the queue was configured differently from what this
-// code assumes. Its frames go straight back.
+// code assumes. Its frames go straight back: to the free list, and to the driver
+// if the call has no other packet.
 func (q *Rx) Receive(max int) []packetio.Desc {
 	if q.closed.Load() || max <= 0 || q.failed() {
 		return nil
@@ -1610,7 +1611,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 			if tooMany {
 				q.gaveTooMany()
 			}
-			q.giveBack()
+			q.giveBack(0)
 			return nil
 		}
 	} else {
@@ -1619,7 +1620,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 			q.gaveTooMany()
 		}
 		if got <= 0 || got > max {
-			q.giveBack()
+			q.giveBack(0)
 			return nil
 		}
 		left = q.burst[:got]
@@ -1649,6 +1650,8 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 		q.Stats.Packets.Add(uint64(len(q.descs)))
 		q.Stats.Bytes.Add(bytes)
 		q.Stats.Batches.Add(1)
+	} else {
+		q.giveBack(taken)
 	}
 	return q.descs
 }

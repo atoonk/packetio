@@ -58,7 +58,7 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 	case r.Got > 0:
 		q.Stats.Filled.Add(uint64(r.Got))
 	default:
-		q.giveBack()
+		q.giveBack(0)
 	}
 	if got := r.N + r.TooLong; got > 0 {
 		q.Stats.Packets.Add(uint64(got))
@@ -174,12 +174,13 @@ func (q *Rx) CopyOut(mem []byte, into, descs []packetio.Desc) (n, tooLong int) {
 	return n, tooLong
 }
 
-// giveBack gives the driver again what it has returned unused. It comes after a receive that
-// brought nothing, because some drivers, such as net_memif, take 64 buffers at once and free
-// those that no packet needs. A caller who only waits would otherwise wait for ever once fewer
-// are left.
-func (q *Rx) giveBack() {
-	if n := q.DrainReturned(); n > 0 {
+// giveBack gives the driver again what it has returned unused, and the buffers of the packets
+// that the queue has just dropped, which are free. It comes after a receive that brought
+// nothing, because a caller who only waits never calls Fill, and would wait for ever once the
+// driver has too few. Some, such as net_memif, take 64 buffers at once and free those that no
+// packet needs.
+func (q *Rx) giveBack(dropped int) {
+	if n := q.DrainReturned() + dropped; n > 0 {
 		q.Fill(n)
 	}
 }
