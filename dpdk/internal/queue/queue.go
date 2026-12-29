@@ -1593,6 +1593,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 			if tooMany {
 				q.gaveTooMany()
 			}
+			q.enough(0, nil) // something can have come back all the same
 			return nil
 		}
 	} else {
@@ -1601,6 +1602,7 @@ func (q *Rx) Receive(max int) []packetio.Desc {
 			q.gaveTooMany()
 		}
 		if got <= 0 || got > max {
+			q.enough(0, nil)
 			return nil
 		}
 		left = q.burst[:got]

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/internal/pool"
 )
 
@@ -383,6 +384,55 @@ func TestWhatIsKnownWhenTooMuchWasFreed(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A buffer can come back in a call that receives nothing, although the driver had none.
+func TestAnEmptyReceiveLooksToo(t *testing.T) {
+	for name, receive := range map[string]func(q *Rx) int{
+		"Receive": func(q *Rx) int { return len(q.Receive(32)) },
+		"ReceiveInto": func(q *Rx) int {
+			n, _, _ := q.ReceiveInto(make([]byte, 64*32), rooms(32, 64))
+			return n
+		},
+	} {
+		for _, free := range []int{0, 1} {
+			eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+				r := build(t, 64)
+				q := r.rx(t, poolA, 0, 64, 32)
+				q.Fill(32)
+				va := q.cfg.Supply.peek()[0]
+				q.cfg.PMD = freeingPMD{r.pmd, va, free}
+				n := receive(q)
+				if err := q.Dead(); n != 0 || (err != nil) != (free > 0) {
+					t.Errorf("%s, %d came back: %d packets, %v", name, free, n, err)
+				}
+			})
+		}
+	}
+}
+
+// freeingPMD receives nothing, and gives back a buffer that is still in the supply.
+type freeingPMD struct {
+	*fakePMD
+	va uint64
+	n  int
+}
+
+func (p freeingPMD) RxBurst([]uint64) int {
+	mbuf.PrepareTx(p.region, int(p.va-p.regionVA), poolA, uint16(p.l.Headroom), 60)
+	for range p.n {
+		p.free(p.va)
+	}
+	return 0
+}
+
+// rooms is n entries of size bytes, one behind the other.
+func rooms(n, size int) []packetio.Desc {
+	into := make([]packetio.Desc, n)
+	for i := range into {
+		into[i] = packetio.Desc{Addr: uint64(i * size), Len: uint32(size)}
+	}
+	return into
 }
 
 // A full ring is counted, whichever way the batch would have gone.

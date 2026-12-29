@@ -54,7 +54,7 @@ that the driver may still have. It looks for these:
 - the first packet that the driver refused, but has freed
 - more buffers freed or received than the driver can have. When sending this is compared
   before each batch, after the callback of `SendFunc` has run, and when receiving once at
-  the end of a call
+  the end of a call, also if there was no packet
 - a count above what was asked for or offered, sending or receiving
 - an address that is not one of the queue's own buffers
 - a packet in a chain of buffers that does not add up
@@ -90,7 +90,8 @@ that watches it.
 These checks have a price for programs that use neither of the new calls as well. With
 DPDK's null driver and 64 packets a batch, `SendFunc` needs 222 instructions a packet
 instead of 218, `Alloc`, `Transmit` and `Complete` together 278 instead of 274, and
-receiving 185 instead of 177. With 8 packets a batch it is about 6% more.
+receiving 185 instead of 177. With 8 packets a batch it is about 6% more. A `Receive` that
+finds nothing needs 792 instead of 726.
 
 **dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
 use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, `Alloc`

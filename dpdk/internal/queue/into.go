@@ -55,6 +55,8 @@ func (q *Rx) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err 
 		q.copyRest(mem, into, &r)
 	case r.Got > 0:
 		q.Stats.Filled.Add(uint64(r.Got))
+	default:
+		q.enough(0, nil) // something can have come back all the same
 	}
 	if got := r.N + r.TooLong; got > 0 {
 		q.Stats.Packets.Add(uint64(got))
