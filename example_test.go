@@ -1,6 +1,11 @@
 package packetio_test
 
-import "github.com/atoonk/packetio"
+import (
+	"errors"
+	"log"
+
+	"github.com/atoonk/packetio"
+)
 
 // Forwarding from several receive queues on one transmit queue. A descriptor does
 // not say which queue its frame is from, so the program writes that down, by
@@ -43,4 +48,53 @@ func ExampleTxQueue_reclaim() {
 	for {
 		forward()
 	}
+}
+
+// Forwarding through memory of one's own. Copy in, change, copy out: no frame changes
+// hands. A queue that does not have the two calls does this with Receive and SendFunc.
+func ExampleBatchTransmitter() {
+	var dev packetio.Device // opened with one receive and one transmit queue
+
+	r, ok1 := dev.RxQueue(0).(packetio.BatchReceiver)
+	t, ok2 := dev.TxQueue(0).(packetio.BatchTransmitter)
+	if !ok1 || !ok2 {
+		return
+	}
+	mem, batch := make([]byte, 32*2048), make([]packetio.Desc, 32)
+	for total := 0; ; {
+		dropped, err := copyForward(r, t, mem, batch)
+		if total += dropped; err != nil {
+			log.Printf("%d packets dropped: %v", total, err)
+			return
+		}
+	}
+}
+
+func rewrite(pkt []byte) {}
+
+func copyForward(r packetio.BatchReceiver, t packetio.BatchTransmitter, mem []byte, batch []packetio.Desc) (dropped int, err error) {
+	const size = 2048 // len(mem) is at least 32*size
+	batch = batch[:32]
+	for i := range batch { // each time: Len is the length of the last packet
+		batch[i] = packetio.Desc{Addr: uint64(i * size), Len: size}
+	}
+	n, dropped, err := r.ReceiveInto(mem, batch) // dropped were longer than size
+	// Whatever err is, these n are good.
+	for _, d := range batch[:n] {
+		rewrite(mem[d.Addr:][:d.Len])
+	}
+	for tries := 0; n > 0 && tries < 3; {
+		sent, err := t.TransmitFrom(mem, batch[:n])
+		switch {
+		case errors.Is(err, packetio.ErrBadLength):
+			sent++ // skip this one: t cannot send a packet as long as that
+			dropped++
+		case err != nil:
+			return dropped + n - sent, err // the queue has failed
+		default:
+			tries++
+		}
+		batch, n = batch[sent:], n-sent
+	}
+	return dropped + n, err // there was no room for the last n; err is from ReceiveInto
 }

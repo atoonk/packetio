@@ -176,6 +176,10 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 	if extra != "" {
 		devargs += "," + extra
 	}
+	if err := errors.Join(inOtherMemory(devargs), outOfOrder(devargs)); err != nil {
+		return nil, err
+	}
+	devargs = withoutCopybreak(devargs)
 
 	// One transmit queue may be backed by several hardware send queues; see
 	// TxQueue. On a Mellanox PMD the ceiling that matters at high rate is per
@@ -437,15 +441,23 @@ func (d *Device) newTxQueue(index int, rings []share) (*TxQueue, error) {
 		// The one place that says which hardware queue this is: Go sends on
 		// it for some batches and C for the others.
 		pmd := eal.Queue{Port: d.port, Index: uint16(pmdIdx), TxCleanup: eal.TxCleanupWorks(d.info.Driver),
-			TxEmptyBurst: eal.TxEmptyBurstHelps(d.info.Driver)}
+			TxCleanupPart: eal.TxCleanupMiscounts(d.info.Driver),
+			TxEmptyBurst:  eal.TxEmptyBurstHelps(d.info.Driver)}
+		most := eal.TxBurstMost(d.info.Driver)
 		tx := burst.NewTx(uint16(pmd.Port), pmd.Index, d.region.VA,
 			len(d.region.Bytes), d.layout, s.pool.VA)
+		tx.Most(most)
+		returned, at := s.pool.Returned.Raw()
+		tx.Reuse(returned, at, d.region.VA+uint64(d.layout.MbufOffset(s.first*d.layout.Stride)),
+			s.frames*d.layout.Stride)
 		q, err := queue.NewTx(queue.Config{
 			Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 			PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.txDepth,
+			Name:     d.queueName("transmit", pmdIdx),
 			Returned: s.pool.Returned, PMD: pmd,
+			Most:      most,
 			Checksums: d.txChecksums, TSO: d.tso,
-			Sender: tx, Framer: tx,
+			Sender: tx, Framer: tx, Copier: tx,
 		})
 		if err != nil {
 			return nil, err
@@ -466,18 +478,29 @@ func (d *Device) newRxQueue(index int, s share) (*RxQueue, error) {
 		return nil, d.setupError(err)
 	}
 	pmd := eal.Queue{Port: d.port, Index: uint16(index)} // see newTxQueue
+	own := s.first * d.layout.Stride
+	supply, at := s.pool.Supply.Raw()
+	_, returned := s.pool.Returned.Raw()
 	q, err := queue.NewRx(queue.Config{
 		Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout,
 		PoolVA: s.pool.VA, FirstFrame: s.first, Frames: s.frames, Depth: d.cfg.rxDepth,
+		Name:   d.queueName("receive", index),
 		Supply: s.pool.Supply, Returned: s.pool.Returned, SupplyResets: true,
 		PMD: pmd,
 		Receiver: burst.NewRx(uint16(pmd.Port), pmd.Index, d.region.VA,
-			len(d.region.Bytes), d.layout),
+			own, s.frames*d.layout.Stride, d.layout),
+		Into: burst.NewRxInto(uint16(pmd.Port), pmd.Index, d.region.VA+uint64(own),
+			s.frames*d.layout.Stride, d.layout, supply, at, returned),
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &RxQueue{q: q, dev: d, pool: s.pool, index: index}, nil
+	return wrapRx(d, q, s.pool, index), nil
+}
+
+// queueName is how an error names one hardware queue.
+func (d *Device) queueName(direction string, index int) string {
+	return fmt.Sprintf("%s queue %d of DPDK port %d (%s)", direction, index, d.port, d.info.Driver)
 }
 
 // setupError marks a queue the driver refused as worth another try.
@@ -493,8 +516,9 @@ func (d *Device) setupError(err error) error {
 // frame lost for good.
 //
 // For a receive queue that is its own frames: populating the mempool hands them
-// all to the returned ring. A transmit ring needs room for its depth as well,
-// because it also gets back the frames of other queues it sent.
+// all to the returned ring. A transmit ring needs room for twice its depth as well,
+// because it also gets back the frames of other queues it sent: as many as the
+// driver has, and as many as it freed to take those.
 func ringSize(n int) int { return nextPow2(n) }
 
 // Info describes the open device.

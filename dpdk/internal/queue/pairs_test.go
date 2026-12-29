@@ -21,7 +21,8 @@ func TestEveryPairOfCallsGoesOn(t *testing.T) {
 }
 
 func everyPairOfCallsGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
-	const depth, turns = 32, 30
+	const depth = 32
+	turns := rounds(30)
 	calls := []struct {
 		name string
 		do   func(*mixedWorld, *logical)
@@ -31,6 +32,7 @@ func everyPairOfCallsGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 			q.Fill(w.rnd.Intn(q.NumFreeFillSlots() + 1))
 		}},
 		{"Receive", (*mixedWorld).receive}, {"Transmit", (*mixedWorld).send}, {"SendFunc", (*mixedWorld).sendFunc},
+		{"TransmitFrom", (*mixedWorld).transmitFrom},
 		{"Alloc", (*mixedWorld).alloc}, {"Free and Recycle", (*mixedWorld).giveBack},
 		{"Complete", (*mixedWorld).complete}, {"Reclaim", (*mixedWorld).reclaim},
 	}
@@ -86,6 +88,9 @@ func everyPairOfCallsGoesOn(t *testing.T, build func(testing.TB, int) *rig) {
 			}
 		}
 	}
+	if divisor > 1 {
+		return // it takes all the turns for every pair to come across everything
+	}
 	for pair, sorts := range reached {
 		if min(sorts[0], sorts[1], sorts[2], sorts[3]) == 0 {
 			t.Errorf("%s: %d frames forwarded, %d allocated, %d of SendFunc and %d held: one of these was not tested",
@@ -122,7 +127,9 @@ func (w *mixedWorld) goesOn(want int) {
 				for k := range ds {
 					ds[k].Len = 60
 				}
-				n := l.turn().Transmit(ds)
+				q := l.turn()
+				n := q.Transmit(ds)
+				l.took(q, n, 60*n)
 				for _, d := range ds[n:] {
 					w.home(d)
 				}
@@ -138,7 +145,18 @@ func (w *mixedWorld) goesOn(want int) {
 				}
 				send(fmt.Sprintf("forwarding from %d to %d", j, i), q.Receive(32))
 			}
-			send(fmt.Sprintf("SendFunc on %d", i), l.qs[l.next].AllocOwn(8))
+			for way, call := range map[string]func(q *Tx) (int, error){
+				"SendFunc":     func(q *Tx) (int, error) { return q.SendFunc(8, sixty) },
+				"TransmitFrom": func(q *Tx) (int, error) { return q.TransmitFrom(packet, some(8)) },
+			} {
+				q := l.turn()
+				n, _ := call(q)
+				l.took(q, n, 60*n)
+				done[fmt.Sprintf("%s on %d", way, i)] += n
+				ways++
+				tidy()
+			}
+			send(fmt.Sprintf("AllocOwn and Transmit on %d", i), l.qs[l.next].AllocOwn(8))
 			send(fmt.Sprintf("Alloc and Transmit on %d", i), l.qs[l.next].Alloc(8))
 		}
 		enough := len(done) == ways

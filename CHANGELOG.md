@@ -1,5 +1,192 @@
 # Changelog
 
+## v0.3.0
+
+**Two optional calls for programs that copy packets anyway.** `ReceiveInto` of
+`BatchReceiver` copies a batch of received packets into the caller's memory, and
+`TransmitFrom` of `BatchTransmitter` sends a batch out of it. The caller owns no
+frames and has nothing to recycle or free. In this release dpdk queues have them.
+
+**dpdk: `ReceiveInto` copies in C.** For 8 entries or more, one call into C takes the
+packets from the driver, copies them and hands the buffers back. Packets that `Poll` or
+`NumReceived` have found are copied first, in Go. Such a queue does not deliver a
+packet that is outside its own frames; it fails, and `Err` says why.
+
+**dpdk: `TransmitFrom` copies and sends in one call into C.** Only when no frame has
+come back yet is the driver asked for some first, in another. It usually costs less than
+`SendFunc`, because nothing is called for each packet. On a device opened with transmit
+checksum offload it is `SendFunc` underneath, and costs the same. As long as a queue is
+used for nothing but `TransmitFrom` and `SendFunc`, C also takes the frames the driver has
+freed directly.
+
+**dpdk: `SendFunc` offers the driver the whole batch.** It used to cut a batch to
+the room it knew of. Many drivers free finished packets only when they are given
+new ones, so there was more room than that, and the rest of the batch needed a
+second call. After the driver has refused some, `SendFunc` goes back to the room it
+knows of for a while, or it would build most of a batch for nothing each time.
+`TransmitFrom` does the same. `Alloc`, `Transmit` and `NumFreeSlots` have not
+changed on a queue that works. `NumInFlight`, and `in_flight` in the statistics, can now
+be up to twice the depth: some of those frames are finished, and have not been taken back
+yet.
+
+**dpdk: a driver may use a queue's buffer rings from another thread on arm64 too.**
+virtio-user does so when it reconnects. The Go side of the rings relied on the order
+in which x86 makes stores visible. This was not run on arm64: a test runs the C side of
+the rings with ThreadSanitizer and the Go side with the race detector, on amd64.
+
+**dpdk: an address from the driver that is not exactly one of the buffers it was given
+ends the queue.** `Err` says which address it was. One inside a buffer used to be
+rounded down to its start, so that a frame could have two owners.
+
+**dpdk: a packet that is not in the buffer the driver was given ends the queue.** Some
+drivers can attach other memory to a buffer, and the bytes behind the header are then
+not the packet. The queue looks at the flags for that, and at the buffer's address.
+`Open` refuses the driver arguments that switch this on: `mprq_en` (mlx5),
+`rx_extmbuf_enable` (netvsc) and `ext-buffer` (vhost). It also refuses `net_ring`, which
+always hands over the sender's buffers. Use `net_memif`, or `net_vhost` with
+`net_virtio_user`, to connect two programs.
+
+**dpdk: a queue fails when it sees its driver break the rules**, instead of using a frame
+that the driver may still have. It looks for these:
+
+- packets taken out of the middle of a batch. The driver has then moved the ones it refused,
+  and that is what the queue sees
+- the first packet that the driver refused, but has freed
+- more buffers freed or received than the driver can have. When sending this is compared
+  before each batch, after the callback of `SendFunc` has run, and when receiving once at
+  the end of a call, also if there was no packet
+- a count above what was asked for or offered, sending or receiving
+- an address that is not one of the queue's own buffers
+- a packet in a chain of buffers that does not add up
+
+**The normal build goes by the number of buffers, and that can be fooled.** Say packets A
+and B are with the driver, and it frees A twice and keeps B. Two went out and two came
+back, so the queue sees nothing wrong, and may write two new packets into the one frame. For
+sending, a build with `-tags packetio_checked` knows which buffers the driver has. It finds
+this, and a freed packet behind the first refused one. It looks before each call to the
+driver, also when one batch goes out in several. Use it to test a driver that you do
+not trust yet. If a frame has been sent again before the driver frees it a second time,
+nobody can tell. Once `Transmit` has sent something, a freed frame may also be one of
+another queue of the device, because `Transmit` can send those. `SendFunc` and
+`TransmitFrom` can use a freed buffer again at once, and no build then looks whether the
+driver has changed the pool or the next buffer that its mbuf names.
+
+When receiving, only the checked build ends the queue for a packet that says it is in one
+buffer and still names a next one. DPDK does not allow that. The normal build delivers the
+packet, and does not look at `next`: it is in the second cache line of the mbuf, and to read
+it cost 2 to 5 cycles a packet on an X550. With a driver that does this the queue loses a
+buffer each time, until it stops receiving. No frame gets two owners. You would see
+`supply_empty` rise in the queue's statistics while `outstanding` stays high, although the
+program has given all its frames back. Neither build compares the two lengths that a driver
+writes for a packet in one buffer, `pkt_len` and `data_len`: the packet is `data_len` bytes.
+
+`SendFunc` and `TransmitFrom` then return the error and how many packets are known to be
+sent. If the driver took packets out of the middle of a batch, freed too many or gave a
+wrong count, nothing is known of the last call to it, and none of those packets are
+counted, unless it said that it took them all. If the driver had the batch by then,
+`Transmit` and `TransmitOffload` return all they were offered, because none of the frames
+may be used again. If not, they return zero and the frames are still the caller's. The
+statistics count only the packets known to be sent, and the failure in `Errors`. If several
+hardware rings behind one queue fail, `Err` stays with the error of the first.
+`SendFunc` returns the failure of the ring it sends with. If its callback has sent by another
+ring of the queue and that one fails, only `Err` says so.
+`NumCompleted` can also be the call that finds the fault and ends the queue. Like the rest
+of a queue it is for the goroutine that uses the queue, and not for one that watches it.
+
+These checks have a price for programs that use neither of the new calls as well. With
+DPDK's null driver and 64 packets a batch, `SendFunc` needs 222 instructions a packet
+instead of 218, `Alloc`, `Transmit` and `Complete` together 278 instead of 274, and
+receiving 185 instead of 177. With 8 packets a batch it is about 8% more. A `Receive` that
+finds nothing needs 777 instead of 726.
+
+**dpdk: a failed queue gives nothing back.** What the driver says is free may still be in
+use. `Complete` and `Reclaim` return only what was kept for `Reclaim` before, `Alloc` and
+`Fill` do nothing, and `NumFreeSlots` and `NumFreeFillSlots` are zero. So frames of receive
+queues can be stuck in a failed transmit queue, and `NumInFlight` stays above zero. Close
+the device and open it again. That does not help if the driver attaches other memory to its
+buffers; `Err` says so then.
+
+**dpdk: bonding modes 0, 2, 4 and 6 are refused by `Open`.** DPDK's driver moves refused
+packets to the end of the batch there, so a frame could be used again while it was being
+sent. Modes 1, 3 and 5 work. netvsc inside `net_failsafe` is opened with `tx_copybreak=0`,
+because it could free a packet and then refuse it.
+
+`Open` returns `ErrUnsupported` for these modes, and for the driver and the driver arguments
+above that use other memory.
+
+**dpdk: finished frames are asked for with care on ixgbe, i40e, ice, txgbe and ngbe.**
+Their cleanup call may look at a descriptor that is not in use: ixgbe, i40e and ice count
+one too many, and txgbe and ngbe do not count in one of their two versions. On ixgbe
+without its vector functions (the SIMD code that DPDK takes by default on x86) and without
+offloads the program crashed. With transmit checksum offload a frame could come back before
+the card had sent it. The default was not affected. Without the vector functions an idle
+queue of such a card can now keep up to 62 finished frames until it sends again.
+
+**dpdk: an IPv4 fragment gets no UDP or TCP checksum.** With `WithChecksumOffload` or
+`WithTSO` the card was asked for one, and in a later fragment could write it into the data.
+Now it computes only the checksum of the IP header, and `TransmitOffload` refuses an
+`Offload` for a fragment with `ErrBadLength`. The other known problem of these options is still there: see
+`WithChecksumOffload`.
+
+**dpdk: `net_memif` is offered at most 128 packets in a call.** With 256 or more it never
+returned in some versions of DPDK, among them 23.11.0. Larger batches go in several calls.
+The same goes for `net_failsafe` and `net_bonding`, which can have a memif below them.
+`Batches` in the transmit statistics counts each driver call that took at least one packet.
+
+**dpdk: a driver is asked for a multiple of eight packets.** DPDK requires that of a program
+that is to work with every driver. `Receive` passed on the number it was given, and a driver
+may return nothing for one like 9 or 31, for as long as the program asks for it. We found no
+such driver in DPDK 23.11: the vector functions of ixgbe, i40e, ice, iavf, mlx5 and virtio
+round the number down themselves. With the other drivers `Receive(31)` now asks for 24
+packets, and the rest comes with the next call. Packets that `Poll` or `NumReceived` already
+took are still handed over up to the number you ask for.
+
+**dpdk: frames that your program never saw go back to the driver.**
+net_memif takes 32 buffers at a time (one by one if `bsize` is larger than the room in a
+frame), and net_vhost with a packed ring as many as it is asked for, up to 32. They free
+those that no packet needs, and with too few they receive nothing. `Fill` made these free,
+but gave the driver only as many frames as it was asked for, and a receive call that found
+nothing did nothing with them. The buffers of packets that the queue drops, such as those
+that span several, stayed free as well. So the driver could run out while most of the frames
+were free, however many the queue had, and `Poll(-1)` waited for ever. Now every frame that
+your program never saw goes back to the driver without your counting it: at once if the
+packet was dropped, and otherwise with the next `Fill`, on top of the number you pass, or
+with a receive call that finds nothing. Frames that you hold back stay out.
+
+This can change what `Fill` returns to an existing program. The result is still never more
+than the number you pass, and what the driver gets beyond that number is not reported. But
+the frames that came back unused no longer stay behind for later calls. So a program that
+asks for more than it has recycled gets a smaller number sooner, and 0 when it has no free
+frame of its own and none has come back. Before, such a call could draw on frames that the
+program never knew it had. `Filled` in the receive statistics counts every frame that the
+driver gets, also those it gets again.
+
+Two faults of net_memif in DPDK 23.11 are left. If its packet buffers (`bsize`) are larger
+than the room in a frame, and it finds no buffer for the rest of a packet that spans
+several, it loses the ones that it had filled. A queue with few frames, fewer than about
+three times as many as it asks for packets in a call, can stop that way. net_vhost drops the
+packet then, and counts it nowhere.
+
+The other is in sending. If `bsize` is smaller than the room in a frame, a packet larger
+than `bsize` takes several slots of the ring, and when too few are free net_memif can write
+over packets that the receiver has not read yet. They are lost, and nothing counts them. To
+avoid it, make `bsize` at least as large as the packets you send.
+
+**Error texts and counters.** `ErrBadLength` now reads `packetio: invalid length`,
+because it is also returned for a descriptor. The error of a failed dpdk queue names the
+queue and says what to do. The dpdk receive statistics have a new counter `too_long`:
+packets that `ReceiveInto` dropped because the entry was too short.
+
+This release was run on an Intel X550 (ixgbe), with the driver's vector functions and
+without them, on a Mellanox ConnectX-6 Lx (mlx5) and an AWS ENA (ena), and on net_memif,
+net_virtio_user, net_vhost, net_af_packet and net_null. For i40e, ice, iavf, igb, igc,
+vmxnet3, bnxt, netvsc, net_tap, net_af_xdp, net_failsafe and net_bonding the driver's source
+in DPDK 23.11 was read instead.
+
+Known, and not new: net_af_xdp, netvsc, and bnxt while it resets a ring may use a queue's
+buffers from two threads at the same time, which can give a frame two owners. With net_af_xdp and netvsc,
+receive and send from one goroutine.
+
 ## v0.2.1
 
 **dpdk: `SendFunc` writes and sends its frames in one pass, and `Fill` no longer

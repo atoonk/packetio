@@ -257,9 +257,9 @@ func WithPromiscuous() Option { return func(c *config) { c.promisc = true } }
 //
 // Do not use it for packets you send yet. Drivers expect part of the UDP or TCP
 // checksum to be in the packet already, which this backend neither writes nor
-// checks, and a fragment gets a checksum it must not have, so packets can go out
-// with a wrong one. Leave the option out, and send packets whose checksums are
-// complete.
+// checks, so packets can go out with a wrong one. That goes for every way to send.
+// Leave the option out, and send packets whose checksums are complete. For an IPv4
+// fragment only the checksum of the IP header is computed.
 func WithChecksumOffload() Option { return func(c *config) { c.checksums = true } }
 
 // WithTSO asks the NIC to cut super-frames into MTU-sized segments, so one

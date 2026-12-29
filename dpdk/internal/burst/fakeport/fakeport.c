@@ -19,9 +19,16 @@ static int lie;
 static void *data[RTE_MAX_QUEUES_PER_PORT];
 static void *clbk[RTE_MAX_QUEUES_PER_PORT];
 
+static int drive;
+extern uint16_t pioFakeDriver(uint64_t *mbufs, uint16_t n); /* in fakeport.go */
+static int drive_rx;
+extern uint16_t pioFakeRxDriver(uint64_t *mbufs, uint16_t n);
+
 static uint16_t fake_tx(void *q, struct rte_mbuf **pkts, uint16_t n)
 {
 	(void)q;
+	if (drive)
+		return pioFakeDriver((uint64_t *)pkts, n);
 	memcpy(offered, pkts, n * sizeof(*pkts));
 	n_offered = n;
 	n_taken = n < accept_max ? n : accept_max;
@@ -29,25 +36,37 @@ static uint16_t fake_tx(void *q, struct rte_mbuf **pkts, uint16_t n)
 }
 
 static uint64_t given[UINT16_MAX];
-static uint32_t n_given;
+static uint32_t n_given, next_given, burst_max = UINT16_MAX, group = 1;
 
 static uint16_t fake_rx(void *q, struct rte_mbuf **pkts, uint16_t n)
 {
 	(void)q;
-	if (lie)
+	if (drive_rx)
+		return pioFakeRxDriver((uint64_t *)pkts, n);
+	if (lie && next_given == n_given)
 		return n + 1;
-	if (n > n_given)
-		n = n_given;
-	memcpy(pkts, given, n * sizeof(*pkts));
-	n_given = 0;
+	if (group > 1 && n % 8 != 0)
+		return 0; /* as rte_ethdev.h allows a driver */
+	if (n > burst_max)
+		n = burst_max;
+	if (n > n_given - next_given)
+		n = n_given - next_given;
+	n -= n % group;
+	memcpy(pkts, given + next_given, n * sizeof(*pkts));
+	next_given += n;
 	return n;
 }
 
 uint64_t *pio_fake_give(uint32_t n)
 {
 	n_given = n;
+	next_given = 0;
 	return given;
 }
+
+uint32_t pio_fake_left(void) { return n_given - next_given; }
+void pio_fake_group(uint32_t n) { group = n; }
+void pio_fake_burst_max(uint32_t n) { burst_max = n; }
 
 uint16_t pio_fake_rx_burst(uint64_t *mbufs, uint16_t n)
 {
@@ -72,6 +91,8 @@ int pio_fake_install(void)
 }
 
 void pio_fake_accept(uint32_t n) { accept_max = n; }
+void pio_fake_drive(int on) { drive = on; }
+void pio_fake_drive_rx(int on) { drive_rx = on; }
 void pio_fake_lie(int on) { lie = on; }
 
 uint64_t *pio_fake_took(uint32_t *n, uint32_t *taken)

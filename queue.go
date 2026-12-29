@@ -82,7 +82,9 @@ type TxQueue interface {
 	// no separate kick or flush step.
 	//
 	// A short return is backpressure, not an error: the ring is full, or a
-	// descriptor was refused. Ask Err whether the queue is still alive.
+	// descriptor was refused. Ask Err whether the queue is still alive. If it fails in
+	// this call and nobody can tell whose the frames are, the result is all that were
+	// offered, sent or not, so that none is used again.
 	Transmit(descs []Desc) int
 
 	// Err reports that the queue is out of service, or nil while it is
@@ -94,6 +96,9 @@ type TxQueue interface {
 	// work again" -- and the second one looks exactly like a slow link
 	// forever. A caller that loops on Transmit should ask after a run of
 	// zeroes. Close it and open a new device; nothing revives a failed queue.
+	//
+	// Frames that a failed queue has sent may not come back before the device is
+	// closed, received ones among them, so do not wait for them.
 	Err() error
 
 	// Complete deals with frames whose transmission has finished, and reports
@@ -142,7 +147,8 @@ type TxQueue interface {
 	//
 	// It is not a way to wait for the end. Some drivers keep the last frames
 	// they sent until they are given more or the device is closed, so this may
-	// never reach zero on an idle queue. Give such a wait a time limit.
+	// never reach zero on an idle queue. Give such a wait a time limit. On a queue
+	// that has failed it may never reach zero at all.
 	NumInFlight() int
 
 	// NumFreeSlots is how many frames Transmit can offer to the NIC or its
@@ -160,7 +166,7 @@ type TxQueue interface {
 	// was built is transmitted. A length below zero or past len(frame) is
 	// ErrBadLength: the entire batch is abandoned, every frame returns to the
 	// pool, and nothing is transmitted. SendFunc reports how many packets
-	// reached the NIC.
+	// reached the NIC. If the queue fails, those are the ones known to have.
 	SendFunc(count int, build func(i int, frame []byte) int) (int, error)
 
 	// Stats reports counters for this queue. Like Err, it is safe to call
@@ -190,7 +196,9 @@ type RxQueue interface {
 	Region() Region
 
 	// Fill posts up to n frames from the pool for the NIC to receive into and
-	// returns how many it posted.
+	// returns how many it posted. On dpdk it also posts again the frames that
+	// the driver has given back unused, and what that makes beyond n is not in
+	// the result.
 	Fill(n int) int
 
 	// Poll waits until at least one packet has arrived or timeout elapses, and
@@ -228,7 +236,8 @@ type RxQueue interface {
 	// Recycle returns received frames to the pool.
 	Recycle(descs []Desc)
 
-	// NumFreeFillSlots is how many more frames the receive ring can hold.
+	// NumFreeFillSlots is how many more frames the receive ring can hold. On
+	// dpdk and afpacket it is never more than there are in the free pool.
 	NumFreeFillSlots() int
 
 	// NumReceived is how many packets are ready for Receive right now.

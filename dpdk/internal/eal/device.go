@@ -12,11 +12,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
 )
@@ -569,10 +571,15 @@ func (m *Mempool) Check() error {
 // share them without a crossing.
 func ringOver(r *C.struct_pio_ring, size int) (*queue.Ring, error) {
 	buf := unsafe.Slice((*uint64)(unsafe.Pointer(r.buf)), size)
-	return queue.NewRingOver(buf,
-		(*uint32)(unsafe.Pointer(&r.head)),
-		(*uint32)(unsafe.Pointer(&r.tail)))
+	return queue.NewRingOver(buf, (*count.Index)(unsafe.Pointer(&r.head)))
 }
+
+// The end of a pio_ring is a count.Index. If it is not, one of these is negative and does
+// not compile.
+const (
+	_ = -uint(unsafe.Offsetof(C.struct_pio_ring{}.tail) - unsafe.Offsetof(C.struct_pio_ring{}.head) ^ unsafe.Offsetof(count.Index{}.Tail))
+	_ = -uint(unsafe.Offsetof(C.struct_pio_ring{}.lost) - unsafe.Offsetof(C.struct_pio_ring{}.head) ^ unsafe.Offsetof(count.Index{}.Lost))
+)
 
 // Layout reports what the mempool library actually built, so a caller can check
 // it rather than trust it: DPDK pads between objects unless told not to, and an
@@ -599,8 +606,7 @@ func (m *Mempool) Drops() uint64 {
 	if m.pool == nil {
 		return m.lastDrops
 	}
-	// The C side adds with a relaxed atomic; this load is the other half.
-	return atomic.LoadUint64((*uint64)(unsafe.Pointer(&m.pool.drops)))
+	return uint64(atomic.LoadUint32((*uint32)(unsafe.Pointer(&m.pool.returned.lost))))
 }
 
 // Empty is how many bulk gets the supply could not satisfy.
@@ -630,7 +636,7 @@ func (m *Mempool) Free() {
 	// Read the counters and drop the pointer before the memory goes, so that
 	// a Stats racing this sees the last values rather than a freed struct.
 	if pool != nil {
-		m.lastDrops, m.lastEmpty = uint64(pool.drops), uint64(pool.empty)
+		m.lastDrops, m.lastEmpty = uint64(pool.returned.lost), uint64(pool.empty)
 	}
 	m.mp, m.pool, m.Supply, m.Returned = nil, nil, nil, nil
 	m.mu.Unlock()
@@ -651,9 +657,23 @@ type Queue struct {
 	// TxCleanupWorks.
 	TxCleanup bool
 
+	// TxCleanupPart says that it may not ask for all frames; see TxCleanupMiscounts.
+	TxCleanupPart bool
+
 	// TxEmptyBurst says that Poke is to send a burst of nothing; see
 	// TxEmptyBurstHelps.
 	TxEmptyBurst bool
+}
+
+// TxBurstMost is how many packets this driver can be offered in one call. net_memif counts
+// them in eight bits in some versions of DPDK, among them 23.11.0, and never comes
+// back from a call with 256 or more. The other two may be a layer over it.
+func TxBurstMost(driver string) int {
+	switch driver {
+	case "net_memif", "net_failsafe", "net_bonding":
+		return 128
+	}
+	return math.MaxUint16
 }
 
 // TxCleanupWorks reports whether rte_eth_tx_done_cleanup may be called on a port
@@ -671,13 +691,41 @@ type Queue struct {
 // than tx_free_thresh descriptors are left, which is before the ring is full.
 func TxCleanupWorks(driver string) bool { return driver != "net_iavf" }
 
+// TxCleanupMiscounts reports whether this driver frees frames that are not finished if
+// rte_eth_tx_done_cleanup is asked for all that are.
+//
+// These drivers free 32 at a time, and look at the last descriptor of the next 32 to see
+// whether the card is done. Whether 32 are out at all they get wrong by one, because one
+// descriptor always stays empty. With 31 out they look at a descriptor that is not in use,
+// and it can say done from the lap before, or from the start. Without offloads they then
+// follow a null pointer. With them they free frames that the card has yet to send.
+//
+// The vector functions refuse the call. The others may be asked as cleanupMost says.
+func TxCleanupMiscounts(driver string) bool {
+	switch strings.TrimSuffix(driver, "_vf") {
+	case "net_ixgbe", "net_i40e", "net_ice", "net_ice_dcf", "net_txgbe", "net_ngbe":
+		return true
+	}
+	return false
+}
+
+// cleanupMost is how many frames to ask such a driver for when it has held of them. It goes
+// on only while it has freed fewer, so with 31 left out it never looks when fewer than 32 are
+// out. Zero is not to ask: to the driver it would mean all.
+//
+// Up to 62 can be left: without offloads the driver only frees whole 32s of what it is asked
+// for, and 62 held is to ask for 31. All whole 32s of held would do there, but not with
+// offloads. A packet can take two descriptors then, and 31 of those are fewer than 31 frames.
+func cleanupMost(held int) int { return max(held-31, 0) }
+
 // TxEmptyBurstHelps reports whether this driver frees finished frames in a burst
 // of no packets, and in no other way we may ask for. bnxt does: it has no cleanup
 // call. The vector paths of ixgbe, i40e, ice and iavf, and virtio, do nothing at
 // all in an empty burst.
 func TxEmptyBurstHelps(driver string) bool { return driver == "net_bnxt" }
 
-// TxBurst hands mbuf addresses to the driver and returns how many it took.
+// TxBurst hands mbuf addresses to the driver in one call, no more than TxBurstMost, and
+// returns how many it says it took.
 func (q Queue) TxBurst(mbufs []uint64) int {
 	if len(mbufs) == 0 {
 		return 0
@@ -695,16 +743,28 @@ func (q Queue) RxBurst(out []uint64) int {
 		(*C.uint64_t)(unsafe.Pointer(&out[0])), C.uint16_t(len(out))))
 }
 
-// Poke asks the driver to look at its transmit completions.
-func (q Queue) Poke() {
-	how := C.int(C.PIO_POKE_STATUS)
+// Poke asks the driver to look at its transmit completions. held is how many frames it has.
+// It returns whether it did: with few frames there it may not be safe.
+func (q Queue) Poke(held int) bool {
+	how, most, ok := q.poke(held)
+	if ok {
+		C.pio_tx_poke(C.uint16_t(q.Port), C.uint16_t(q.Index), C.int(how), C.uint32_t(most))
+	}
+	return ok
+}
+
+// poke is how to ask, and for how many frames at most, with 0 for all; or not to.
+func (q Queue) poke(held int) (how, most int, ok bool) {
 	switch {
 	case q.TxEmptyBurst:
-		how = C.PIO_POKE_BURST
+		return C.PIO_POKE_BURST, 0, true
+	case q.TxCleanup && q.TxCleanupPart:
+		most = cleanupMost(held)
+		return C.PIO_POKE_CLEANUP, most, most > 0
 	case q.TxCleanup:
-		how = C.PIO_POKE_CLEANUP
+		return C.PIO_POKE_CLEANUP, 0, true
 	}
-	C.pio_tx_poke(C.uint16_t(q.Port), C.uint16_t(q.Index), how)
+	return C.PIO_POKE_STATUS, 0, true
 }
 
 // ----------------------------------------------------------------- steering

@@ -82,6 +82,21 @@ func TestParseOptionsAndV6(t *testing.T) {
 	}
 }
 
+// A later fragment has no L4 header, so it need not have room for one.
+func TestParseFragments(t *testing.T) {
+	for field, whole := range map[uint16]bool{0: true, 0x4000: true, 0x2000: false, 0x2001: false, 1: false, 0x1fff: false} {
+		ip := append(ipv4(5, ProtoTCP), make([]byte, 20)...)
+		ip[6], ip[7] = byte(field>>8), byte(field)
+		h, ok := Parse(pkt(nil, etherIPv4, ip...))
+		if !ok || !h.IPv4 || h.L3Len != 20 || (h.Proto == ProtoTCP) != whole {
+			t.Errorf("fragment field %#x: %+v, %v", field, h, ok)
+		}
+		if _, ok := Parse(pkt(nil, etherIPv4, ip[:28]...)); ok == whole {
+			t.Errorf("fragment field %#x with 8 bytes behind the header: %v", field, ok)
+		}
+	}
+}
+
 // Everything Parse refuses. Each of these would otherwise become a checksum
 // written at an offset derived from a header that is not there.
 func TestParseRefuses(t *testing.T) {

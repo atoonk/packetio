@@ -527,12 +527,56 @@ for _, d := range rq.Receive(64) {
 If your packets already live in your own memory, `GatherTransmitter` skips the
 region entirely and sends from your slices.
 
+A program that copies every packet into buffers of its own can leave the copy to the
+queue, where it implements `BatchReceiver` and `BatchTransmitter`. One call then does
+what `Receive`, the copies, `Recycle` and `Fill` did, and no frames change hands:
+
+```go
+if r, ok := rq.(packetio.BatchReceiver); ok {
+        // On entry each Desc is a place in mem and the room there.
+        n, tooLong, err := r.ReceiveInto(mem, into)
+}
+```
+
+This receives up to 32 packets, changes them in `mem` and sends them:
+
+```go
+func forward(r packetio.BatchReceiver, t packetio.BatchTransmitter, mem []byte, batch []packetio.Desc) (dropped int, err error) {
+        const size = 2048 // len(mem) is at least 32*size
+        batch = batch[:32]
+        for i := range batch { // each time: Len is the length of the last packet
+                batch[i] = packetio.Desc{Addr: uint64(i * size), Len: size}
+        }
+        n, dropped, err := r.ReceiveInto(mem, batch) // dropped were longer than size
+        // Whatever err is, these n are good.
+        for _, d := range batch[:n] {
+                rewrite(mem[d.Addr:][:d.Len])
+        }
+        for tries := 0; n > 0 && tries < 3; {
+                sent, err := t.TransmitFrom(mem, batch[:n])
+                switch {
+                case errors.Is(err, packetio.ErrBadLength):
+                        sent++ // skip this one: t cannot send a packet as long as that
+                        dropped++
+                case err != nil:
+                        return dropped + n - sent, err // the queue has failed
+                default:
+                        tries++
+                }
+                batch, n = batch[sent:], n-sent
+        }
+        return dropped + n, err // there was no room for the last n; err is from ReceiveInto
+}
+```
+
 ## What is here
 
     packetio               Desc, Region, TxQueue, RxQueue, Device: the API
     match.go               SteeringFilter and Match: what to steer
     offload.go             virtio_net_hdr: segmentation and checksum metadata
     internal/pool          the free-frame list, one per queue per direction
+    batch.go               receive into, and send from, the caller's own memory
+    internal/batch         the same with the ordinary methods, for reference
     internal/conform       the contract in BACKENDS.md, as a test every backend runs
 
     mlx5                   Direct Verbs; see mlx5/README.md

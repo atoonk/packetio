@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/atoonk/packetio"
@@ -124,6 +125,85 @@ func safePCIAddr(addr string) bool {
 	}
 	return pciAddr.MatchString(addr)
 }
+
+type driverArg struct{ key, value string }
+
+// driverArgs is what stands between the commas of a device's specification: the arguments
+// of the device, and of those inside another one, as in net_failsafe0,dev(net_x,key=value).
+// Nothing within a value is an argument, such as a path with a "=" in it.
+func driverArgs(devargs string) []driverArg {
+	var args []driverArg
+	for _, s := range strings.Split(devargs, ",") {
+		if key, value, given := strings.Cut(s, "="); given {
+			args = append(args, driverArg{key, strings.TrimRight(value, ")")})
+		}
+	}
+	return args
+}
+
+// inOtherMemory is an error if the driver would deliver packets in other memory than the
+// buffers it was given. net_ring always does: it hands over the buffers of whoever sent.
+// Others attach memory of their own to the mbuf, and only if an argument says so: mprq_en
+// is mlx5's, rx_extmbuf_enable netvsc's and ext-buffer vhost's. A queue that meets such a
+// packet all the same fails.
+func inOtherMemory(devargs string) error {
+	if netRing.MatchString(devargs) {
+		return fmt.Errorf("dpdk: %w: the net_ring driver delivers the sender's buffers instead of the ones it "+
+			"was given; net_memif and net_vhost with net_virtio_user connect programs", packetio.ErrUnsupported)
+	}
+	for _, arg := range driverArgs(devargs) {
+		switch arg.key {
+		case "mprq_en", "rx_extmbuf_enable", "ext-buffer":
+			if n, err := strconv.ParseInt(arg.value, 0, 64); err != nil || n != 0 {
+				return fmt.Errorf("dpdk: %w: the driver argument %s=%s makes the driver deliver packets in other memory "+
+					"than the buffers it was given; leave it out or set it to 0", packetio.ErrUnsupported, arg.key, arg.value)
+			}
+		}
+	}
+	return nil
+}
+
+// outOfOrder is an error if the driver may take packets out of the middle of a batch.
+// Bonding does, in the modes that deal a batch out to several members: it moves what one
+// member refused to the end, and a caller who goes by the count then uses frames that
+// are still being sent. Modes 1, 3 and 5 take the first packets of a batch.
+func outOfOrder(devargs string) error {
+	if !bonding.MatchString(devargs) {
+		return nil
+	}
+	for _, arg := range driverArgs(devargs) {
+		if arg.key != "mode" {
+			continue
+		}
+		if n, err := strconv.ParseUint(arg.value, 0, 8); err != nil || n != 1 && n != 3 && n != 5 {
+			return fmt.Errorf("dpdk: %w: bonding in mode %s takes packets out of the middle of a batch; "+
+				"use mode 1, 3 or 5", packetio.ErrUnsupported, arg.value)
+		}
+	}
+	return nil
+}
+
+// withoutCopybreak tells netvsc not to copy small packets into a common buffer when it
+// sends. When the channel is full it may otherwise free a packet and say that it did not
+// take it. netvsc has no name that this package opens; it can only be inside net_failsafe,
+// by the UUID it has on its bus. The last of several arguments counts.
+func withoutCopybreak(devargs string) string {
+	if !failsafe.MatchString(devargs) {
+		return devargs
+	}
+	return netvsc.ReplaceAllString(devargs, "$1,tx_copybreak=0)")
+}
+
+var failsafe = regexp.MustCompile(`^(vdev:)?(net|eth)_failsafe`)
+
+var netvsc = regexp.MustCompile(`((?:^|,)dev\((?:vmbus:)?[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}(?:,[^()]*)?)\)`)
+
+// bonding matches the driver by any of its names, like netRing.
+var bonding = regexp.MustCompile(`(^|(^|,)(slave=|member=|dev\())(vdev:)?(net_bonding|net_bond|eth_bond)`)
+
+// netRing matches the driver by either of its names, as the device or as one inside
+// another (bonding, failsafe), but not in a path.
+var netRing = regexp.MustCompile(`(^|(^|,)(slave=|member=|dev\())(vdev:)?(net|eth)_ring`)
 
 var pciAddr = regexp.MustCompile(`^([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$`)
 

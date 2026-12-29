@@ -19,28 +19,29 @@
 /* pio_ring is one of the two arrays that stand between the driver and
  * packetio's free list.
  *
- * Go and the mempool ops share it. Each index has exactly one writer: Go moves
- * the supply's tail and the returned ring's head, the driver moves the other
- * two. Both run on the queue's own thread -- the driver only touches a ring
- * from inside a burst call that thread made -- so there is nothing to
- * synchronise and no atomic here.
+ * Go and the mempool ops share it. Each index has exactly one writer: the
+ * queue moves the supply's tail, in Go or in burst.c, and the returned ring's
+ * head, the driver moves the other two. Mostly both run on the queue's own
+ * thread, as the driver touches a ring from inside a burst call that thread made.
+ * But virtio-user refills and empties a queue on another thread when it
+ * reconnects, so an index is stored with release once the entries are dealt
+ * with, and the other side loads it with acquire before it touches any.
  */
 struct pio_ring {
 	uint64_t *buf;   /* mbuf addresses; capacity is mask+1, a power of two */
 	uint32_t  mask;
-	uint32_t  pad;
 	uint32_t  head;  /* consumer reads here */
 	uint32_t  tail;  /* producer writes here */
+	uint32_t  lost;  /* frees that did not fit; from head on this is count.Index */
 };
 
 /* pio_pool is what a mempool's pool_config points at: the supply the driver
  * takes receive buffers from, and the returned ring it frees finished buffers
- * into. drops counts frees that did not fit, which must never happen -- the
- * rings are sized from the queue depth so that they cannot. */
+ * into. The rings are sized from the queue depth, so that a driver which frees only
+ * what it has never finds one full. */
 struct pio_pool {
 	struct pio_ring supply;
 	struct pio_ring returned;
-	uint64_t drops;
 	uint64_t empty;   /* bulk gets the supply could not satisfy */
 };
 
@@ -208,7 +209,8 @@ uint16_t pio_tx_burst(uint16_t port, uint16_t q, uint64_t *mbufs, uint16_t n);
  * intended one may not be called. On a few drivers a burst of no packets does it.
  * TxCleanupWorks and TxEmptyBurstHelps in device.go say which is which. */
 enum { PIO_POKE_STATUS, PIO_POKE_CLEANUP, PIO_POKE_BURST };
-void pio_tx_poke(uint16_t port, uint16_t q, int how);
+/* most is how many frames the cleanup may free, or 0 for all: see TxCleanupMiscounts. */
+void pio_tx_poke(uint16_t port, uint16_t q, int how, uint32_t most);
 
 /* ------------------------------------------------------------- the steering */
 

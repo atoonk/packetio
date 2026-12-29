@@ -49,7 +49,7 @@ func batchGoesBack(t *testing.T, size int) {
 			case 1:
 				bad, out[at] = "after", uint64((first+count)*size)
 			case 2:
-				bad, out[at] = "inside a frame", out[at]+32
+				bad, out[at] = "inside a frame", out[at]+uint64([]int{8, 32, 64, 128, size - 64}[rnd.Intn(5)])
 			}
 		}
 		if rnd.Intn(8) == 0 {

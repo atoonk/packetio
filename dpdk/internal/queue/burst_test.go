@@ -4,8 +4,10 @@ package queue
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math/rand"
+	"slices"
 	"testing"
 	"unsafe"
 
@@ -14,6 +16,7 @@ import (
 	"github.com/atoonk/packetio/dpdk/internal/burst/fakeport"
 	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
+	"github.com/atoonk/packetio/internal/batch"
 	"github.com/atoonk/packetio/internal/pool"
 )
 
@@ -32,31 +35,61 @@ func newRigC(t testing.TB, frames int) *rig {
 	t.Helper()
 	r := newRigAt(t, frames, func(b []byte) uint64 { return uint64(uintptr(unsafe.Pointer(&b[0]))) })
 	r.sender = func(r *rig, poolVA uint64) DescSender {
-		return &fakeSender{burst.NewTx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, poolVA), r.pmd}
+		return &fakeSender{burst.NewTx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, poolVA), r.pmd, r.pmd.returned[poolVA]}
 	}
 	r.resets = true
 	r.receiver = func(r *rig) DescReceiver {
-		return &fakeReceiver{burst.NewRx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l), r.pmd}
+		return &fakeReceiver{c: burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, len(r.region), r.l)}
+	}
+	r.into = func(r *rig, supply, returned *Ring) IntoReceiver {
+		buf, at := supply.Raw()
+		_, back := returned.Raw()
+		return &fakeInto{c: burst.NewRxInto(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, buf, at, back)}
 	}
 	return r
 }
 
-// fakeReceiver has the pretend port deliver what the fake driver would.
+// fakeReceiver receives in C, with the queue's driver behind the pretend port.
 type fakeReceiver struct {
-	c   *burst.Rx
-	pmd *fakePMD
+	c *burst.Rx
+	q *Rx
 }
 
-func (s *fakeReceiver) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, b uint64) {
-	mbufs := make([]uint64, len(out))
-	fakeport.Give(mbufs[:s.pmd.RxBurst(mbufs)])
+func (s *fakeReceiver) of(q *Rx) { s.q = q }
+
+func (s *fakeReceiver) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, b uint64, tooMany bool) {
+	receivedInC++
+	fakeport.DriveRx(s.q.cfg.PMD.RxBurst)
+	defer fakeport.DriveRx(nil)
 	return s.c.RecvDescs(out, scratch)
+}
+
+// fakeInto is the same for ReceiveInto.
+type fakeInto struct {
+	c *burst.RxInto
+	q *Rx
+}
+
+func (s *fakeInto) of(q *Rx) { s.q = q }
+
+func (s *fakeInto) CopyBurst(mem []byte, into []packetio.Desc, scratch []uint64, out int) count.Into {
+	receivedInC++
+	fakeport.DriveRx(s.q.cfg.PMD.RxBurst)
+	defer fakeport.DriveRx(nil)
+	return s.c.CopyBurst(mem, into, scratch, out)
 }
 
 // fakeSender passes on to the fake driver what reached the pretend port.
 type fakeSender struct {
-	c   *burst.Tx
-	pmd *fakePMD
+	c        *burst.Tx
+	pmd      *fakePMD
+	returned *Ring
+}
+
+func (s *fakeSender) reuse(first, frames int) {
+	buf, at := s.returned.Raw()
+	l := s.pmd.l
+	s.c.Reuse(buf, at, s.pmd.regionVA+uint64(l.MbufOffset(first*l.Stride)), frames*l.Stride)
 }
 
 // Batches C was given, so that a test can tell that it was.
@@ -65,10 +98,15 @@ var sentInC int
 // Batches of SendFunc that C was given.
 var framedInC int
 
-func (s *fakeSender) SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *count.Tx) int {
+func (s *fakeSender) SendFrames(frames []uint64, lens []uint32, scratch []uint64, c *count.Tx) (int, count.Fault) {
 	framedInC++
+	if s.pmd.adverse != nil {
+		fakeport.Drive(s.pmd.misbehave)
+		defer fakeport.Drive(nil)
+		return s.c.SendFrames(frames, lens, scratch, c)
+	}
 	s.ready(len(frames))
-	sent := s.c.SendFrames(frames, lens, scratch, c)
+	sent, fault := s.c.SendFrames(frames, lens, scratch, c)
 	offered, taken := fakeport.Took()
 	if len(offered) != len(frames) {
 		s.pmd.fault = fmt.Errorf("%d packets were built and the driver was offered %d", len(frames), len(offered))
@@ -76,7 +114,50 @@ func (s *fakeSender) SendFrames(frames []uint64, lens []uint32, scratch []uint64
 	if got := s.pmd.TxBurst(offered); got != taken || got != sent {
 		s.pmd.fault = fmt.Errorf("the driver took %d, and the queue was told %d", taken, sent)
 	}
-	return sent
+	return sent, fault
+}
+
+// Batches of TransmitFrom that C was given.
+var copiedInC int
+
+func (s *fakeSender) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, c *count.Tx) (valid, sent int, fault count.Fault, ok bool) {
+	copiedInC++
+	if s.pmd.adverse != nil {
+		fakeport.Drive(s.pmd.misbehave)
+		defer fakeport.Drive(nil)
+		head := *s.returned.head
+		valid, sent, fault, ok = s.c.CopyFrames(mem, from, reuse, frames, scratch, c)
+		reusedInC += int(*s.returned.head - head) // what C has really taken from the ring
+		return valid, sent, fault, ok
+	}
+	good, n := 0, reuse+len(frames)
+	for good < n && batch.CheckFrom(mem, good, from[good], uint64(s.pmd.l.MaxPacket())) == nil {
+		good++
+	}
+	front := slices.Clone(s.returned.peek()[:reuse])
+	was := s.returned.Len()
+	s.ready(good)
+	valid, sent, fault, ok = s.c.CopyFrames(mem, from, reuse, frames, scratch, c)
+	offered, taken := fakeport.Took()
+	if !ok {
+		if s.returned.Len() != was || len(offered) != 0 {
+			s.pmd.fault = errors.New("C refused the returned frames, and has done something")
+		}
+		return valid, sent, fault, ok
+	}
+	reusedInC += reuse
+	if !slices.Equal(front, scratch[:reuse]) || s.returned.Len() != was-reuse {
+		s.pmd.fault = fmt.Errorf("C took %x and left %d; the oldest were %x of %d", scratch[:reuse], s.returned.Len(), front, was)
+	}
+	if len(offered) != good || valid != good {
+		s.pmd.fault = fmt.Errorf("%d entries were good, C found %d, and the driver was offered %d", good, valid, len(offered))
+	}
+	if good > 0 {
+		if got := s.pmd.TxBurst(offered); got != taken || got != sent {
+			s.pmd.fault = fmt.Errorf("the driver took %d, and the queue was told %d", taken, sent)
+		}
+	}
+	return valid, sent, fault, ok
 }
 
 // ready has the pretend port take as many of n packets as the fake driver will.
@@ -94,20 +175,26 @@ func (s *fakeSender) ready(n int) {
 	fakeport.Took() // forget what an earlier test left there
 }
 
-func (s *fakeSender) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, sent int, n uint64) {
+func (s *fakeSender) SendDescs(descs []packetio.Desc, scratch []uint64, out int) (valid, sent int, n uint64, fault count.Fault) {
+	if s.pmd.adverse != nil {
+		sentInC++
+		fakeport.Drive(s.pmd.misbehave)
+		defer fakeport.Drive(nil)
+		return s.c.SendDescs(descs, scratch, out)
+	}
 	good := len(descs)
 	if s.pmd.ring.size > 0 {
 		// How many the ring takes depends on how many are good. A first call that
 		// the port takes nothing of tells, and leaves nothing behind.
 		fakeport.Accept(0)
 		fakeport.Took()
-		s.c.SendDescs(descs, scratch)
+		s.c.SendDescs(descs, scratch, out)
 		offered, _ := fakeport.Took()
 		good = len(offered)
 	}
 	s.ready(good)
 	sentInC++
-	valid, sent, n = s.c.SendDescs(descs, scratch)
+	valid, sent, n, fault = s.c.SendDescs(descs, scratch, out)
 	offered, taken := fakeport.Took()
 	if len(offered) != valid {
 		s.pmd.fault = fmt.Errorf("%d descriptors were good and the driver was offered %d", valid, len(offered))
@@ -117,7 +204,7 @@ func (s *fakeSender) SendDescs(descs []packetio.Desc, scratch []uint64) (valid, 
 			s.pmd.fault = fmt.Errorf("the driver took %d, and the queue was told %d", taken, sent)
 		}
 	}
-	return valid, sent, n
+	return valid, sent, n, fault
 }
 
 // The same batches through both, with every kind of descriptor in every place,
@@ -127,7 +214,7 @@ func TestSendInCMatchesGo(t *testing.T) {
 	const frames, depth = 64, 48
 	counts := map[string]int{}
 	sentInC = 0
-	for round := 0; round < 20000; round++ {
+	for round := 0; round < rounds(20000); round++ {
 		a, b := newRigSeeded(t, newRig, frames, int64(round)), newRigSeeded(t, newRigC, frames, int64(round))
 		n := []int{0, 1, 2, 7, 8, 31, 32, 33, 48, 60}[rnd.Intn(10)]
 		descs := make([]packetio.Desc, n)
@@ -170,7 +257,7 @@ func TestSendInCMatchesGo(t *testing.T) {
 		for i, r := range []*rig{a, b} {
 			r.pmd.accept, r.pmd.refuse, r.pmd.watch = accept, refuse, true
 			q := r.tx(t, poolB, 0, frames, depth)
-			sent, err := q.transmit(descs, nil)
+			sent, _, err := q.transmit(descs, nil, q.NumFreeSlots())
 			for j := range r.pmd.holding {
 				r.pmd.holding[j] -= r.regionVA
 			}
@@ -198,10 +285,10 @@ func TestSendInCMatchesGo(t *testing.T) {
 		}
 	}
 	// A batch of none is not sent, and one round in ten has one.
-	if sentInC < 17000 {
+	if sentInC < rounds(17000) {
 		t.Errorf("C sent %d batches: the queue did the rest in Go", sentInC)
 	}
-	if counts["refused"] < 1000 || counts["partial"] < 1000 {
+	if counts["refused"] < rounds(1000) || counts["partial"] < rounds(1000) {
 		t.Errorf("the batches did not reach every case: %v", counts)
 	}
 }
@@ -223,8 +310,8 @@ func TestSendInCDoesNotBelieveALyingDriver(t *testing.T) {
 	fakeport.Lie(true)
 	defer fakeport.Lie(false)
 	d := []packetio.Desc{{Addr: uint64(r.l.DataStart()), Len: 60}}
-	if valid, sent, n := tx.SendDescs(d, make([]uint64, 1)); valid != 1 || sent != 0 || n != 0 {
-		t.Errorf("%d good, %d sent, %d bytes; want 1, 0, 0", valid, sent, n)
+	if valid, sent, n, fault := tx.SendDescs(d, make([]uint64, 1), 0); valid != 1 || sent != 0 || n != 0 || fault != count.TooMany {
+		t.Errorf("%d good, %d sent, %d bytes, fault %d; want 1, 0, 0 and %d", valid, sent, n, fault, count.TooMany)
 	}
 }
 
@@ -305,7 +392,7 @@ func TestReceiveInCMatchesGo(t *testing.T) {
 	rnd := rand.New(rand.NewSource(2))
 	a, b := newRig(t, frames), newRigC(t, frames)
 	counts := map[string]uint64{}
-	for round := 0; round < 20000; round++ {
+	for round := 0; round < rounds(20000); round++ {
 		n, ask := rnd.Intn(49), 1+rnd.Intn(60)
 		if rnd.Intn(12) == 0 {
 			n = 0 // an idle queue
@@ -358,7 +445,7 @@ func TestReceiveInCMatchesGo(t *testing.T) {
 		}
 	}
 	for _, k := range []string{"packets", "chained", "bad length", "foreign", "nothing"} {
-		if counts[k] < 1000 {
+		if counts[k] < uint64(rounds(1000)) {
 			t.Errorf("only %d %s", counts[k], k)
 		}
 	}
@@ -370,10 +457,10 @@ type countingReceiver struct {
 	calls, n, refused int
 }
 
-func (r *countingReceiver) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, b uint64) {
-	n, refused, b = r.c.RecvDescs(out, scratch)
+func (r *countingReceiver) RecvDescs(out []packetio.Desc, scratch []uint64) (n, refused int, b uint64, tooMany bool) {
+	n, refused, b, tooMany = r.c.RecvDescs(out, scratch)
 	r.calls, r.n, r.refused = r.calls+1, r.n+n, r.refused+refused
-	return n, refused, b
+	return n, refused, b, tooMany
 }
 
 // wild makes the frame's mbuf a received one, most of the time a good one, and
@@ -401,7 +488,11 @@ func (r *rig) wild(rnd *rand.Rand, frame int) uint64 {
 		off, length = room, 1
 	}
 	mbuf.PrepareTx(r.region, m, poolA, uint16(off), uint32(length))
-	mbuf.SetOlFlags(r.region, m, rnd.Uint64())
+	flags := rnd.Uint64()
+	if rnd.Intn(80) > 0 {
+		flags &^= mbuf.Elsewhere
+	}
+	mbuf.SetOlFlags(r.region, m, flags)
 	// What nobody here reads is anything at all: a check of one of these, made
 	// on one side only, has to show.
 	off16 := mbuf.Offsets()
@@ -409,15 +500,23 @@ func (r *rig) wild(rnd *rand.Rand, frame int) uint64 {
 	rnd.Read(r.region[m+off16["pkt_len"]-4:][:8]) // packet_type and pkt_len
 	rnd.Read(r.region[m+off16["vlan_tci"]:][:12]) // and the hash and the outer VLAN tag
 	va := r.regionVA + uint64(m)
+	at := r.regionVA + uint64(r.l.BufferOffset(frame))
+	mbuf.SetBuffer(r.region, m, at, at, uint16(r.l.BufferLen()))
 	switch rnd.Intn(80) {
+	case 5: // another buffer, and no flag that says so
+		mbuf.SetBuffer(r.region, m, at+1<<rnd.Intn(63), at, uint16(r.l.BufferLen()))
 	case 0:
 		mbuf.SetNbSegs(r.region, m, uint16(rnd.Intn(4)))
+	case 6: // one segment, and another behind it
+		mbuf.SetNext(r.region, m, va)
 	case 1:
 		return r.regionVA - 1 - uint64(rnd.Intn(5000))
 	case 2:
 		return r.regionVA + uint64(len(r.region)) + uint64(rnd.Intn(5000))
 	case 3:
 		return uint64(rnd.Intn(5000)) // reading there is a crash
+	case 4:
+		return va + 1 + uint64(rnd.Intn(r.l.Stride-1)) // inside the frame, or the next one, and no mbuf
 	}
 	return va
 }
@@ -436,11 +535,12 @@ func (p *listPMD) RxBurst(out []uint64) int {
 
 func TestReceiveInCDoesNotBelieveALyingDriver(t *testing.T) {
 	r := newRigC(t, 8)
-	rx := burst.NewRx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l)
+	rx := burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, len(r.region), r.l)
+	fakeport.Give(nil)
 	fakeport.Lie(true)
 	defer fakeport.Lie(false)
-	if n, refused, b := rx.RecvDescs(make([]packetio.Desc, 4), make([]uint64, 4)); n != 0 || refused != 0 || b != 0 {
-		t.Errorf("%d packets, %d refused, %d bytes; want none", n, refused, b)
+	if n, refused, b, tooMany := rx.RecvDescs(make([]packetio.Desc, 4), make([]uint64, 4)); n != 0 || refused != 0 || b != 0 || !tooMany {
+		t.Errorf("%d packets, %d refused, %d bytes, too many: %v; want none, and that", n, refused, b, tooMany)
 	}
 }
 
@@ -456,7 +556,7 @@ func BenchmarkReceive(b *testing.B) {
 				r.receiver = nil
 				if inC {
 					r.receiver = func(r *rig) DescReceiver {
-						return burst.NewRx(fakeport.Port(), 0, r.regionVA, len(r.region), r.l)
+						return burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, len(r.region), r.l)
 					}
 				}
 				q := r.rx(b, poolA, 0, frames, frames)
@@ -471,6 +571,7 @@ func BenchmarkReceive(b *testing.B) {
 				b.ReportAllocs()
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
+					q.outstanding.Store(frames)
 					fakeport.Give(vas[at : at+n])
 					at = (at + n) % frames
 					if len(q.Receive(n)) != n {
@@ -494,7 +595,7 @@ func TestSendInCNeverOffersMoreThanABurstCanCount(t *testing.T) {
 		descs[i] = packetio.Desc{Addr: uint64(r.l.DataStart()), Len: 60}
 	}
 	fakeport.Accept(1 << 16)
-	valid, sent, bytes := tx.SendDescs(descs, make([]uint64, n))
+	valid, sent, bytes, _ := tx.SendDescs(descs, make([]uint64, n), 0)
 	offered, _ := fakeport.Took()
 	if valid != 1<<16-1 || sent != valid || bytes != uint64(sent)*60 || len(offered) != valid {
 		t.Errorf("valid %d, sent %d, %d bytes, offered %d", valid, sent, bytes, len(offered))
@@ -508,11 +609,11 @@ func TestReceiveInCEndsWithTheRegion(t *testing.T) {
 		mbuf.PrepareTx(r.region, r.l.MbufOffset(frame*r.l.Stride), poolA, 0, 60)
 	}
 	end := r.l.MbufOffset(3 * r.l.Stride) // the region stops where this mbuf starts
-	rx := burst.NewRx(fakeport.Port(), 0, r.regionVA, end, r.l)
+	rx := burst.NewRx(fakeport.Port(), 0, r.regionVA, 0, end, r.l)
 	last, behind := r.regionVA+uint64(r.l.MbufOffset(2*r.l.Stride)), r.regionVA+uint64(end)
 	fakeport.Give([]uint64{last, behind})
 	out, scratch := make([]packetio.Desc, 4), make([]uint64, 4)
-	if n, refused, _ := rx.RecvDescs(out, scratch); n != 1 || refused != 1 || scratch[0] != behind {
+	if n, refused, _, _ := rx.RecvDescs(out, scratch); n != 1 || refused != 1 || scratch[0] != behind {
 		t.Errorf("%d described and %d refused, want the last inside described and the one behind refused", n, refused)
 	}
 }
@@ -528,4 +629,166 @@ func TestFrameOfInC(t *testing.T) {
 			}
 		}
 	}
+}
+
+// A driver that delivers more buffers than it was given must not have them written
+// over those that wait in the supply. The queue has failed then.
+func TestReceiveIntoWithAFullSupply(t *testing.T) {
+	r := newRigC(t, 12)
+	supply := make([]uint64, 8)
+	at := count.Index{Head: 1<<32 - 3, Tail: 2}
+	for i := range supply {
+		supply[i] = uint64(i) // 5, 6, 7, 0 and 1 are in use
+	}
+	rx := burst.NewRxInto(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, supply, &at, new(count.Index))
+	vas := make([]uint64, 6)
+	for i := range vas {
+		m := r.l.MbufOffset(i * r.l.Stride)
+		mbuf.PrepareTx(r.region, m, poolA, 0, 60)
+		vas[i] = r.regionVA + uint64(m)
+	}
+	mem, into := make([]byte, 600), make([]packetio.Desc, 6)
+	for i := range into {
+		into[i] = packetio.Desc{Addr: uint64(i * 100), Len: 100}
+	}
+	was := slices.Clone(supply)
+	fakeport.Give(vas[:4])
+	if got := rx.CopyBurst(mem, into, make([]uint64, 6), 12); got != (count.Into{Excess: true}) {
+		t.Errorf("one more than there is room for: %+v", got)
+	}
+	if !slices.Equal(supply, was) || at != (count.Index{Head: 1<<32 - 3, Tail: 2}) {
+		t.Errorf("the supply is %#x, %+v", supply, at)
+	}
+	fakeport.Give(vas[:3])
+	if got, want := rx.CopyBurst(mem, into, make([]uint64, 6), 12), (count.Into{Got: 3, Seen: 3, N: 3, Bytes: 180}); got != want {
+		t.Errorf("%+v, want %+v", got, want)
+	}
+	if want := []uint64{0, 1, vas[0], vas[1], vas[2], 5, 6, 7}; !slices.Equal(supply, want) || at.Tail != 5 {
+		t.Errorf("the supply is %#x, %+v, want %#x", supply, at, want)
+	}
+	fakeport.Lie(true)
+	defer fakeport.Lie(false)
+	if got := rx.CopyBurst(mem, into, make([]uint64, 6), 12); got != (count.Into{TooMany: true}) {
+		t.Errorf("a driver that lies: %+v", got)
+	}
+}
+
+// In a batch that takes several calls, what went before the call with the impossible count
+// is known. And if the refused packets are not all of this batch, nothing is.
+func TestWhatIsKnownAfterAFault(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		most  int
+		burst func(call int, mbufs []uint64) int
+		known int
+	}{
+		{"third call", 5, func(call int, mbufs []uint64) int {
+			if call == 2 {
+				return len(mbufs) + 1
+			}
+			return len(mbufs)
+		}, 10},
+		{"rearranged in the second call", 12, func(call int, mbufs []uint64) int {
+			if call == 1 {
+				mbufs[0], mbufs[3] = mbufs[3], mbufs[0]
+				return 1
+			}
+			return len(mbufs)
+		}, 12},
+		{"a packet in two places", 16, func(_ int, mbufs []uint64) int {
+			mbufs[15] = mbufs[14]
+			return 14
+		}, 0},
+		{"another address", 16, func(_ int, mbufs []uint64) int {
+			mbufs[15] += 64
+			return 14
+		}, 0},
+	} {
+		for name, send := range numbered {
+			t.Run(c.name+"/"+name, func(t *testing.T) {
+				r := newRigC(t, 64)
+				q := r.tx(t, poolA, 0, 64, 64)
+				q.cfg.Sender.(*fakeSender).c.Most(c.most)
+				q.cfg.Most = c.most
+				calls := 0
+				r.pmd.adverse = func(mbufs []uint64) int {
+					calls++
+					return c.burst(calls-1, mbufs)
+				}
+				n, err := send(r, q, make([]uint64, 16))
+				failed(t, r, q, 0, n, c.known, err, "the driver")
+			})
+		}
+	}
+}
+
+// The supply has more places than the queue has buffers. More than are out cannot go into
+// it all the same, whatever room there is.
+func TestReceiveIntoKeepsToWhatIsOut(t *testing.T) {
+	for _, more := range []int{0, 1, 4} {
+		r := newRigC(t, 24)
+		q := r.rxSupply(t, poolA, 0, 24, 32, 32)
+		buf, at := q.cfg.Supply.Raw()
+		_, returned := q.cfg.Returned.Raw()
+		q.cfg.Into = burst.NewRxInto(fakeport.Port(), 0, r.regionVA, len(r.region), r.l, buf, at, returned)
+		q.Fill(12) // and 12 stay free, as if the caller had them
+		r.pmd.bulk = 1
+		var vas []uint64
+		for range 4 {
+			va, _ := r.pmd.take()
+			vas = append(vas, va)
+		}
+		for i := range more {
+			vas = append(vas, r.regionVA+uint64(r.l.MbufOffset(int(q.pool.Top(12)[i]))))
+		}
+		for _, va := range vas {
+			mbuf.PrepareTx(r.region, int(va-r.regionVA), poolA, mbuf.Headroom, 60)
+		}
+		mem, into := make([]byte, 64*16), make([]packetio.Desc, 16)
+		for i := range into {
+			into[i] = packetio.Desc{Addr: uint64(64 * i), Len: 64}
+		}
+		fakeport.Give(vas)
+		held := q.pool.Pop(12, nil) // so that ReceiveInto does not post them
+		n, _, err := q.ReceiveInto(mem, into)
+		want, left := len(vas), 12
+		if more > 0 { // the first of them may be the caller's
+			want, left = 0, 8
+		}
+		if n != want || (err != nil) != (more > 0) || q.cfg.Supply.Len() != left || q.NumOutstanding() != 12 || len(held) != 12 {
+			t.Errorf("%d more: %d packets, %v, %d in the supply, %d out", more, n, err, q.cfg.Supply.Len(), q.NumOutstanding())
+		}
+	}
+}
+
+// lateLoss is a driver whose frees do not fit after TransmitFrom has looked at the ring, and
+// before C takes frames out of it.
+type lateLoss struct {
+	Copier
+	returned *Ring
+}
+
+func (l lateLoss) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, c *count.Tx) (valid, sent int, fault count.Fault, ok bool) {
+	lose(l.returned)
+	return l.Copier.CopyFrames(mem, from, reuse, frames, scratch, c)
+}
+
+func TestOverflowJustBeforeCTakesFrames(t *testing.T) {
+	r := newRigC(t, 64)
+	q := r.tx(t, poolA, 0, 64, 32)
+	var has []uint64
+	r.pmd.adverse = func(m []uint64) int { has = append(has, m...); return len(m) }
+	if n, err := q.TransmitFrom(make([]byte, 60), some(8)); n != 8 || err != nil {
+		t.Fatal(n, err)
+	}
+	for _, va := range has {
+		r.pmd.free(va)
+	}
+	r.pmd.adverse = func([]uint64) int { t.Error("the driver was called"); return 0 }
+	q.cfg.Copier = lateLoss{q.cfg.Copier, q.cfg.Returned}
+	n, err := q.TransmitFrom(make([]byte, 60), some(4)) // the other four go home before
+	if n != 0 || !errors.Is(err, errOverflow) || q.cfg.Returned.Len() != 4 || q.NumInFlight() != 4 {
+		t.Errorf("%d, %v, %d in the ring and %d in flight", n, err, q.cfg.Returned.Len(), q.NumInFlight())
+	}
+	census(t, r, q, nil, nil)
 }

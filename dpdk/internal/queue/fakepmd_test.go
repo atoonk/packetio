@@ -43,6 +43,7 @@ type fakePMD struct {
 	compThresh int // packets that must accumulate before completions are read
 	holding    []uint64
 	sent       int
+	told       int    // what the last Poke said it has
 	ring       txRing // when set, how the driver frees instead of compThresh
 	wire       int    // with ring: how many of holding, the oldest, are finished
 	offers     []int  // with ring: the size of every burst it was offered
@@ -67,6 +68,11 @@ type fakePMD struct {
 	watch       bool            // check buffers and remember what was sent
 	sentBytes   [][]byte        // the packets in holding, as they were handed over
 	fault       error           // what a real driver would have tripped over
+
+	// adverse, when set, is a driver that does not keep to the rules, instead of all of this.
+	adverse func(mbufs []uint64) int
+	has     map[uint64]bool // the mbufs that it said it took, and has not freed since
+	tooMany bool            // receive bursts say they gave more than they were asked for
 }
 
 func newFakePMD(region []byte, regionVA uint64, l mbuf.Layout) *fakePMD {
@@ -153,6 +159,9 @@ func (f *fakePMD) takes(n int) int {
 }
 
 func (f *fakePMD) TxBurst(mbufs []uint64) int {
+	if f.adverse != nil {
+		return f.misbehave(mbufs)
+	}
 	if f.ring.size > 0 {
 		n := f.burst(len(mbufs))
 		if f.refuse {
@@ -163,6 +172,7 @@ func (f *fakePMD) TxBurst(mbufs []uint64) int {
 		f.sent += n
 		if f.watch {
 			for _, va := range mbufs {
+				f.look(va)
 				f.sentBytes = append(f.sentBytes, bytes.Clone(f.packet(va)))
 			}
 		}
@@ -180,20 +190,53 @@ func (f *fakePMD) TxBurst(mbufs []uint64) int {
 	f.sent += n
 	if f.watch {
 		for _, va := range mbufs[:n] {
+			f.look(va)
 			f.sentBytes = append(f.sentBytes, bytes.Clone(f.packet(va)))
 		}
 	}
 	return n
 }
 
-func (f *fakePMD) Poke() {
+// misbehave is adverse, and keeps account of what the driver has.
+func (f *fakePMD) misbehave(mbufs []uint64) int {
+	if f.has == nil {
+		f.has = map[uint64]bool{}
+	}
+	for _, va := range mbufs {
+		f.has[va] = true // it may free them in this call
+	}
+	n := f.adverse(mbufs)
+	for _, va := range mbufs[max(0, min(n, len(mbufs))):] {
+		delete(f.has, va)
+	}
+	return n
+}
+
+// look checks what drivers rely on in an mbuf they are given.
+func (f *fakePMD) look(va uint64) {
+	m := int(va - f.regionVA)
+	pool := mbuf.Pool(f.region, m)
+	if err := checkMbuf(f.region, m, pool); err != nil && f.fault == nil {
+		f.fault = err
+	}
+	if mbuf.OlFlags(f.region, m) == ^uint64(0) && f.fault == nil {
+		f.fault = errors.New("the driver was given the flags that free left there")
+	}
+	if f.returned[pool] == nil && f.fault == nil {
+		f.fault = fmt.Errorf("the driver was given an mbuf of pool %#x", pool)
+	}
+}
+
+func (f *fakePMD) Poke(held int) bool {
+	f.told = held
 	if f.ring.size > 0 {
 		if f.ring.kind == onRequest {
 			f.drop(f.wire)
 		}
-		return
+		return true
 	}
 	f.completions()
+	return true
 }
 
 // completions hands back everything the driver holds, but only once enough has
@@ -238,14 +281,24 @@ func (f *fakePMD) unuse() int {
 	return n
 }
 
+var offsets = mbuf.Offsets()
+
 // free returns one mbuf to the pool it names, exactly as rte_mempool_put does.
 func (f *fakePMD) free(va uint64) {
+	delete(f.has, va)
 	m := int(va - f.regionVA)
 	p := mbuf.Pool(f.region, m)
 	r := f.returned[p]
 	if r == nil {
 		panic("the driver freed an mbuf into a pool nothing registered")
 	}
+	// What drivers leave behind. Only one segment, no next one, one reference, the pool
+	// and that no other memory is attached are certain in an mbuf that has been freed.
+	f.region[m+offsets["port"]] ^= 0x55
+	binary.NativeEndian.PutUint16(f.region[m+offsets["data_off"]:], uint16(va>>7)|1)
+	binary.NativeEndian.PutUint32(f.region[m+offsets["pkt_len"]:], 0xdeadbeef)
+	binary.NativeEndian.PutUint16(f.region[m+offsets["data_len"]:], 0xbeef)
+	mbuf.SetOlFlags(f.region, m, ^mbuf.Elsewhere)
 	if !r.PushOne(va) {
 		panic("a returned ring overflowed: the backend sized it too small and lost a frame")
 	}
@@ -313,6 +366,12 @@ func (f *fakePMD) post() bool {
 }
 
 func (f *fakePMD) RxBurst(out []uint64) int {
+	if len(out) > 8 && len(out)%8 != 0 { // tests of a few packets ask for a few
+		panic(fmt.Sprintf("asked for %d packets, and some drivers want a multiple of 8", len(out)))
+	}
+	if f.tooMany && len(f.pending) == 0 {
+		return len(out) + 1
+	}
 	if f.depth > 0 {
 		n := 0
 		for n < len(out) && len(f.pending) > 0 && f.post() && len(f.held) > 0 {
@@ -395,20 +454,33 @@ type rig struct {
 	sender func(r *rig, poolVA uint64) DescSender
 	// receiver, when set, is what receive queues receive with.
 	receiver func(r *rig) DescReceiver
+	// into, when set, is what they do ReceiveInto with.
+	into func(r *rig, supply, returned *Ring) IntoReceiver
 	// resets is whether the mempool makes receive buffers ready.
 	resets bool
 }
+
+// receivedInC is how many receive calls C was given, so that a test can tell that it was.
+var receivedInC int
 
 const testRegionVA = 0x7f0000000000
 
 // testStride is the distance between the frames of a rig.
 var testStride int
 
-// Every test here runs twice: with frames end to end, as a device has them that
-// cannot do better, and with frames a cache line further apart.
+// testStrides are the distances that every test here runs with: frames end to end, as a
+// device has them that cannot do better, and frames a cache line further apart.
+var testStrides = []int{2048, 2048 + 64}
+
+// divisor is more than one under the race detector.
+var divisor = 1
+
+// rounds is how often the longest tests repeat what they would do n times.
+func rounds(n int) int { return n / divisor }
+
 func TestMain(m *testing.M) {
 	flag.Parse()
-	for _, testStride = range []int{2048, 2048 + 64} {
+	for _, testStride = range testStrides {
 		fmt.Printf("frames of 2048 bytes, %d apart\n", testStride)
 		if code := m.Run(); code != 0 {
 			os.Exit(code)
@@ -420,6 +492,9 @@ func newRig(t testing.TB, frames int) *rig {
 	t.Helper()
 	return newRigAt(t, frames, func([]byte) uint64 { return testRegionVA })
 }
+
+// ringPlaces is how large a transmit queue's returned ring is.
+var ringPlaces = 1024
 
 // newRigAt is newRig with the region at an address of the caller's choosing.
 func newRigAt(t testing.TB, frames int, at func(region []byte) uint64) *rig {
@@ -457,21 +532,26 @@ func (r *rig) tx(t testing.TB, poolVA uint64, first, n, depth int) *Tx {
 // on what the device took rather than what was asked for.
 func (r *rig) txOffload(t testing.TB, poolVA uint64, first, n, depth int, csum, tso bool) *Tx {
 	t.Helper()
-	ret, err := NewRing(1024)
+	ret, err := NewRing(ringPlaces)
 	if err != nil {
 		t.Fatal(err)
 	}
+	*ret.head, *ret.tail = 1<<32-100, 1<<32-100 // the indices pass 2^32 one day
 	r.pmd.returned[poolVA] = ret
 	var sender DescSender
 	if r.sender != nil {
 		sender = r.sender(r, poolVA)
 	}
 	framer, _ := sender.(FrameSender)
+	copier, _ := sender.(Copier)
+	if c, _ := copier.(interface{ reuse(first, frames int) }); c != nil {
+		c.reuse(first, n)
+	}
 	q, err := NewTx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,
 		Returned: ret, PMD: r.pmd,
-		Checksums: csum, TSO: tso, Sender: sender, Framer: framer,
+		Checksums: csum, TSO: tso, Sender: sender, Framer: framer, Copier: copier,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -492,7 +572,7 @@ func (r *rig) rxSupply(t testing.TB, poolVA uint64, first, n, depth, supply int)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ret, err := NewRing(1024)
+	ret, err := NewRing(max(1024, supply))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -501,6 +581,10 @@ func (r *rig) rxSupply(t testing.TB, poolVA uint64, first, n, depth, supply int)
 	var receiver DescReceiver
 	if r.receiver != nil {
 		receiver = r.receiver(r)
+	}
+	var into IntoReceiver
+	if r.into != nil {
+		into = r.into(r, sup, ret)
 	}
 	if r.resets {
 		r.pmd.reset = func(mbufs []uint64) { // eal's tests hold the real one to this
@@ -512,10 +596,15 @@ func (r *rig) rxSupply(t testing.TB, poolVA uint64, first, n, depth, supply int)
 	q, err := NewRx(Config{
 		Region: r.region, RegionVA: r.regionVA, Layout: r.l, PoolVA: poolVA,
 		FirstFrame: first, Frames: n, Depth: depth,
-		Supply: sup, Returned: ret, SupplyResets: r.resets, PMD: r.pmd, Receiver: receiver,
+		Supply: sup, Returned: ret, SupplyResets: r.resets, PMD: r.pmd, Receiver: receiver, Into: into,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, in := range []any{receiver, into} {
+		if in, ok := in.(interface{ of(*Rx) }); ok {
+			in.of(q)
+		}
 	}
 	return q
 }

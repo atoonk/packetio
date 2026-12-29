@@ -82,6 +82,10 @@ const (
 	RxL4ChecksumMask uint64 = 1<<3 | 1<<8 // RTE_MBUF_F_RX_L4_CKSUM_MASK
 )
 
+// Elsewhere is set in an mbuf whose packet is not in the buffer behind it, but in other
+// memory attached to it: RTE_MBUF_F_EXTERNAL or RTE_MBUF_F_INDIRECT.
+const Elsewhere uint64 = 1<<61 | 1<<62
+
 // Headroom is RTE_PKTMBUF_HEADROOM, the bytes a driver leaves in front of a
 // received packet. It is a DPDK build constant rather than a per-device
 // setting, and the cgo layer asserts the installed headers still say 128.
@@ -387,7 +391,8 @@ type Headers struct {
 	IPv6 bool
 
 	// Proto is the L4 protocol, ProtoTCP or ProtoUDP where this package
-	// recognised one, and 0 otherwise.
+	// recognised one, and 0 otherwise, also for a fragment: its checksum covers
+	// the whole packet, and a later fragment has no L4 header at all.
 	Proto uint8
 }
 
@@ -448,6 +453,10 @@ func Parse(p []byte) (Headers, bool) {
 			return h, false
 		}
 		h.IPv4, h.L3Len, h.Proto = true, ihl, p[off+9]
+		if (h.Proto == ProtoTCP || h.Proto == ProtoUDP) && (p[off+6]&0x3f|p[off+7]) != 0 {
+			h.Proto = 0 // more fragments, or an offset
+			return h, true
+		}
 	case etherIPv6:
 		// Fixed 40 bytes: an extension header chain would move L4 and this
 		// package does not walk one, so a packet carrying one is refused

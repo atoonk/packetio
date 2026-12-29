@@ -3,18 +3,21 @@ package packetio
 // TxStats counts what one transmit queue has done. Counters are cumulative
 // since the queue was opened and never reset.
 type TxStats struct {
-	// Packets and Bytes are what reached the NIC: frames accepted by Transmit,
-	// and the sum of their lengths.
+	// Packets and Bytes are what the NIC or its driver accepted, whichever call sent
+	// it, and the sum of the lengths.
 	Packets uint64
 	Bytes   uint64
 
 	// Completed is how many frames the NIC has finished sending and Complete
-	// has reclaimed. Packets minus Completed is what the NIC still owns.
+	// has reclaimed. Packets minus Completed is what the NIC still owns. If the
+	// queue has failed it may own more: frames of which it is not known whether
+	// they were sent.
 	Completed uint64
 
 	// Batches is how many times a batch was published to the hardware: one
-	// doorbell on mlx5, one kick or suppressed kick on AF_XDP. Packets divided
-	// by Batches is the effective batch size.
+	// doorbell on mlx5, one kick or suppressed kick on AF_XDP, and on dpdk each
+	// driver call that took at least one packet. Packets divided by Batches is the
+	// effective batch size.
 	Batches uint64
 
 	// Completions is how many completion events were consumed: completion queue
@@ -29,7 +32,7 @@ type TxStats struct {
 	PoolEmpty uint64
 
 	// Errors counts hardware or kernel errors reported for this queue:
-	// error completions on mlx5, failed kicks on AF_XDP.
+	// error completions on mlx5, failed kicks on AF_XDP, a failed queue on dpdk.
 	Errors uint64
 
 	// Backend holds counters only this backend has. Keys are lowercase and
@@ -40,16 +43,20 @@ type TxStats struct {
 
 // RxStats counts what one receive queue has done.
 type RxStats struct {
-	// Packets and Bytes are what was handed to the application by Receive.
+	// Packets and Bytes are what was received for the application, by Receive or
+	// ReceiveInto. Packets that ReceiveInto dropped as too long are in them.
 	Packets uint64
 	Bytes   uint64
 
-	// Filled is how many frames were posted for the NIC to receive into.
+	// Filled is how many frames were posted for the NIC to receive into. On
+	// dpdk a frame that the driver gave back unused counts again when it is
+	// posted again, so this can be more than the results of Fill add up to.
 	Filled uint64
 
-	// Batches is how many times Receive asked the hardware and was given
-	// something: one call that returned packets. Packets divided by Batches is
-	// the effective receive batch size, and it is worth watching.
+	// Batches is how many times packets were taken from the hardware, whether
+	// Receive, ReceiveInto or Poll did it, also if all of them were too long.
+	// ReceiveInto may ask several times for one batch. Packets divided by Batches
+	// is the effective receive batch size, and it is worth watching.
 	//
 	// A receive loop that looks busy while taking a fraction of the offered
 	// load is usually taking it a handful of packets at a time, paying a
@@ -69,7 +76,8 @@ type RxStats struct {
 	// which is the application holding on to received frames too long.
 	PoolEmpty uint64
 
-	// Errors counts error completions and malformed descriptors.
+	// Errors counts error completions and malformed descriptors, and a failed
+	// queue on dpdk.
 	Errors uint64
 
 	// Dropped is what the NIC or kernel discarded before the application saw

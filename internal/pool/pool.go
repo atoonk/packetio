@@ -23,6 +23,7 @@ type Frames struct {
 	free      []uint64
 	startMask uint64  // the bits no frame start has set
 	spacing   Spacing // for index and the checked build
+	exact     exact   // for PushAll
 	base      uint64
 	end       uint64
 	first     uint64 // the index of the frame at base
@@ -53,6 +54,7 @@ func New(base, count, frameSize int) *Frames {
 		// The lowest set bit of the distance divides every multiple of it.
 		startMask: uint64(frameSize&-frameSize) - 1,
 		spacing:   NewSpacing(frameSize),
+		exact:     newExact(frameSize, count),
 		base:      uint64(base) * uint64(frameSize),
 		first:     uint64(base),
 	}
@@ -206,9 +208,30 @@ func (p *Frames) Push(addr uint64) {
 	p.free = append(p.free, addr)
 }
 
+// exact tells whether an offset is that of the start of a frame, with one multiplication.
+//
+// The distance of the frames is an odd number times a power of two, and in 64 bits an odd
+// number has an inverse. Times that, the start of frame k is k times the power of two. A
+// multiplication by an odd number can be undone, so nothing else becomes one of those.
+type exact struct {
+	inv  uint64
+	low  uint64 // the bits below the power of two
+	size uint64 // the frames times the power of two
+}
+
+func newExact(size, frames int) exact {
+	power := uint64(size & -size)
+	odd := uint64(size) / power
+	inv := odd // right in three bits, and in twice as many after each step
+	for range 5 {
+		inv *= 2 - odd*inv
+	}
+	return exact{inv, power - 1, uint64(frames) * power}
+}
+
 // PushAll is Push for a whole batch, where nothing has to be looked at frame by
-// frame but the address: each is origin and the start of a frame, checked as Push
-// checks it. It returns false, and has done nothing, unless all of them are frames
+// frame but the address: each is origin and exactly the start of a frame, at any
+// distance. It returns false, and has done nothing, unless all of them are frames
 // of this pool that may simply go back. The caller then takes them one at a time.
 func (p *Frames) PushAll(addrs []uint64, origin uint64) bool {
 	n := len(p.free)
@@ -216,14 +239,15 @@ func (p *Frames) PushAll(addrs []uint64, origin uint64) bool {
 		return false
 	}
 	free := p.free[n : n+len(addrs)]
-	origin += p.base
-	size, mask := p.end-p.base, p.startMask
+	base := p.base
+	origin += base
+	inv, low, size := p.exact.inv, p.exact.low, p.exact.size
 	for i, addr := range addrs {
 		at := addr - origin
-		if at >= size || at&mask != 0 {
+		if k := at * inv; k >= size || k&low != 0 {
 			return false
 		}
-		free[i] = at + p.base
+		free[i] = at + base
 	}
 	p.free = p.free[:n+len(addrs)]
 	return true
@@ -259,16 +283,21 @@ func (p *Frames) Recycle(descs []packetio.Desc) {
 	}
 }
 
-// Top is the n frames Pop would remove, in the same order. They stay free until
-// Drop.
+// Top is the n frames Pop would remove, in the same order. They stay free.
 func (p *Frames) Top(n int) []uint64 { return p.free[len(p.free)-n:] }
 
-// Drop is Pop for a caller who has the frames from Top. It does not note that they
-// are the caller's, so it is not for a pool that PopOwn is used on.
-func (p *Frames) Drop(n int) {
-	left := len(p.free) - n
-	p.markTaken(p.free[left:])
-	p.free = p.free[:left]
+// Take is Pop without a copy: what it returns is good until a frame comes back. It returns
+// nil if there are not n frames, which the caller has looked at before. It does not note
+// that they are the caller's, so it is not for a pool that PopOwn is used on.
+func (p *Frames) Take(n int) []uint64 {
+	free := p.free
+	left := len(free) - n
+	if uint(left) > uint(len(free)) { // n is negative, or more than there are
+		return nil
+	}
+	p.markTaken(free[left:])
+	p.free = free[:left]
+	return free[left:]
 }
 
 // Rejected is how many pushes were refused: foreign, unaligned, surplus, or, in

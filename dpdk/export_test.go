@@ -7,6 +7,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/eal"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
@@ -74,12 +76,67 @@ func HardwareQueues(d *Device) (tx []*queue.Tx, rx []*queue.Rx) {
 	return tx, rx
 }
 
-// HasC reports whether a queue.Tx was given a Sender, or a queue.Rx a Receiver.
+// HasC reports whether a queue.Tx was given a Sender and a Copier, or a queue.Rx both a
+// Receiver and an IntoReceiver.
 func HasC(q any) bool {
 	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
-	return !cfg.FieldByName("Sender").IsNil() || !cfg.FieldByName("Receiver").IsNil()
+	return !cfg.FieldByName("Sender").IsNil() && !cfg.FieldByName("Copier").IsNil() || !cfg.FieldByName("Receiver").IsNil() && !cfg.FieldByName("Into").IsNil()
+}
+
+// Shared reports whether a queue.Tx no longer lets C take the frames the driver frees.
+func Shared(q *queue.Tx) bool { return reflect.ValueOf(q).Elem().FieldByName("shared").Bool() }
+
+// CountReused counts the frames that C has taken for q from those the driver freed. Without
+// C taking any, every packet still goes out, only slower.
+func CountReused(q *queue.Tx) *int {
+	f := reflect.ValueOf(q).Elem().FieldByName("cfg").FieldByName("Copier")
+	copier := (*queue.Copier)(f.Addr().UnsafePointer())
+	c := &countingCopier{Copier: *copier}
+	*copier = c
+	return &c.reused
+}
+
+type countingCopier struct {
+	queue.Copier
+	reused int
+}
+
+func (c *countingCopier) CopyFrames(mem []byte, from []packetio.Desc, reuse int, frames, scratch []uint64, n *count.Tx) (valid, sent int, fault count.Fault, ok bool) {
+	valid, sent, fault, ok = c.Copier.CopyFrames(mem, from, reuse, frames, scratch, n)
+	if ok {
+		c.reused += reuse
+	}
+	return valid, sent, fault, ok
+}
+
+// OwnMbufs is where C believes the mbufs of a queue.Tx to be, as an offset in the region
+// and a length, and what the queue has.
+func OwnMbufs(d *Device, q *queue.Tx) (inC, want [2]uint64) {
+	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
+	c := cfg.FieldByName("Copier").Elem().Elem().FieldByName("c")
+	stride := int(d.layout.Stride)
+	return [2]uint64{c.FieldByName("own").Uint() - d.region.VA, c.FieldByName("own_len").Uint()},
+		[2]uint64{uint64(d.layout.MbufOffset(int(cfg.FieldByName("FirstFrame").Int()) * stride)), uint64(int(cfg.FieldByName("Frames").Int()) * stride)}
 }
 
 // BreakRx has the driver give back a buffer that is not from this device, after
 // which the queue is out of service. It takes effect at the next Fill.
 func BreakRx(q *RxQueue) { q.pool.Returned.PushOne(1) }
+
+// OwnFrames is the memory that the C halves of ReceiveInto and Receive take buffers
+// from, as an offset in the region and a length, and what a queue.Rx has.
+func OwnFrames(d *Device, q *queue.Rx) (into, receive, want [2]uint64) {
+	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
+	in := func(what string) reflect.Value { return cfg.FieldByName(what).Elem().Elem().FieldByName("c") }
+	own := func(c reflect.Value) [2]uint64 {
+		f := c.FieldByName("f")
+		return [2]uint64{f.FieldByName("region").Uint() - d.region.VA, f.FieldByName("region_len").Uint()}
+	}
+	stride := int64(d.layout.Stride)
+	want = [2]uint64{uint64(cfg.FieldByName("FirstFrame").Int() * stride), uint64(cfg.FieldByName("Frames").Int() * stride)}
+	receive = own(in("Receiver"))
+	if in("Receiver").FieldByName("first").Uint() != receive[0] {
+		receive[0] = ^uint64(0)
+	}
+	return own(in("Into")), receive, want
+}

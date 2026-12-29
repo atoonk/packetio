@@ -3,6 +3,10 @@
 package dpdk
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/atoonk/packetio"
@@ -18,9 +22,15 @@ type shortDriver struct {
 	size    int
 	back    *queue.Ring
 	holding []uint64
+	twice   bool // it takes all, and frees the first two times
 }
 
 func (d *shortDriver) TxBurst(mbufs []uint64) int {
+	if d.twice {
+		d.back.PushOne(mbufs[0])
+		d.back.PushOne(mbufs[0])
+		return len(mbufs)
+	}
 	d.free(len(mbufs) - (d.size - len(d.holding)))
 	n := min(len(mbufs), d.size-len(d.holding))
 	d.holding = append(d.holding, mbufs[:n]...)
@@ -36,7 +46,7 @@ func (d *shortDriver) free(n int) {
 	}
 }
 
-func (d *shortDriver) Poke()                {}
+func (d *shortDriver) Poke(int) bool        { return true }
 func (d *shortDriver) RxBurst([]uint64) int { return 0 }
 
 // testQueue is a TxQueue of several rings over such drivers. The last frames of
@@ -181,8 +191,8 @@ func TestCloseWithAFrameTooMany(t *testing.T) {
 	}
 }
 
-// groupDriver receives in groups of eight, as a vector driver does: of what it is
-// asked for it leaves out what is less than a group.
+// groupDriver receives in groups of eight, and gives nothing to whoever asks for a number
+// that is not a multiple of that. rte_ethdev.h allows it.
 type groupDriver struct {
 	shortDriver
 	supply  *queue.Ring
@@ -192,8 +202,8 @@ type groupDriver struct {
 }
 
 func (g *groupDriver) RxBurst(out []uint64) int {
-	n := min(len(out)&^7, g.waiting)
-	if n == 0 || !g.supply.PopBulk(out, n) {
+	n := min(len(out), g.waiting)
+	if len(out)%8 != 0 || n == 0 || !g.supply.PopBulk(out, n) {
 		return 0
 	}
 	g.waiting -= n
@@ -210,6 +220,12 @@ func (g *groupDriver) RxBurst(out []uint64) int {
 // A program that has room for one packet, or for three, gets that many, each of
 // them once and in order, whatever the driver wants to be asked for.
 func TestReceiveAFew(t *testing.T) {
+	for _, depth := range []int{4, 32} { // 4 is less than a driver is asked for
+		t.Run(fmt.Sprintf("depth %d", depth), func(t *testing.T) { receiveAFew(t, depth) })
+	}
+}
+
+func receiveAFew(t *testing.T, depth int) {
 	tq, _, _ := testQueue(t, 1, 64, 8, 0)
 	d := tq.dev
 	supply, err := queue.NewRing(64)
@@ -222,7 +238,7 @@ func TestReceiveAFew(t *testing.T) {
 	}
 	drv := &groupDriver{d: d, supply: supply}
 	rx, err := queue.NewRx(queue.Config{Region: d.region.Bytes, RegionVA: d.region.VA, Layout: d.layout, PoolVA: 1,
-		Frames: 64, Depth: 32, Supply: supply, Returned: back, PMD: drv})
+		Frames: 64, Depth: depth, Supply: supply, Returned: back, PMD: drv})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -248,5 +264,168 @@ func TestReceiveAFew(t *testing.T) {
 	}
 	if n := rx.NumFreeFrames() + rx.NumOutstanding() + len(q.stash); n != 64 {
 		t.Errorf("%d frames of 64", n)
+	}
+}
+
+// A driver that frees only when it is short of room has room for a whole batch of
+// SendFunc or TransmitFrom on every call, and the rings take turns.
+func TestWholeBatchesOnEveryRing(t *testing.T) {
+	const rings, depth = 3, 16
+	for name, send := range ownSenders(depth) {
+		q, drivers, _ := testQueue(t, rings, 2*depth, depth, 1)
+		for call := range 100 {
+			ring := call % rings
+			before := q.qs[ring].Stats.Packets.Load()
+			if n, err := send(q); n != depth || err != nil {
+				t.Fatalf("%s: call %d sent %d, %v", name, call, n, err)
+			}
+			if got := q.qs[ring].Stats.Packets.Load() - before; got != depth || len(drivers[ring].holding) != depth {
+				t.Fatalf("%s: call %d: ring %d sent %d and has %d", name, call, ring, got, len(drivers[ring].holding))
+			}
+		}
+		if err := q.Err(); err != nil || q.NumFreeFrames()+q.NumInFlight() != rings*2*depth {
+			t.Errorf("%s: %v, %d in flight, %d free", name, err, q.NumInFlight(), q.NumFreeFrames())
+		}
+	}
+}
+
+func ownSenders(n int) map[string]func(*TxQueue) (int, error) {
+	from := make([]packetio.Desc, n)
+	for i := range from {
+		from[i].Len = 60
+	}
+	return map[string]func(*TxQueue) (int, error){
+		"SendFunc":     func(q *TxQueue) (int, error) { return q.SendFunc(n, func(int, []byte) int { return 60 }) },
+		"TransmitFrom": func(q *TxQueue) (int, error) { return q.TransmitFrom(make([]byte, 60), from) },
+	}
+}
+
+// A failure is one ring's. The queue reports it from then on, and the other ring still
+// sends, which is why a caller has to stop.
+func TestAFailedRingBesideAnother(t *testing.T) {
+	const depth = 16
+	for name, send := range ownSenders(depth) {
+		q, drivers, _ := testQueue(t, 2, 2*depth, depth, 0)
+		drivers[0].back.PushOne(1) // not a frame of anybody's
+		// Ring 0 meets the address in this call or in its next.
+		for range 4 {
+			send(q)
+		}
+		failed := q.Err()
+		if !errors.Is(failed, packetio.ErrQueueFailed) || q.next != 0 {
+			t.Fatalf("%s: Err is %v, and ring %d is next", name, failed, q.next)
+		}
+		for range 3 {
+			before := q.qs[0].Stats.Packets.Load()
+			if n, err := send(q); n != 0 || name == "TransmitFrom" && err != failed || q.qs[0].Stats.Packets.Load() != before {
+				t.Errorf("%s: the failed ring sent %d, %v; want %v", name, n, err, failed)
+			}
+			if n, err := send(q); n != depth || err != nil {
+				t.Errorf("%s: the other ring sent %d, %v", name, n, err)
+			}
+			if err := q.Err(); err != failed {
+				t.Errorf("%s: Err is now %v, and was %v", name, err, failed)
+			}
+			if st, _ := q.Stats(); st.Errors != 1 {
+				t.Errorf("%s: %d errors counted, want 1", name, st.Errors)
+			}
+		}
+	}
+}
+
+// Close marks the queue before it takes the rings away.
+func TestAClosedQueueDoesNotAskItsRings(t *testing.T) {
+	q, drivers, _ := testQueue(t, 2, 16, 16, 0)
+	q.closed.Store(true)
+	from := []packetio.Desc{{Len: 60}}
+	if n, err := q.TransmitFrom(make([]byte, 60), from); n != 0 || err != packetio.ErrClosed {
+		t.Errorf("%d, %v; want ErrClosed", n, err)
+	}
+	if n := len(drivers[0].holding) + len(drivers[1].holding); n != 0 || q.next != 0 {
+		t.Errorf("a ring sent %d packets", n)
+	}
+}
+
+// A ring whose frames the program has all taken sends nothing, and the others go on.
+func TestADryRingBesideOthers(t *testing.T) {
+	const rings, depth = 3, 16
+	for name, send := range ownSenders(depth) {
+		q, _, _ := testQueue(t, rings, depth, depth, 1)
+		mine := q.Alloc(depth)
+		sent := 0
+		for range 10 * rings {
+			n, err := send(q)
+			if err != nil || n != 0 && n != depth {
+				t.Fatalf("%s: %d, %v", name, n, err)
+			}
+			sent += n
+		}
+		if sent == 0 || q.qs[0].Stats.Packets.Load() != 0 || q.qs[0].Stats.PoolEmpty.Load() == 0 {
+			t.Errorf("%s: sent %d, and ring 0 %d", name, sent, q.qs[0].Stats.Packets.Load())
+		}
+		q.Free(mine)
+		if q.next != 0 {
+			t.Fatal(q.next)
+		}
+		if n, err := send(q); n != depth || err != nil {
+			t.Errorf("%s: with its frames back the ring sent %d, %v", name, n, err)
+		}
+	}
+}
+
+// What a transmit ring's driver had, freed and took may all come back at once: twice the
+// depth, however few frames the ring has of its own.
+func TestTheReturnedRingHoldsTwiceTheDepth(t *testing.T) {
+	for _, depth := range []int{1, 60, 64, 512, 900, 1000, 1025, 4096} {
+		for _, frames := range []int{depth, depth + min(depth, 64), 5 * depth} {
+			s := divide(0, []int{frames, frames}, 1, 1, depth)
+			if s[0].ring < max(2*depth, frames) || s[1].ring < frames {
+				t.Errorf("depth %d, %d frames: rings of %d and %d", depth, frames, s[0].ring, s[1].ring)
+			}
+		}
+	}
+	// And in a device.
+	if os.Geteuid() != 0 || os.Getenv("PACKETIO_DPDK_DEV") != "" || os.Getenv("PACKETIO_IFACE") != "" {
+		t.Skip("needs root, and an environment without hugepages")
+	}
+	for i, depth := range []int{64, 512, 1024} {
+		for j, frames := range []int{depth + 64, 5 * depth} {
+			d, err := Open(fmt.Sprintf("net_null%d", 60+4*i+j), WithoutHugePages(256),
+				WithTxQueues(1), WithRxQueues(1), WithTxDepth(depth), WithRxDepth(64), WithFrames(2*frames))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, s := range d.shares {
+				want := s.frames
+				if strings.HasPrefix(s.name, "piotx") {
+					want = max(want, 2*depth)
+				}
+				if n := s.pool.Returned.Push(make([]uint64, want)); n != want {
+					t.Errorf("depth %d, %s with %d frames: %d of %d buffers can come back", depth, s.name, s.frames, n, want)
+				}
+				s.pool.Returned.Pop(want, nil)
+			}
+			d.Close()
+		}
+	}
+}
+
+// The callback of SendFunc may send by any ring of the queue, and the queue then looks at what
+// has come back on each, whatever the callback returns.
+func TestWhatTheCallbackSendsOnAnotherRing(t *testing.T) {
+	for _, length := range []int{0, -1, 60} {
+		for _, ring := range []int{0, 1, 2} {
+			q, drivers, _ := testQueue(t, 3, 16, 8, 0)
+			drivers[ring].twice = true
+			q.SendFunc(1, func(int, []byte) int {
+				for range 3 { // each goes to the next ring
+					q.TransmitFrom(make([]byte, 60), []packetio.Desc{{Len: 60}})
+				}
+				return length
+			})
+			if err := q.Err(); !errors.Is(err, packetio.ErrQueueFailed) {
+				t.Errorf("ring %d, the callback returns %d: %v", ring, length, err)
+			}
+		}
 	}
 }

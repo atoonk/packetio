@@ -75,27 +75,31 @@ static int pio_mp_alloc(struct rte_mempool *mp)
 
 static void pio_mp_free(struct rte_mempool *mp) { (void)mp; }
 
+/* a+b, or as much as there is: a count of what was lost must not come back to zero. */
+static inline uint32_t pio_add_sat(uint32_t a, uint32_t b)
+{
+	return a + b < a ? UINT32_MAX : a + b;
+}
+
 static int pio_mp_enqueue(struct rte_mempool *mp, void *const *obj, unsigned n)
 {
 	struct pio_pool *p = mp->pool_config;
 	struct pio_ring *r = &p->returned;
 	uint64_t *buf = r->buf;
 	const uint32_t mask = r->mask, tail = r->tail;
-	const uint32_t room = mask + 1 - (tail - r->head);
+	const uint32_t room = mask + 1 - (tail - __atomic_load_n(&r->head, __ATOMIC_ACQUIRE));
 	const unsigned take = RTE_MIN(n, room);
 	unsigned i;
 
 	for (i = 0; i < take; i++)
 		buf[(tail + i) & mask] = (uint64_t)(uintptr_t)obj[i];
-	r->tail = tail + take;
-	if (unlikely(take < n)) {
-		/* Losing an mbuf here loses a frame for good. The ring is sized
-		 * from the queue depth so this cannot happen; counting it is
-		 * how we would find out if it did. */
-		__atomic_fetch_add(&p->drops, n - take, __ATOMIC_RELAXED);
-		return -ENOBUFS;
-	}
-	return 0;
+	/* The driver has freed more than it had. The queue ends when it sees this, and it
+	 * looks after it has read tail, so this goes first. */
+	if (unlikely(take < n))
+		__atomic_store_n(&r->lost, pio_add_sat(r->lost, n - take), __ATOMIC_RELAXED);
+	/* After the addresses: virtio-user frees from another thread when it reconnects. */
+	__atomic_store_n(&r->tail, tail + take, __ATOMIC_RELEASE);
+	return unlikely(take < n) ? -ENOBUFS : 0;
 }
 
 /* pio_rx_reset puts an mbuf into the state the driver needs to receive into it:
@@ -122,7 +126,7 @@ static int pio_mp_dequeue(struct rte_mempool *mp, void **obj, unsigned n)
 	unsigned i;
 
 	/* All or nothing, as the mempool API promises the driver. */
-	if (r->tail - head < n) {
+	if (__atomic_load_n(&r->tail, __ATOMIC_ACQUIRE) - head < n) {
 		__atomic_fetch_add(&p->empty, 1, __ATOMIC_RELAXED);
 		return -ENOENT;
 	}
@@ -132,7 +136,7 @@ static int pio_mp_dequeue(struct rte_mempool *mp, void **obj, unsigned n)
 		pio_rx_reset(m, mp);
 		obj[i] = m;
 	}
-	r->head = head + n;
+	__atomic_store_n(&r->head, head + n, __ATOMIC_RELEASE);
 	return 0;
 }
 
@@ -146,10 +150,15 @@ int pio_mempool_give(uint64_t mp, const uint64_t *in, uint32_t n)
 	return rte_mempool_ops_enqueue_bulk((struct rte_mempool *)(uintptr_t)mp, (void *const *)in, n);
 }
 
+/* Any thread may ask, while both ends move. The end that is read last can be ahead by
+ * then, but not behind, so the number is never below zero, and it is cut to the size. */
 static unsigned pio_mp_get_count(const struct rte_mempool *mp)
 {
-	struct pio_pool *p = mp->pool_config;
-	return p->supply.tail - p->supply.head;
+	const struct pio_ring *r = &((const struct pio_pool *)mp->pool_config)->supply;
+	const uint32_t head = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+	const uint32_t tail = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+
+	return RTE_MIN(tail - head, r->mask + 1);
 }
 
 /* Places the objects of one chunk. The library's own function moves an object
@@ -796,13 +805,13 @@ uint16_t pio_tx_burst(uint16_t port, uint16_t q, uint64_t *mbufs, uint16_t n)
 	return rte_eth_tx_burst(port, q, (struct rte_mbuf **)mbufs, n);
 }
 
-void pio_tx_poke(uint16_t port, uint16_t q, int how)
+void pio_tx_poke(uint16_t port, uint16_t q, int how, uint32_t most)
 {
 	if (how == PIO_POKE_BURST) {
 		rte_eth_tx_burst(port, q, NULL, 0);
 		return;
 	}
-	if (how != PIO_POKE_CLEANUP || rte_eth_tx_done_cleanup(port, q, 0) == -ENOTSUP)
+	if (how != PIO_POKE_CLEANUP || rte_eth_tx_done_cleanup(port, q, most) == -ENOTSUP)
 		rte_eth_tx_descriptor_status(port, q, 0);
 }
 

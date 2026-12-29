@@ -4,7 +4,9 @@ package dpdk_test
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/dpdk"
@@ -28,6 +30,49 @@ func TestConformance(t *testing.T) {
 			return nil
 		}
 		return d
+	})
+}
+
+// TestConformanceCopies sends packets from one memif device to another. The driver copies
+// them through memory that both share, so what arrives is what was sent.
+func TestConformanceCopies(t *testing.T) {
+	needRoot(t)
+	if os.Getenv("PACKETIO_DPDK_DEV") != "" || os.Getenv("PACKETIO_IFACE") != "" {
+		t.Skip("this test opens its own devices, and the environment is pinned to another")
+	}
+	conform.RunCopies(t, func(t *testing.T) (packetio.Device, packetio.Device) {
+		socket := filepath.Join(t.TempDir(), "memif")
+		one := func(name string) (*dpdk.Device, error) {
+			return dpdk.Open(name+",id=0,socket-abstract=no,socket="+socket, dpdk.WithoutHugePages(256),
+				dpdk.WithTxQueues(1), dpdk.WithRxQueues(1), dpdk.WithFrames(1024),
+				dpdk.WithTxDepth(256), dpdk.WithRxDepth(256))
+		}
+		// Both at once: Open waits for the link, which is up when both are there. The
+		// server's socket has to be there first.
+		type opened struct {
+			d   *dpdk.Device
+			err error
+		}
+		server := make(chan opened)
+		go func() {
+			d, err := one("net_memif8,role=server")
+			server <- opened{d, err}
+		}()
+		for i := 0; i < 1000; i++ {
+			if _, err := os.Stat(socket); err == nil {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		time.Sleep(20 * time.Millisecond) // from its name to listening
+		b, err := one("net_memif9,role=client")
+		a := <-server
+		if err != nil || a.err != nil {
+			a.d.Close() // nothing for the one that did not open
+			b.Close()
+			t.Fatal(err, a.err)
+		}
+		return a.d, b
 	})
 }
 

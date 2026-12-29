@@ -12,6 +12,7 @@ import (
 	"github.com/atoonk/packetio/dpdk/internal/eal"
 	"github.com/atoonk/packetio/dpdk/internal/queue"
 	"github.com/atoonk/packetio/internal/affinity"
+	"github.com/atoonk/packetio/internal/batch"
 	"github.com/atoonk/packetio/internal/pool"
 )
 
@@ -144,6 +145,10 @@ func (q *TxQueue) skipDry() {
 
 // Transmit hands descriptors to the driver and returns how many it took, always
 // a prefix. Each batch goes to one ring; the next batch goes to the next.
+//
+// If the driver breaks the rules while it has the batch, that ring fails, and the count is of
+// all frames it was offered: see [packetio.TxQueue]. If the ring had failed before, the
+// count is zero and the frames are still the caller's. Other rings go on, so ask Err.
 func (q *TxQueue) Transmit(descs []packetio.Desc) int {
 	if q.closed.Load() {
 		return 0
@@ -175,6 +180,8 @@ func (q *TxQueue) Complete(max int) int {
 // Reclaim hands finished frames to the caller instead, for frames that belong
 // to a receive queue. What SendFunc sent goes back to the free list, and counts
 // towards max. It works until the device is closed, also after Close.
+//
+// A hardware ring that has failed gives back only what was kept before: see Err.
 func (q *TxQueue) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
 	at := q.reclaimAt
 	for i := 0; i < len(q.qs) && max > 0; i++ {
@@ -198,7 +205,8 @@ func (q *TxQueue) Reclaim(max int, out []packetio.Desc) []packetio.Desc {
 // It implements [packetio.OffloadTransmitter]: it returns the accepted prefix,
 // and an error naming the first descriptor whose Offload was refused --
 // metadata that does not describe the packet it came with, or work this device
-// was not opened for, which is [packetio.ErrUnsupported].
+// was not opened for, which is [packetio.ErrUnsupported]. If the queue fails, the count is
+// as for Transmit, and the error is what Err returns.
 func (q *TxQueue) TransmitOffload(descs []packetio.Desc, offs []packetio.Offload) (int, error) {
 	if q.closed.Load() {
 		return 0, packetio.ErrClosed
@@ -287,7 +295,29 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 	if q.next++; q.next == len(q.qs) {
 		q.next = 0
 	}
-	return t.SendFunc(count, build)
+	n, err := t.SendFunc(count, build)
+	// t has looked at what came back. build may have sent by the others.
+	for _, other := range q.qs {
+		if other != t {
+			other.Look()
+		}
+	}
+	return n, err
+}
+
+// TransmitFrom implements packetio.BatchTransmitter. Like SendFunc it runs against one
+// ring, and the next call takes the next. Do not use it on a device opened with
+// [WithChecksumOffload] yet: packets can go out with a wrong checksum, as described there.
+func (q *TxQueue) TransmitFrom(mem []byte, from []packetio.Desc) (int, error) {
+	if q.closed.Load() {
+		return 0, packetio.ErrClosed
+	}
+	q.autoPin()
+	t := q.qs[q.next]
+	if q.next++; q.next == len(q.qs) {
+		q.next = 0
+	}
+	return t.TransmitFrom(mem, from)
 }
 
 // Err reports that the queue is out of service, or nil. Safe to call from a
@@ -296,32 +326,50 @@ func (q *TxQueue) SendFunc(count int, build func(i int, frame []byte) int) (int,
 // Operational shortfalls never land here: a driver refuses what it cannot
 // take and says so by taking less, and the counters name the reason. What
 // does land here, and stays forever, is any event after which this backend
-// can no longer prove where every frame is -- an address from outside the
-// region, or a free that did not fit the returned ring and was lost. Such a
-// queue refuses further work; close the device and open a new one.
+// can no longer prove where every frame is: the driver has broken a rule about who owns
+// a buffer. The error says which. The hardware ring it happened on sends nothing more, but
+// others behind the same queue may. Stop using the queue, close the device and open a new one.
+//
+// Nor does that ring give anything back: its driver may still use what it says is free.
+// All frames it has, those of receive queues too, stay counted in NumInFlight until the
+// device is closed.
+//
+// A driver can break the rules and not be noticed. If it frees one buffer twice and keeps
+// another, the number of buffers is right, and one of them may then be used for two packets. A
+// build with -tags packetio_checked finds this when sending, because it knows which buffers
+// the driver has.
 func (q *TxQueue) Err() error {
 	if q.closed.Load() {
 		return packetio.ErrClosed
 	}
+	q.overflowed()
 	for _, t := range q.qs {
 		if err := t.Dead(); err != nil {
 			return err
 		}
 	}
-	for _, mp := range q.pools {
+	return nil
+}
+
+// overflowed looks whether the driver's frees did not fit a returned ring, and returns how
+// many did not. The ring that is so has failed. The mempool is asked and not the ring,
+// because another goroutine may be closing the device.
+func (q *TxQueue) overflowed() (drops uint64) {
+	for i, mp := range q.pools {
 		if d := mp.Drops(); d > 0 {
-			return fmt.Errorf("%w: %d frames were lost when the driver's frees did not fit the returned ring",
-				packetio.ErrQueueFailed, d)
+			q.qs[i].Overflowed()
+			drops += d
 		}
 	}
-	return nil
+	return drops
 }
 
 // Stats reports what this queue has done. Safe to call from a monitoring
 // goroutine while the queue's own goroutine drives it.
 func (q *TxQueue) Stats() (packetio.TxStats, error) {
 	var st packetio.TxStats
-	var badDesc, foreign, badOffload, pokes, drops, rejected, held uint64
+	var badDesc, foreign, badOffload, pokes, rejected, held, failed uint64
+	drops := q.overflowed()
 	for _, t := range q.qs {
 		s := &t.Stats
 		st.Packets += s.Packets.Load()
@@ -334,13 +382,11 @@ func (q *TxQueue) Stats() (packetio.TxStats, error) {
 		foreign += s.Foreign.Load()
 		badOffload += s.BadOffload.Load()
 		pokes += s.Pokes.Load()
+		failed += t.Failures()
 		rejected += t.PoolRejected()
 		held += uint64(t.NumHeld())
 	}
-	for _, mp := range q.pools {
-		drops += mp.Drops()
-	}
-	st.Errors = badDesc + foreign + badOffload
+	st.Errors = badDesc + badOffload + failed // a foreign address is why a queue failed
 	st.Backend = map[string]uint64{
 		"in_flight": uint64(q.NumInFlight()),
 		"rings":     uint64(len(q.qs)),
@@ -351,7 +397,7 @@ func (q *TxQueue) Stats() (packetio.TxStats, error) {
 		// Descriptors refused because they did not name bytes inside one
 		// frame's packet area. Never non-zero without a bug above.
 		"bad_desc": badDesc,
-		// Times the driver had to be asked to look at its completions.
+		// Times the driver was asked to look at its completions.
 		"pokes": pokes,
 		// Addresses the driver returned that this region does not contain,
 		// and frees that did not fit the ring. Both must be zero.
@@ -405,6 +451,10 @@ type RxQueue struct {
 	pinErr  atomic.Pointer[error]
 }
 
+func wrapRx(d *Device, q *queue.Rx, pool *eal.Mempool, index int) *RxQueue {
+	return &RxQueue{q: q, dev: d, pool: pool, index: index, stash: make([]packetio.Desc, 0, pollBatch)}
+}
+
 // Region is the frame memory this queue receives into.
 func (q *RxQueue) Region() packetio.Region { return &q.dev.view }
 
@@ -423,18 +473,24 @@ func (q *RxQueue) autoPin() (int, error) {
 	return pinOnce(&q.pinOnce, &q.pinCPU, &q.pinErr, q.dev.place)
 }
 
-// Fill makes frames available for the driver to receive into and returns how
-// many.
+// Fill gives the driver up to n free frames to receive into.
 //
 // The driver takes them when it wants them, in bulks it chooses, and a bulk it
 // cannot satisfy in full it does not take at all -- so keep the supply
 // comfortably full rather than topping it up a frame at a time.
+//
+// Buffers that the driver has given back unused go to it again as well, all of them, on top
+// of n. So a frame that Receive never returned goes back to the driver without your counting
+// it, and those that you hold back stay out.
+//
+// The result is how many frames the driver got, but never more than n: what it got beyond n
+// is not reported. With no free frame, and none given back unused, it is 0. Stats counts all
+// of them, as Filled.
 func (q *RxQueue) Fill(n int) int {
 	if q.closed.Load() {
 		return 0
 	}
 	q.autoPin()
-	q.q.DrainReturned()
 	return q.q.Fill(n)
 }
 
@@ -497,7 +553,7 @@ func (q *RxQueue) pollOnce() (n int, closed bool) {
 const pollBatch = 64
 
 // Receive takes up to max received packets. The frames belong to the caller
-// until Recycle.
+// until Recycle. Those of a packet that the queue drops go back to the driver at once.
 func (q *RxQueue) Receive(max int) []packetio.Desc {
 	if q.closed.Load() || max <= 0 {
 		return nil
@@ -518,15 +574,39 @@ func (q *RxQueue) Receive(max int) []packetio.Desc {
 	return q.out
 }
 
-// smallestBurst is the least a driver is asked for. The vector ones receive in
-// groups of 4 or 8, and give nothing to a caller who wants less than a group,
-// however many packets wait.
-const smallestBurst = 8
+const smallestBurst = queue.SmallestBurst
+
+// ReceiveInto copies waiting packets into the caller's memory, one for each entry
+// of into. It implements [packetio.BatchReceiver].
+func (q *RxQueue) ReceiveInto(mem []byte, into []packetio.Desc) (n, tooLong int, err error) {
+	if q.closed.Load() {
+		return 0, 0, packetio.ErrClosed
+	}
+	q.autoPin()
+	if len(q.stash) == 0 && len(into) >= smallestBurst {
+		return q.q.ReceiveInto(mem, into)
+	}
+	if err := batch.CheckInto(mem, into); err != nil {
+		return 0, 0, err
+	}
+	// The packets that were taken before come first, and there may be more of them
+	// than the caller wants now. As in Receive.
+	if len(q.stash) == 0 && len(into) > 0 {
+		q.stash = append(q.stash, q.q.ReceiveApart(smallestBurst)...)
+	}
+	k := min(len(into), len(q.stash))
+	n, tooLong = q.q.CopyOut(mem, into, q.stash[:k])
+	q.stash = q.stash[:copy(q.stash, q.stash[k:])]
+	return n, tooLong, q.q.Dead()
+}
 
 // Recycle returns received frames to the pool.
 func (q *RxQueue) Recycle(descs []packetio.Desc) { q.q.Recycle(descs) }
 
-// NumFreeFillSlots is how many more frames the supply will accept.
+// NumFreeFillSlots is how many free frames Fill can give the driver now: those in the pool, or
+// fewer if the supply has no room for all. Buffers that the driver has given back unused are
+// not in it until they are taken back, and Fill gives them to the driver without being asked.
+// It is zero once the queue has failed.
 func (q *RxQueue) NumFreeFillSlots() int {
 	if q.closed.Load() {
 		return 0
@@ -557,28 +637,36 @@ func (q *RxQueue) Err() error {
 	if q.closed.Load() {
 		return packetio.ErrClosed
 	}
-	if err := q.q.Dead(); err != nil {
-		return err
+	q.overflowed()
+	return q.q.Dead()
+}
+
+// overflowed is as for a TxQueue.
+func (q *RxQueue) overflowed() uint64 {
+	drops := q.pool.Drops()
+	if drops > 0 {
+		q.q.Overflowed()
 	}
-	if d := q.pool.Drops(); d > 0 {
-		return fmt.Errorf("%w: %d frames were lost when the driver's frees did not fit the returned ring",
-			packetio.ErrQueueFailed, d)
-	}
-	return nil
+	return drops
 }
 
 // Stats reports what this queue has done. Safe to call from a monitoring
 // goroutine while the queue's own goroutine drives it.
 func (q *RxQueue) Stats() (packetio.RxStats, error) {
+	drops := q.overflowed()
 	s := &q.q.Stats
 	chained, badLen, foreign := s.Chained.Load(), s.BadLen.Load(), s.Foreign.Load()
+	errs := chained + badLen + foreign
+	if foreign == 0 { // or that is the failure
+		errs += q.q.Failures()
+	}
 	return packetio.RxStats{
 		Packets:   s.Packets.Load(),
 		Bytes:     s.Bytes.Load(),
 		Filled:    s.Filled.Load(),
 		Batches:   s.Batches.Load(),
 		PoolEmpty: s.PoolEmpty.Load(),
-		Errors:    chained + badLen + foreign,
+		Errors:    errs,
 		Backend: map[string]uint64{
 			"outstanding": uint64(q.q.NumOutstanding()),
 			// Packets the driver reported as spanning several buffers, which
@@ -589,11 +677,16 @@ func (q *RxQueue) Stats() (packetio.RxStats, error) {
 			// counter named after only one of them sends the reader to the
 			// wrong place.
 			"bad_len": badLen,
+			// Buffers that are not this queue's, or whose packet is in other memory.
+			// The queue has failed.
 			"foreign": foreign,
+			// Packets ReceiveInto dropped because the caller's entry had no
+			// room for them. They are in Packets and Bytes.
+			"too_long": s.TooLong.Load(),
 			// Bulk gets the driver could not satisfy: the supply ran dry, and
 			// packets were dropped for want of a buffer.
 			"supply_empty":  q.pool.Empty(),
-			"mempool_drops": q.pool.Drops(),
+			"mempool_drops": drops,
 			"pool_rejected": q.q.PoolRejected(),
 		},
 	}, nil
@@ -641,4 +734,6 @@ var (
 	_ packetio.TxQueue            = (*TxQueue)(nil)
 	_ packetio.RxQueue            = (*RxQueue)(nil)
 	_ packetio.OffloadTransmitter = (*TxQueue)(nil)
+	_ packetio.BatchReceiver      = (*RxQueue)(nil)
+	_ packetio.BatchTransmitter   = (*TxQueue)(nil)
 )

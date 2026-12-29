@@ -2,10 +2,13 @@ package queue
 
 import (
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/atoonk/packetio"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
+	"github.com/atoonk/packetio/internal/pool"
 )
 
 const (
@@ -459,11 +462,31 @@ func TestChainedPacketsAreRefused(t *testing.T) {
 	if q.Stats.Chained.Load() != 2 {
 		t.Errorf("Chained = %d, want 2", q.Stats.Chained.Load())
 	}
-	if q.NumFreeFrames() != free+5 || q.NumOutstanding() != 32-5 {
-		t.Errorf("%d frames came back with %d outstanding, want 5 and 27", q.NumFreeFrames()-free, q.NumOutstanding())
+	// The five buffers went to the driver again.
+	if q.NumFreeFrames() != free || q.NumOutstanding() != 32 || q.Stats.Filled.Load() != 32+5 {
+		t.Errorf("%d frames are free with %d outstanding and %d filled, want %d, 32 and 37",
+			q.NumFreeFrames(), q.NumOutstanding(), q.Stats.Filled.Load(), free)
 	}
 	if err := q.Dead(); err != nil {
 		t.Errorf("a refused packet failed the queue: %v", err)
+	}
+}
+
+// Some drivers must not be asked for all the frames they have: see
+// eal.TxCleanupMiscounts.
+func TestPokeSaysHowManyFramesTheDriverHas(t *testing.T) {
+	r := newRig(t, 64)
+	q := r.tx(t, poolA, 0, 64, 64)
+	r.pmd.compThresh = 32
+	for _, c := range []struct{ send, has int }{{31, 31}, {0, 31}, {1, 32}, {3, 3}} {
+		if n, err := q.SendFunc(c.send, func(int, []byte) int { return 60 }); n != c.send || err != nil {
+			t.Fatalf("sent %d of %d, %v", n, c.send, err)
+		}
+		r.pmd.told = -1
+		q.Complete(64)
+		if r.pmd.told != c.has {
+			t.Errorf("the driver has %d frames and was told %d", c.has, r.pmd.told)
+		}
 	}
 }
 
@@ -474,7 +497,7 @@ type oneShotPMD struct {
 }
 
 func (p *oneShotPMD) TxBurst(m []uint64) int { return 0 }
-func (p *oneShotPMD) Poke()                  {}
+func (p *oneShotPMD) Poke(int) bool          { return true }
 func (p *oneShotPMD) RxBurst(out []uint64) int {
 	if p.done || len(out) == 0 {
 		return 0
@@ -485,11 +508,12 @@ func (p *oneShotPMD) RxBurst(out []uint64) int {
 }
 
 // An address the driver returns that this region does not contain must be
-// counted and dropped, never pushed onto a free list.
+// counted, never pushed onto a free list.
 func TestForeignAddressesAreRefused(t *testing.T) {
 	r := newRig(t, 64)
 	q := r.tx(t, poolA, 0, 64, 64)
 	before := q.NumFreeFrames()
+	q.Stats.InFlight.Store(3)
 
 	q.cfg.Returned.PushOne(0x11)                 // far below the region
 	q.cfg.Returned.PushOne(testRegionVA + 1<<40) // far above it
@@ -497,8 +521,8 @@ func TestForeignAddressesAreRefused(t *testing.T) {
 	if got := q.Complete(1024); got != 0 {
 		t.Errorf("Complete returned %d foreign frames", got)
 	}
-	if q.Stats.Foreign.Load() != 3 {
-		t.Errorf("Foreign = %d, want 3", q.Stats.Foreign.Load())
+	if q.Stats.Foreign.Load() != 1 { // after the first nothing is looked at any more
+		t.Errorf("Foreign = %d, want 1", q.Stats.Foreign.Load())
 	}
 	if q.NumFreeFrames() != before {
 		t.Errorf("a foreign address reached the pool")
@@ -589,6 +613,17 @@ func TestConfigIsChecked(t *testing.T) {
 			}
 		})
 	}
+	t.Run("receiving in C with buffers that nobody makes ready", func(t *testing.T) {
+		cfg := good
+		cfg.Supply, cfg.Into = mustRing(t, 16), noReceiver{}
+		if _, err := NewRx(cfg); err == nil {
+			t.Error("accepted")
+		}
+		cfg.SupplyResets = true
+		if _, err := NewRx(cfg); err != nil {
+			t.Error(err)
+		}
+	})
 	t.Run("a receive queue with no supply", func(t *testing.T) {
 		cfg := good
 		if _, err := NewRx(cfg); err == nil {
@@ -596,6 +631,10 @@ func TestConfigIsChecked(t *testing.T) {
 		}
 	})
 }
+
+type noReceiver struct{}
+
+func (noReceiver) CopyBurst([]byte, []packetio.Desc, []uint64, int) (r count.Into) { return r }
 
 func mustRing(t *testing.T, n int) *Ring {
 	t.Helper()
@@ -792,6 +831,8 @@ func TestAChainThatDoesNotAddUp(t *testing.T) {
 			link(r, 2, r.a, r.b)
 			mbuf.SetPool(r.region, int(r.b-r.regionVA), poolB)
 		}, 1},
+		{"one buffer claimed, and two there", func(r rigged) { link(r, 1, r.a, r.b) }, 0},
+		{"one buffer claimed, in a loop", func(r rigged) { link(r, 1, r.a, r.a) }, 0},
 		{"no buffers claimed", func(r rigged) { link(r, 0, r.a) }, 0},
 		{"no buffers claimed, in a loop", func(r rigged) { link(r, 0, r.a, r.a) }, 0},
 		{"shorter than claimed", func(r rigged) { link(r, 3, r.a, r.b) }, 0},
@@ -811,6 +852,13 @@ func TestAChainThatDoesNotAddUp(t *testing.T) {
 			}
 			c.chain(rigged{r, h[0], h[1], h[2], r.regionVA + uint64(r.l.MbufOffset(9*r.l.Stride))})
 			q.cfg.PMD = &oneShotPMD{va: h[0]}
+			if strings.HasPrefix(c.name, "one buffer claimed") && !pool.Checked() {
+				// Only the checked build looks. The other buffers stay counted as the driver's.
+				if got := q.Receive(4); len(got) != 1 || q.Dead() != nil || q.NumOutstanding() != 7 {
+					t.Errorf("%d descriptors, %v, %d outstanding; want 1, none and 7", len(got), q.Dead(), q.NumOutstanding())
+				}
+				return
+			}
 			if got := q.Receive(4); len(got) != 0 {
 				t.Errorf("delivered as %d descriptors", len(got))
 			}
@@ -825,6 +873,42 @@ func TestAChainThatDoesNotAddUp(t *testing.T) {
 				t.Errorf("Chained = %d and Foreign = %d, want 1 and %d", q.Stats.Chained.Load(), q.Stats.Foreign.Load(), c.foreign)
 			}
 		})
+	}
+}
+
+// A buffer that came with other memory attached stays with the driver, as far as the
+// queue is concerned: whoever got it next would write to that memory.
+func TestABufferWithOtherMemoryIsNotUsedAgain(t *testing.T) {
+	for _, segs := range []int{1, 2} {
+		for bad := range segs {
+			r := newRig(t, 8)
+			q := r.rx(t, poolA, 0, 8, 8)
+			q.Fill(8)
+			r.pmd.take() // takes four
+			h := r.pmd.held
+			for i := range segs {
+				m := int(h[i] - r.regionVA)
+				mbuf.PrepareTx(r.region, m, poolA, uint16(r.l.Headroom), 60)
+				if i == bad {
+					mbuf.SetOlFlags(r.region, m, mbuf.Elsewhere)
+				}
+			}
+			if segs == 2 {
+				mbuf.SetNbSegs(r.region, int(h[0]-r.regionVA), 2)
+				mbuf.SetNext(r.region, int(h[0]-r.regionVA), h[1])
+			}
+			q.cfg.PMD = &oneShotPMD{va: h[0]}
+			if got := q.Receive(4); len(got) != 0 || !errors.Is(q.Dead(), packetio.ErrQueueFailed) {
+				t.Errorf("segment %d of %d: %d packets and %v, want ErrQueueFailed", bad, segs, len(got), q.Dead())
+			}
+			if msg := q.Dead().Error(); strings.Contains(msg, "open it again") {
+				t.Errorf("it would fail again, and the queue says %q", msg)
+			}
+			if q.NumFreeFrames() != 0 || q.NumOutstanding() != 8 || q.Stats.Foreign.Load() != 1 {
+				t.Errorf("segment %d of %d: %d frames came back, %d outstanding, %d foreign; want 0, 8 and 1",
+					bad, segs, q.NumFreeFrames(), q.NumOutstanding(), q.Stats.Foreign.Load())
+			}
+		}
 	}
 }
 
@@ -855,8 +939,16 @@ func TestAPacketOutsideItsBufferIsRefused(t *testing.T) {
 					if len(got) != 0 {
 						t.Fatalf("frame at %d, offset %d: delivered %+v, which is not in its buffer", frame, off, got)
 					}
+					// The driver can have that frame again, and no other is free.
+					var again [1]uint64
+					if n := q.cfg.Supply.Len(); n != 1 || !q.cfg.Supply.PopBulk(again[:], 1) ||
+						again[0] != r.regionVA+uint64(m) || q.pool.Len() != 0 || q.NumOutstanding() != len(all) {
+						t.Fatalf("frame at %d, offset %d: the driver can have %d, the first at %#x; %d are free and %d outstanding",
+							frame, off, n, again[0], q.pool.Len(), q.NumOutstanding())
+					}
+					continue
 				}
-				// Either way that frame is back, and no other.
+				// That frame is back, and no other.
 				if back := q.pool.Pop(2, nil); len(back) != 1 || back[0] != frame {
 					t.Fatalf("frame at %d, offset %d: %d came back", frame, off, back)
 				}

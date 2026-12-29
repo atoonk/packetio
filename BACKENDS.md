@@ -270,6 +270,22 @@ authority a caller should ask first, and `conform.RunTimestamps` checks both
 halves, that the capability is honest and that a queue without a clock refuses
 rather than invents.
 
+`BatchReceiver` and `BatchTransmitter` copy between frames and the caller's memory,
+so no frame changes hands. `internal/batch` does the same with the ordinary methods,
+and `conform.Run` holds both to the same checks. A backend is worth its own version
+only if it is faster. Four things are easy to get wrong:
+
+- `ReceiveInto` checks every entry before it takes a packet, also those it will not
+  get to.
+- It looks at no more packets than there are entries, dropped ones included, or a
+  stream of packets that are too long would hold the caller for ever.
+- What `Poll` or `NumReceived` took comes first, and keeps its order.
+- `TransmitFrom` returns the error for a bad entry only once everything before it was
+  accepted. If the ring takes fewer, it returns that number and no error.
+
+`conform.Run` cannot see where packets go. `conform.RunCopies` takes two devices that
+are connected and compares every byte that arrives; run it too.
+
 A backend may implement one direction and not the other: `dpdk` is an
 `OffloadTransmitter` - it can have the NIC compute checksums and segment a
 super-frame - but not an `OffloadReceiver`, because there is no LRO to report.

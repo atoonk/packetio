@@ -27,13 +27,50 @@ func Install() { C.pio_fake_install() }
 // Accept sets how many mbufs the next bursts take at most.
 func Accept(n int) { C.pio_fake_accept(C.uint32_t(n)) }
 
-// Lie makes bursts claim to have taken more than they were offered.
+// Lie makes bursts claim to have taken more than they were offered, and receive bursts to
+// have given more than was asked for, once what Give gave is gone.
 func Lie(on bool) {
 	var v C.int
 	if on {
 		v = 1
 	}
 	C.pio_fake_lie(v)
+}
+
+var driver func(mbufs []uint64) int
+
+// Drive has f be the driver: it gets the very array a burst was called with, and may
+// change it. With nil the port is itself again.
+func Drive(f func(mbufs []uint64) int) {
+	driver = f
+	var on C.int
+	if f != nil {
+		on = 1
+	}
+	C.pio_fake_drive(on)
+}
+
+//export pioFakeDriver
+func pioFakeDriver(mbufs *C.uint64_t, n C.uint16_t) C.uint16_t {
+	return C.uint16_t(driver(unsafe.Slice((*uint64)(unsafe.Pointer(mbufs)), int(n))))
+}
+
+var rxDriver func(out []uint64) int
+
+// DriveRx has f be the driver for receive bursts: it fills the array one was called with.
+// With nil the port gives what Give gave it again.
+func DriveRx(f func(out []uint64) int) {
+	rxDriver = f
+	var on C.int
+	if f != nil {
+		on = 1
+	}
+	C.pio_fake_drive_rx(on)
+}
+
+//export pioFakeRxDriver
+func pioFakeRxDriver(mbufs *C.uint64_t, n C.uint16_t) C.uint16_t {
+	return C.uint16_t(rxDriver(unsafe.Slice((*uint64)(unsafe.Pointer(mbufs)), int(n))))
 }
 
 // Took returns the mbufs the last burst was offered, and how many it took. The
@@ -49,7 +86,18 @@ func Burst(mbufs []uint64) int {
 	return int(C.pio_fake_burst((*C.uint64_t)(unsafe.Pointer(&mbufs[0])), C.uint16_t(len(mbufs))))
 }
 
-// Give is what the next receive burst returns.
+// Left is how many of the mbufs from Give no burst has taken yet.
+func Left() int { return int(C.pio_fake_left()) }
+
+// BurstMax is the most a receive burst returns, however many are asked for.
+func BurstMax(n int) { C.pio_fake_burst_max(C.uint32_t(n)) }
+
+// Group makes receive bursts give packets in groups of n only, as vector drivers do. With
+// n above 1 they also give nothing to whoever asks for a number that 8 does not divide.
+func Group(n int) { C.pio_fake_group(C.uint32_t(n)) }
+
+// Give is what the next receive bursts return, in this order. What bursts have
+// left of an earlier Give is gone.
 func Give(mbufs []uint64) {
 	p := C.pio_fake_give(C.uint32_t(len(mbufs)))
 	copy(unsafe.Slice((*uint64)(unsafe.Pointer(p)), len(mbufs)), mbufs)

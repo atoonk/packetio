@@ -14,6 +14,7 @@ import (
 	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/dpdk/internal/burst"
 	"github.com/atoonk/packetio/dpdk/internal/burst/fakeport"
+	"github.com/atoonk/packetio/dpdk/internal/count"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 )
 
@@ -25,7 +26,7 @@ func TestSendFuncInCMatchesGo(t *testing.T) {
 	rnd := rand.New(rand.NewSource(1))
 	counts := map[string]int{}
 	framedInC = 0
-	for round := 0; round < 3000; round++ {
+	for round := 0; round < rounds(3000); round++ {
 		rigs := []*rig{newRigSeeded(t, newRig, frames, int64(round)), newRigSeeded(t, newRigC, frames, int64(round))}
 		var qs []*Tx
 		for _, r := range rigs {
@@ -72,7 +73,7 @@ func TestSendFuncInCMatchesGo(t *testing.T) {
 			}
 		}
 	}
-	if framedInC < 10000 || counts["bad"] < 100 || counts["short"] < 1000 {
+	if framedInC < rounds(10000) || counts["bad"] < rounds(100) || counts["short"] < rounds(1000) {
 		t.Errorf("%d batches in C, %v: the calls did not reach every case", framedInC, counts)
 	}
 }
@@ -92,7 +93,7 @@ func TestSendFramesWritesWhatPrepareTxDoes(t *testing.T) {
 	}
 	var s TxStats
 	s.InFlight.Store(5)
-	if n := c.SendFrames(starts, lens, make([]uint64, 8), &s.Tx); n != 8 {
+	if n, fault := c.SendFrames(starts, lens, make([]uint64, 8), &s.Tx); n != 8 || fault != 0 {
 		t.Fatalf("sent %d", n)
 	}
 	if !bytes.Equal(a.region, b.region) {
@@ -104,7 +105,7 @@ func TestSendFramesWritesWhatPrepareTxDoes(t *testing.T) {
 	}
 	fakeport.Lie(true)
 	defer fakeport.Lie(false)
-	if n := c.SendFrames(starts, lens, make([]uint64, 8), &s.Tx); n != 0 || s.Packets.Load() != 8 || s.InFlight.Load() != 13 {
+	if n, fault := c.SendFrames(starts, lens, make([]uint64, 8), &s.Tx); n != 0 || fault != count.TooMany || s.Packets.Load() != 8 || s.InFlight.Load() != 13 {
 		t.Errorf("believed a driver that took more than it was given: %d", n)
 	}
 }
@@ -178,6 +179,7 @@ func TestSendFuncCallbackMayUseTheQueue(t *testing.T) {
 func TestSendFuncCallbackMayFillTheRing(t *testing.T) {
 	for inner, want := range map[int]int{16: 0, 10: 6} {
 		r := newRigC(t, 64)
+		r.pmd.ring = txRing{16, onRequest}
 		q := r.tx(t, poolA, 0, 64, 16)
 		sent := 0
 		n, err := q.SendFunc(16, func(i int, _ []byte) int {
@@ -186,11 +188,7 @@ func TestSendFuncCallbackMayFillTheRing(t *testing.T) {
 			}
 			return 60
 		})
-		// On a full ring one more may be offered, see NumFreeSlots.
-		if inner == 16 && n == 1 {
-			n = 0
-		}
-		if sent != inner || n != want || err != nil || q.NumInFlight() > 17 {
+		if sent != inner || n != want || err != nil || q.NumInFlight() != 16 {
 			t.Errorf("%d in the callback, %d after it, want %d and %d, %d in flight, %v", sent, n, inner, want, q.NumInFlight(), err)
 		}
 		if q.NumFreeFrames()+q.NumInFlight() != 64 {
