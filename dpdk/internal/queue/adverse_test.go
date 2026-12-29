@@ -315,6 +315,38 @@ func TestWhatTheCallbackSendsHidesNothing(t *testing.T) {
 	})
 }
 
+// The same if the callback then ends the batch without a packet, or with a length that does
+// not fit: there is no next batch in this call, and the queue still looks.
+func TestWhatTheCallbackSendsIsLookedAtWithoutABatch(t *testing.T) {
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		for _, length := range []int{0, -1, 1 << 20} {
+			for _, csum := range []bool{false, true} {
+				for _, frees := range []int{1, 2} {
+					r := build(t, 64)
+					q := r.txOffload(t, poolA, 0, 64, 16, csum, false)
+					r.pmd.adverse = func(m []uint64) int {
+						for range frees {
+							r.pmd.free(m[0])
+						}
+						return len(m)
+					}
+					n, err := q.SendFunc(2, func(int, []byte) int {
+						q.SendFunc(1, sixty)
+						return length
+					})
+					want := packetio.ErrBadLength
+					if length == 0 {
+						want = q.Dead()
+					}
+					if n != 0 || !errors.Is(err, want) || (q.dead.Load() != nil) != (frees > 1) {
+						t.Errorf("length %d, checksums %v, freed %d times: %d, %v; the queue says %v", length, csum, frees, n, err, q.Dead())
+					}
+				}
+			}
+		}
+	})
+}
+
 // The driver changes the batch it was given, so that the packet it took looks like one that it
 // refused and freed. The checked build knows what it was offered.
 func TestCheckedBuildKnowsWhatWasOffered(t *testing.T) {

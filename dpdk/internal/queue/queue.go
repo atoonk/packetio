@@ -1331,8 +1331,9 @@ func (t *Tx) SendFunc(count int, build func(i int, frame []byte) int) (int, erro
 	built, bad := t.buildFrames(frames, work.lens, build)
 
 	sent, gone := 0, 0
-	if bad == 0 && built > 0 && t.mayOffer() {
-		// build may have sent something itself, and then there is less room.
+	// build may have sent something itself. So the queue looks, whatever build returned, and
+	// there may be less room.
+	if t.mayOffer() && bad == 0 && built > 0 {
 		if offer := min(built, t.roomForOwn(0)); offer > 0 {
 			n, fault := t.cfg.Framer.SendFrames(frames[:offer], work.lens[:offer], work.mbufs[:offer], &t.Stats.Tx)
 			sent = n
@@ -1426,6 +1427,7 @@ func (t *Tx) sendFuncDescs(count int, build func(i int, frame []byte) int) (int,
 			break // nothing more to send: the batch ends here
 		}
 		if n < 0 || n > len(frame) {
+			t.mayOffer() // as in SendFunc
 			t.Free(descs)
 			return 0, fmt.Errorf("%w: %d bytes into a %d-byte frame", packetio.ErrBadLength, n, len(frame))
 		}
