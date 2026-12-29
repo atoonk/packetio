@@ -254,6 +254,9 @@ type base struct {
 	// is why it is an atomic pointer rather than a plain error.
 	dead atomic.Pointer[error]
 
+	// first is that of the queues joined to this one, or nil if there are none.
+	first *atomic.Pointer[error]
+
 	// lost is Lost of the Returned ring, here because failed reads it so often.
 	lost *uint32
 }
@@ -388,7 +391,11 @@ func (b *base) fail(reason error) {
 		advice = "" // the driver would do the same again
 	}
 	err := fmt.Errorf("%w: %s%w%s", packetio.ErrQueueFailed, name, reason, advice)
-	b.dead.CompareAndSwap(nil, &err)
+	p := &err
+	if b.first != nil && !b.first.CompareAndSwap(nil, p) {
+		p = b.first.Load()
+	}
+	b.dead.CompareAndSwap(nil, p)
 }
 
 // failed is whether the queue is out of service, for its owner. dead says so, and it is the
@@ -1067,13 +1074,15 @@ func (t *Tx) NumCompleted() int {
 // to one of them after the other, so a frame may be sent by a queue it does not
 // come from: when the caller sends again what was not taken, or allocates twice
 // before sending. Complete then returns it to the queue it came from. They must
-// all have the same owner.
+// all have the same owner. When one fails after another, it says why the first one did: the
+// error of the TxQueue does not change.
 func Join(qs []*Tx) {
 	if len(qs) < 2 {
 		return
 	}
+	first := new(atomic.Pointer[error])
 	for _, t := range qs {
-		t.joined = qs
+		t.joined, t.first = qs, first
 	}
 }
 

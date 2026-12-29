@@ -335,6 +335,22 @@ func TestTheCallbackFillsTheRing(t *testing.T) {
 	})
 }
 
+// Of several hardware queues behind one TxQueue the first that fails says why, for all.
+func TestJoinedQueuesHaveOneError(t *testing.T) {
+	r := newRig(t, 64)
+	a, b := r.tx(t, poolA, 0, 32, 8), r.tx(t, poolB, 32, 32, 8)
+	Join([]*Tx{a, b})
+	b.fail(errFreedMore)
+	first := b.Dead()
+	if a.Dead() != nil {
+		t.Error("the other one has not failed")
+	}
+	a.fail(errOverflow)
+	if a.Dead() != first || b.Dead() != first {
+		t.Errorf("%v and %v, want %v", a.Dead(), b.Dead(), first)
+	}
+}
+
 // A driver may receive in groups of eight, so it is asked for no fewer, and the rest
 // waits for the next call.
 func TestReceiveIntoAsksForAGroup(t *testing.T) {

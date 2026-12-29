@@ -71,7 +71,8 @@ another queue of the device, because `Transmit` can send those.
 sent. If the driver had the batch by then, `Transmit` and `TransmitOffload` return all they
 were offered, because none of the frames may be used again. If not, they return zero and the
 frames are still the caller's. The statistics count only the packets known to be sent, and the
-failure in `Errors`. `NumCompleted` can also be the call that finds the fault and ends the
+failure in `Errors`. If several hardware rings behind one queue fail, `Err` stays with the
+error of the first. `NumCompleted` can also be the call that finds the fault and ends the
 queue. Like the rest of a queue it is for the goroutine that uses the queue, and not for one
 that watches it.
 
