@@ -25,6 +25,7 @@
 #include <rte_memory.h>
 #include <rte_malloc.h>
 #include <rte_dev.h>
+#include <rte_devargs.h>
 #include <rte_flow.h>
 #include <rte_log.h>
 #include <rte_version.h>
@@ -554,6 +555,9 @@ int pio_dev_info(uint16_t port, struct pio_dev_info *out, char *err, size_t errl
 
 	snprintf(out->driver, sizeof(out->driver), "%s",
 		 info.driver_name ? info.driver_name : "unknown");
+	const struct rte_devargs *da = info.device ? rte_dev_devargs(info.device) : NULL;
+	if (da != NULL && da->args != NULL)
+		snprintf(out->args, sizeof(out->args), "%s", da->args);
 	out->socket = pio_socket_id(port);
 	out->max_rx_queues = info.max_rx_queues;
 	out->max_tx_queues = info.max_tx_queues;

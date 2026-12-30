@@ -201,6 +201,9 @@ func WithRxDepth(n int) Option { return func(c *config) { c.rxDepth = n } }
 // to forward by copying. To send received frames on without a copy, the receive
 // queues need fill frames each. A program that keeps received frames for a while
 // needs those too.
+//
+// A Mellanox card may keep its frames a power of two apart if the count does not give
+// every queue a multiple of 64. Info().StrideReason says so then.
 func WithFrames(n int) Option {
 	return func(c *config) { c.frames, c.framesSet = n, true }
 }

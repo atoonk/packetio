@@ -52,6 +52,7 @@ int pio_mempool_give(uint64_t mp, const uint64_t *in, uint32_t n);
 /* What a device can do, filled in by pio_dev_info. */
 struct pio_dev_info {
 	char     driver[64];
+	char     args[1024];     /* the arguments it was probed with */
 	int      socket;
 	uint16_t max_rx_queues;
 	uint16_t max_tx_queues;

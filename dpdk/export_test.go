@@ -115,7 +115,7 @@ func OwnMbufs(d *Device, q *queue.Tx) (inC, want [2]uint64) {
 	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
 	c := cfg.FieldByName("Copier").Elem().Elem().FieldByName("c")
 	stride := int(d.layout.Stride)
-	return [2]uint64{c.FieldByName("own").Uint() - d.region.VA, c.FieldByName("own_len").Uint()},
+	return [2]uint64{c.FieldByName("own").Uint() - d.region.VA, c.FieldByName("starts").FieldByName("n").Uint() * uint64(stride)},
 		[2]uint64{uint64(d.layout.MbufOffset(int(cfg.FieldByName("FirstFrame").Int()) * stride)), uint64(int(cfg.FieldByName("Frames").Int()) * stride)}
 }
 
@@ -128,15 +128,66 @@ func BreakRx(q *RxQueue) { q.pool.Returned.PushOne(1) }
 func OwnFrames(d *Device, q *queue.Rx) (into, receive, want [2]uint64) {
 	cfg := reflect.ValueOf(q).Elem().FieldByName("cfg")
 	in := func(what string) reflect.Value { return cfg.FieldByName(what).Elem().Elem().FieldByName("c") }
+	stride := int64(d.layout.Stride)
 	own := func(c reflect.Value) [2]uint64 {
 		f := c.FieldByName("f")
-		return [2]uint64{f.FieldByName("region").Uint() - d.region.VA, f.FieldByName("region_len").Uint()}
+		size := f.FieldByName("region_len").Uint()
+		if s := c.FieldByName("starts"); s.IsValid() { // what ReceiveInto goes by
+			size = s.FieldByName("n").Uint() * uint64(stride)
+		}
+		return [2]uint64{f.FieldByName("region").Uint() - d.region.VA, size}
 	}
-	stride := int64(d.layout.Stride)
 	want = [2]uint64{uint64(cfg.FieldByName("FirstFrame").Int() * stride), uint64(cfg.FieldByName("Frames").Int() * stride)}
 	receive = own(in("Receiver"))
 	if in("Receiver").FieldByName("first").Uint() != receive[0] {
 		receive[0] = ^uint64(0)
 	}
 	return own(in("Into")), receive, want
+}
+
+// SinglePages is singlePages.
+func SinglePages(devargs string) string { return singlePages(devargs) }
+
+// ShareStarts is the address at which the frames of each hardware queue begin.
+func ShareStarts(d *Device) []uint64 {
+	var at []uint64
+	for _, s := range d.shares {
+		at = append(at, d.region.VA+uint64(s.first*d.layout.Stride))
+	}
+	return at
+}
+
+// Apart is apart, for queues with these numbers of frames.
+func Apart(counts []int, base, stride, huge uint64) error {
+	var shares []share
+	first := 0
+	for _, n := range counts {
+		shares = append(shares, share{first: first, frames: n})
+		first += n
+	}
+	return apart(shares, &eal.Region{VA: base, PageSize: huge}, stride)
+}
+
+// RegistersQueues is registersQueues.
+func RegistersQueues(driver string) bool { return registersQueues(driver) }
+
+// SetRegistersQueues has every driver count as one that registers each queue's memory
+// separately, or as one that does not, until the test ends.
+func SetRegistersQueues(t *testing.T, does bool) {
+	was := registersQueues
+	registersQueues = func(string) bool { return does }
+	t.Cleanup(func() { registersQueues = was })
+}
+
+// WholeMemory has these arguments count as those of wholeMemory, until the test ends.
+func WholeMemory(t *testing.T, args ...string) {
+	was := wholeMemory
+	wholeMemory = args
+	t.Cleanup(func() { wholeMemory = was })
+}
+
+// Probe brings up a device without opening it, as WithEALArgs can.
+func Probe(devargs string) error {
+	_, err := eal.Probe(devargs)
+	return err
 }

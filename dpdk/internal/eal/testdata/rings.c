@@ -108,7 +108,8 @@ static void *returned_queue(void *arg)
 {
 	struct pio_tx t = { .f = { .stride = sizeof(*mbufs) }, .returned = (uintptr_t)p.returned.buf,
 			    .index = (uintptr_t)&p.returned.head,
-			    .own = nth(0), .own_len = MBUFS * sizeof(*mbufs), .mask = SIZE - 1 };
+			    .own = nth(0), .mask = SIZE - 1,
+			    .starts = pio_starts_of(sizeof(*mbufs), MBUFS * sizeof(*mbufs)) };
 	uint64_t some[SIZE];
 
 	for (uint32_t done = 0, turn = 0; done < COUNT; turn++) {
@@ -192,7 +193,7 @@ static void *copy_queue(void *arg)
 		       .buf_off = sizeof(struct rte_mbuf), .buf_len = STRIDE - sizeof(struct rte_mbuf) },
 		.pool = (uintptr_t)mp, .port = RTE_MAX_ETHPORTS - 1, .most = UINT16_MAX,
 		.returned = (uintptr_t)p.returned.buf, .index = (uintptr_t)&p.returned.head, .mask = SIZE - 1,
-		.own = (uintptr_t)region, .own_len = FRAMES * STRIDE,
+		.own = (uintptr_t)region, .starts = pio_starts_of(STRIDE, FRAMES * STRIDE),
 	};
 	struct pio_tx_count c = { 0 };
 	uint64_t free[FRAMES], mbufs[DEPTH];
