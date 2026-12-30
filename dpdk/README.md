@@ -155,7 +155,7 @@ Specific to this backend:
     WithRingsPerQueue(n)              hardware send queues behind each TxQueue
     WithPowerOfTwoFrames()            frames as far apart as before v0.2.0; slower
     WithoutHugePages(megabytes)       virtual devices only
-    WithDevArgs(s)                    driver arguments, e.g. "rx_vec_en=1"
+    WithDevArgs(s)                    driver arguments, e.g. "rx_vec_en=0"
     WithEALArgs(args...)              raw EAL arguments
     WithLogLevel(s)
 

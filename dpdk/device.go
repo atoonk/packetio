@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -156,26 +155,10 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 	if err != nil {
 		return nil, err
 	}
-	// mlx5's vectorised receive assumes a mempool laid out by
-	// rte_pktmbuf_pool_create. This backend's pool is custom ops over the frame
-	// region, which that path does not understand: it posts descriptors, then
-	// mishandles the replenish and stalls after the first ring while the NIC
-	// drops everything else. Measured on a ConnectX-6 Dx -- 256 of 3,000,000
-	// received with vector rx on, 3,000,000 of 3,000,000 with it off. The
-	// scalar path is a little slower per core and correct, so it is the default
-	// on a Mellanox card. A caller who has made the pool vector-compatible can
-	// override it through WithDevArgs.
-	extra := cfg.devargs
-	if isMellanox(devargs) && !strings.Contains(extra, "rx_vec_en") {
-		if extra == "" {
-			extra = "rx_vec_en=0"
-		} else {
-			extra = "rx_vec_en=0," + extra
-		}
+	if cfg.devargs != "" {
+		devargs += "," + cfg.devargs
 	}
-	if extra != "" {
-		devargs += "," + extra
-	}
+	devargs = withoutShortVector(devargs, kernelDriver(devargs), cfg.rxDepth)
 	if err := errors.Join(inOtherMemory(devargs), outOfOrder(devargs)); err != nil {
 		return nil, err
 	}
