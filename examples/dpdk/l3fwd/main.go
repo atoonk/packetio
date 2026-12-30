@@ -16,6 +16,9 @@
 // arrives is rewritten where it lies and handed to a transmit queue of the
 // same device, then returned to the receive queue it came from.
 //
+// With -arena each worker has its frames in an arena. The program then has no frames to
+// return. This one sends on the port it receives on, but with an arena it could be another: see arena.go.
+//
 // A ConnectX and other bifurcated cards need no setup at all -- no devbind, no
 // IOMMU, not even hugepages. Any other PCI card must be handed over first, and
 // wants an IOMMU and hugepages with it: see docs/dpdk.md. Run info to find out
@@ -58,6 +61,7 @@ type config struct {
 	devargs     string
 	frameSize   int
 	csum        bool
+	arena       bool
 	routes      []route
 }
 
@@ -127,6 +131,7 @@ func main() {
 		duration  = flag.Duration("duration", 0, "how long to run; 0 until interrupted")
 		report    = flag.Duration("report", time.Second, "how often to print a line")
 		csum      = flag.Bool("csum", false, "let the NIC check the IPv4 header checksum on receive")
+		arena     = flag.Bool("arena", false, "keep each worker's frames in an arena")
 		noHuge    = flag.Int("no-huge", 0, "run on ordinary memory with this many megabytes, for a vdev")
 		devargs   = flag.String("devargs", "", "extra driver arguments")
 		frameSize = flag.Int("frame-size", 0, "bytes per frame; 0 is the backend's default. Some drivers need more room for a packet than that leaves")
@@ -145,7 +150,7 @@ func main() {
 	c := config{
 		dev: *dev, iface: *iface, queues: *queues, txPerWorker: *txPer,
 		rxDepth: *rxDepth, txDepth: *txDepth, batch: *batch, noAff: *noAff,
-		dur: *duration, report: *report, devargs: *devargs, frameSize: *frameSize, csum: *csum,
+		dur: *duration, report: *report, devargs: *devargs, frameSize: *frameSize, csum: *csum, arena: *arena,
 		routes: routes,
 	}
 	if c.iface == "" && !strings.Contains(*dev, ":") && !strings.HasPrefix(*dev, "net_") {
@@ -241,7 +246,27 @@ func run(c config, vlan, dstPort int, promisc bool, noHuge int) error {
 	if noHuge > 0 {
 		opts = append(opts, dpdk.WithoutHugePages(noHuge))
 	}
-	if c.noAff {
+	var arenas []*dpdk.Arena
+	if c.arena {
+		var err error
+		if len(c.cpus) == 0 {
+			if c.cpus, err = allowedCPUs(); err != nil {
+				return err
+			}
+		}
+		arenas, opts, err = withArenas(c, noHuge, opts)
+		defer func() {
+			// After the device that uses them.
+			for _, a := range arenas {
+				if err := a.Close(); err != nil {
+					fmt.Fprintln(os.Stderr, err)
+				}
+			}
+		}()
+		if err != nil {
+			return err
+		}
+	} else if c.noAff {
 		opts = append(opts, dpdk.WithoutAffinity())
 	} else if len(c.cpus) > 0 {
 		opts = append(opts, dpdk.WithAffinity(c.cpus...))
@@ -251,7 +276,11 @@ func run(c config, vlan, dstPort int, promisc bool, noHuge int) error {
 	if err != nil {
 		return err
 	}
-	defer device.Close()
+	defer func() {
+		if err := device.Close(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+	}()
 
 	src, err := sourceMAC(c.iface, device)
 	if err != nil {
@@ -278,6 +307,8 @@ func run(c config, vlan, dstPort int, promisc bool, noHuge int) error {
 		defer cancel()
 	}
 
+	ctx, cancel := context.WithCancel(ctx) // when a worker or the report fails the others end, too
+	defer cancel()
 	cnts := make([]counters, c.queues)
 	var wg sync.WaitGroup
 	errs := make(chan error, c.queues)
@@ -285,15 +316,26 @@ func run(c config, vlan, dstPort int, promisc bool, noHuge int) error {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := worker(ctx, device, q, c, fw, &cnts[q]); err != nil {
+			work := worker
+			if c.arena {
+				work = func(ctx context.Context, d *dpdk.Device, q int, c config, fw *forwarder, cnt *counters) error {
+					return arenaWorker(ctx, arenas[q], d, q, c, fw, cnt)
+				}
+			}
+			if err := work(ctx, device, q, c, fw, &cnts[q]); err != nil {
 				errs <- err
+				cancel()
 			}
 		}()
 	}
 
 	repErr := reportLoop(ctx, device, c, cnts)
+	cancel()
 	wg.Wait()
 	close(errs)
+	if c.arena {
+		reportArenas(device)
+	}
 	if repErr != nil {
 		return repErr
 	}
