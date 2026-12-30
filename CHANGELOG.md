@@ -12,11 +12,14 @@ and the argument was left in. On a ConnectX-6 Lx one core forwarded 10% more sma
 A program that spends most of its time on other work may see no gain.
 
 - `WithDevArgs("rx_vec_en=0")` switches them off. `Open` does so by itself for a receive
-  depth below 32, which they are not made for. An argument in the name you pass to `Open`
+  depth below 32, which they are not made for, if the card is named by its interface or PCI
+  address and not as part of a bonding device. An argument in the name you pass to `Open`
   counts as well. Neither changes a device that DPDK has started already in this process,
   for an earlier `Open` or because it was named in `WithEALArgs`.
 - A program that keeps so many frames that a receive ring runs empty has to give back up to
   as many as the ring holds before packets come again. Until now one was enough.
+- `PortStats().NoBuffer` counts all the buffers of a refill that failed, not one. It can
+  also rise when no packet was lost: `Missed` says how many were.
 - Received packets can now have `OptL3ChecksumOK` and `OptChecksumOK` without checksum
   offload. The card has checked them all the same. `Capabilities().RxChecksumFlags` stays
   false then, so do not count on them.
