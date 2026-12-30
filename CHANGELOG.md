@@ -2,6 +2,26 @@
 
 ## v0.3.2
 
+**dpdk: Mellanox cards from the ConnectX-4 on have their frames 64 bytes further apart
+too.** Other cards have had this since v0.2.0; for these it had not been tried. The headers
+of the frames then share the processor's cache better. On a ConnectX-6 Lx one core forwarded
+20% more small packets.
+
+- **`Region().FrameSize()` is no longer a power of two on these cards**, but 4160 with
+  4096-byte frames. Code that finds a frame or its end with a shift or a mask has to change:
+  use `Region.Writable(d)` and `d.Addr / uint64(region.FrameSize())`, as v0.2.0 says below.
+  `WithPowerOfTwoFrames` keeps the old distance.
+- They need as much more memory as the others: 1.6% with 4096-byte frames, 3.1% with 2048.
+- ConnectX-3 cards and arm64 keep the old distance, because it has not been tried there. So
+  does a card with `mr_mempool_reg_en=0` or `mr_ext_memseg_en=0`.
+- So does a port whose queues are too close together in memory. That can happen with a
+  `WithFrames` that does not give every queue a multiple of 64 frames, or if the queues have
+  less than 2 MB of frames each. `Info().StrideReason` says so.
+
+**dpdk: without `WithFrames` a queue may get up to 63 frames more than before, on all
+cards.** They make every queue's frames begin on a page, which Mellanox cards need with the
+new distance.
+
 **dpdk: `ReceiveInto` and `TransmitFrom` check buffers and entries with less work.** What
 they accept and what they refuse has not changed.
 

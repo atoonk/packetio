@@ -45,8 +45,8 @@ func layoutReason(arch, driver string, iovaMode int) string {
 		return "DPDK does not say which I/O addresses the device uses, and with physical ones a frame cannot cross a page"
 	case driver == "net_af_xdp":
 		return "net_af_xdp makes the distance the kernel's chunk size, which is at most a page, and smaller ones are not yet tried"
-	case strings.HasPrefix(driver, "mlx5"), strings.HasPrefix(driver, "net_mlx"):
-		return "not yet tried on a Mellanox card"
+	case driver == "net_mlx4":
+		return "not yet tried on a ConnectX-3 or older"
 	case arch != "amd64":
 		return "not yet tried on " + arch
 	}

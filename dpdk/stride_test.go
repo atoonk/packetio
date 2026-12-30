@@ -444,7 +444,7 @@ func TestWhichDevicesKeepThePlainLayout(t *testing.T) {
 		{"amd64", "net_af_packet", va, true}, {"amd64", "net_null", va, true}, {"amd64", "net_never_heard_of", va, true},
 		{"amd64", "net_ixgbe", pa, false}, {"amd64", "net_ena", pa, false}, {"amd64", "net_ixgbe", 0, false},
 		{"amd64", "net_af_xdp", va, false},
-		{"amd64", "mlx5_pci", va, false}, {"amd64", "mlx5_auxiliary", va, false}, {"amd64", "mlx5_pci", pa, false},
+		{"amd64", "mlx5_pci", va, true}, {"amd64", "mlx5_auxiliary", va, true}, {"amd64", "mlx5_pci", pa, false},
 		{"amd64", "net_mlx4", va, false}, {"arm64", "mlx5_pci", va, false},
 		{"arm64", "net_ena", va, false}, {"arm64", "net_null", va, false},
 	} {
