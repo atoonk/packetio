@@ -14,7 +14,8 @@ import (
 // arrive is the card.
 //
 // The vector one has two habits that matter here. It rounds what it is asked for down to a
-// multiple of four, so it gives nothing to a caller who wants fewer. And it asks the supply
+// multiple of four, and the buffers it has with the card as well, so it gives nothing to a
+// caller who wants fewer, nor out of the last three buffers. And it asks the supply
 // for all the buffers that are missing but four, at once, and goes without if they are not
 // all there.
 type mlx5Rx struct {
@@ -95,7 +96,7 @@ func (p *mlx5Rx) RxBurst(out []uint64) int {
 	for !p.scalar && got < len(out) {
 		p.replenish()
 		n := min(len(out)-got, mlx5MaxBurst) / mlx5PerLoop * mlx5PerLoop
-		n = min(n, len(p.elts)-p.pi%len(p.elts), p.done)
+		n = min(n, len(p.elts)-p.pi%len(p.elts), p.done, (p.ci-p.pi)/mlx5PerLoop*mlx5PerLoop)
 		if n == 0 {
 			break
 		}
@@ -201,7 +202,7 @@ func TestMlx5AfterRunningDry(t *testing.T) {
 			}
 		}
 		t.Logf("scalar %v: goes on after %d of %d frames came back", scalar, back, frames)
-		if scalar && back != 1 || back > depth {
+		if scalar && back != 1 || !scalar && (back == 1 || back > depth) {
 			t.Errorf("scalar %v: goes on after %d of %d frames came back", scalar, back, frames)
 		}
 	}
@@ -210,7 +211,7 @@ func TestMlx5AfterRunningDry(t *testing.T) {
 // Below a depth of 16 the vector receive does not work as its authors meant: with 4 or fewer
 // it never asks for buffers. Open has the driver use the other one there.
 func TestMlx5NeedsARingOfSixteen(t *testing.T) {
-	for depth, goesOn := range map[int]bool{2: false, 4: false, 16: true} {
+	for depth, goesOn := range map[int]bool{2: false, 4: false, 16: true, 32: true} {
 		q, p := mlx5Queue(t, newRig, 2*depth, depth, false)
 		got := 0
 		for range 100 {
@@ -220,7 +221,7 @@ func TestMlx5NeedsARingOfSixteen(t *testing.T) {
 			q.Recycle(descs)
 			q.Fill(len(descs))
 		}
-		if (got == 100) != goesOn || !goesOn && got != depth {
+		if (got == 100) != goesOn || !goesOn && got > depth {
 			t.Errorf("depth %d: %d of 100 packets received", depth, got)
 		}
 	}

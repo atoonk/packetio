@@ -13,8 +13,8 @@ A program that spends most of its time on other work may see no gain.
 
 - `WithDevArgs("rx_vec_en=0")` switches them off. `Open` does so by itself for a receive
   depth below 32, which they are not made for. An argument in the name you pass to `Open`
-  counts as well. Neither changes a device that an earlier `Open` in the same process has
-  started already.
+  counts as well. Neither changes a device that DPDK has started already in this process,
+  for an earlier `Open` or because it was named in `WithEALArgs`.
 - A program that keeps so many frames that a receive ring runs empty has to give back up to
   as many as the ring holds before packets come again. Until now one was enough.
 - Received packets can now have `OptL3ChecksumOK` and `OptChecksumOK` without checksum
