@@ -8,6 +8,7 @@
 
 #include <rte_config.h>
 #include <rte_ethdev.h>
+#include <rte_mempool.h>
 
 #include <string.h>
 
@@ -106,4 +107,43 @@ uint64_t *pio_fake_took(uint32_t *n, uint32_t *taken)
 uint16_t pio_fake_burst(uint64_t *mbufs, uint16_t n)
 {
 	return rte_eth_tx_burst(FAKE_PORT, 0, (struct rte_mbuf **)mbufs, n);
+}
+
+/* ---- ports whose driver is in Go, for both directions and with any number of queues */
+
+extern uint16_t pioFakeReceive(uint16_t port, uint16_t q, uint64_t *mbufs, uint16_t n);
+extern uint16_t pioFakeSend(uint16_t port, uint16_t q, uint64_t *mbufs, uint16_t n);
+
+#define DRIVEN 4 /* ports, below FAKE_PORT */
+static void *driven[DRIVEN][RTE_MAX_QUEUES_PER_PORT];
+
+static uint16_t driven_rx(void *q, struct rte_mbuf **pkts, uint16_t n)
+{
+	return pioFakeReceive((uintptr_t)q >> 16, (uint16_t)(uintptr_t)q, (uint64_t *)pkts, n);
+}
+
+static uint16_t driven_tx(void *q, struct rte_mbuf **pkts, uint16_t n)
+{
+	return pioFakeSend((uintptr_t)q >> 16, (uint16_t)(uintptr_t)q, (uint64_t *)pkts, n);
+}
+
+int pio_fake_driven(uint32_t i)
+{
+	const uint16_t port = FAKE_PORT - 1 - i;
+	struct rte_eth_fp_ops *p = &rte_eth_fp_ops[port];
+
+	if (i >= DRIVEN)
+		return -1;
+	for (uint32_t q = 0; q < RTE_MAX_QUEUES_PER_PORT; q++)
+		driven[i][q] = (void *)((uintptr_t)port << 16 | q);
+	p->txq.data = p->rxq.data = driven[i];
+	p->txq.clbk = p->rxq.clbk = clbk;
+	p->tx_pkt_burst = driven_tx;
+	p->rx_pkt_burst = driven_rx;
+	return port;
+}
+
+const char *pio_fake_mempool_ops(uint32_t i)
+{
+	return i < rte_mempool_ops_table.num_ops ? rte_mempool_ops_table.ops[i].name : NULL;
 }

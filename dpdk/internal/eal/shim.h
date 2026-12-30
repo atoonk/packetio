@@ -60,8 +60,8 @@ struct pio_dev_info {
 	uint32_t max_rx_pktlen;
 	uint64_t rx_offload_capa;
 	uint64_t tx_offload_capa;
-	uint16_t rx_desc_max;
-	uint16_t tx_desc_max;
+	uint16_t rx_desc_min, rx_desc_max, rx_desc_align;
+	uint16_t tx_desc_min, tx_desc_max, tx_desc_align;
 	uint8_t  mac[6];
 	int      is_bifurcated;  /* the kernel keeps a netdev for this device */
 	uint32_t if_index;       /* that netdev's ifindex, 0 if there is none */
@@ -108,6 +108,8 @@ int  pio_log_open(char *err, size_t errlen);
  * PCI address or a vdev specification. */
 int  pio_probe(const char *devargs, uint16_t *port, char *err, size_t errlen);
 
+/* The port of a device that is made of others, with its name, or -1. */
+int  pio_made_of_others(char *name, size_t len);
 /* pio_find_port reports which port a device already brought up became. The
  * environment probes the first device itself, from its own arguments, and does
  * not say what port it made, so it has to be looked for. Returns 0 when found. */
@@ -134,13 +136,22 @@ int  pio_rx_queue_setup(uint16_t port, uint16_t q, uint16_t desc, int socket,
 int  pio_tx_queue_setup(uint16_t port, uint16_t q, uint16_t desc, int socket,
 			char *err, size_t errlen);
 int  pio_start(uint16_t port, char *err, size_t errlen);
-int  pio_stop(uint16_t port, char *err, size_t errlen);
-int  pio_eal_close(uint16_t port, char *err, size_t errlen);
+/* The number of a port is given to another device when its own is gone. This is which one has it now, or 0
+ * if that cannot be told. */
+uint64_t pio_port_life(uint16_t port);
+/* What pio_port_life counts, less one. It changes when the port is given up. */
+const uint64_t *pio_port_lives(uint16_t port);
+/* With a life, it is an error if the port is gone or has another device, and if a queue did not stop. 0 is
+ * without. */
+int  pio_stop(uint16_t port, uint64_t life, char *err, size_t errlen);
+int  pio_eal_close(uint16_t port, uint64_t life, char *err, size_t errlen);
 /* pio_promiscuous returns PIO_ENOTSUP -- positive, so it cannot be mistaken
  * for failf's -1 -- when the driver simply has no promiscuous mode, as the ENA
  * on EC2 does not. (The null vdev has one: it is born promiscuous.) */
 #define PIO_ENOTSUP 1
 int  pio_promiscuous(uint16_t port, int on, char *err, size_t errlen);
+/* What DPDK has the port in: 1, 0, or negative if there is none. For tests. */
+int  pio_promiscuous_now(uint16_t port);
 
 /* pio_link_status reports whether the port has carrier and at what speed.
  * A copper port negotiates for seconds after it is started, and anything

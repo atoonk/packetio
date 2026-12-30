@@ -137,6 +137,117 @@ for {
 Fewer packets than entries does not mean that the queue is empty. There is no `Fill`,
 `Recycle` or `Complete` to call.
 
+## Send on another device without a copy
+
+A packet normally stays in the memory of the device that received it, so sending it on another
+device takes a copy. With an arena, several devices share their frame memory. That is for
+a worker that receives on some devices and sends on others, such as a router or a bridge. A program that only receives,
+or only sends, gains nothing:
+
+```go
+func forward(ctx context.Context) error {
+	arena, err := dpdk.NewArena(8192, -1) // frames, and the memory node or -1
+	if err != nil {
+		return err
+	}
+	defer func() {
+		arena.Recover(nil) // what is still held after an error
+		if err := arena.Close(); err != nil {
+			log.Print(err)
+		}
+	}()
+	use := dpdk.WithArenas(dpdk.ArenaQueues{Arena: arena, Rx: 1, Tx: 1})
+	lan, err := dpdk.Open("0000:01:00.0", use)
+	if err != nil {
+		return err
+	}
+	defer lan.Close()
+	wan, err := dpdk.Open("0000:01:00.1", use)
+	if err != nil {
+		return err
+	}
+	defer wan.Close()
+
+	// Open may return before the link is there: wan.Link() says when it is.
+	in, out := lan.ArenaRx(0), wan.ArenaTx(0)
+	packets, frames := arena.Packets(), make([]uint32, 64) // Receive needs room for 32
+	for ctx.Err() == nil {
+		n, _, err := in.Receive(frames)
+		if err != nil {
+			return err
+		}
+		for _, f := range frames[:n] {
+			p := &packets[f]
+			rewrite(arena.Frame(f)[p.Offset:][:p.Length])
+		}
+		rest := frames[:n]
+		for len(rest) > 0 {
+			sent, _, err := out.Send(rest) // 256 at most
+			if err != nil {
+				return err
+			}
+			if sent == 0 {
+				break // the card has no room
+			}
+			rest = rest[sent:]
+		}
+		if err := arena.Release(rest); err != nil { // dropped
+			return err
+		}
+	}
+	return nil
+}
+```
+
+Packets are numbers of frames. There is nothing to fill, recycle or reclaim: the frames of sent packets
+come back when the queue is given more to send. A queue that sends nothing keeps the last ones, up to its depth.
+
+- **How many frames?** Every queue needs as many as its depth and 64 more. Two devices with a receive and a send
+  queue each, of the default depth, need 4352. What your program holds comes on top, and if it holds more, the
+  queues have nothing to receive into.
+- **One goroutine for each arena.** With two workers you make two arenas and open each device with both:
+  `WithArenas(ArenaQueues{Arena: a, Rx: 1, Tx: 1}, ArenaQueues{Arena: b, Rx: 1, Tx: 1})`. The first worker then has
+  `ArenaRx(0)` and `ArenaTx(0)` of each device, the second one `ArenaRx(1)` and `ArenaTx(1)`.
+- **A number is a frame of its own arena only.** Every arena has the same numbers, and a number that is used with a
+  queue of another one is not always noticed. `Arena()` of a queue says whose it is.
+- **Stop the workers of its arenas** before you open or close a device, and open the devices of an arena one after
+  another. Two calls at the same time end the arena. Some cards take a second or more for
+  that, and the other devices of these arenas stand still meanwhile. Close the devices first, and then the
+  arenas. If a card does not start or stop as it should, its arenas can end, also for the other devices that
+  use them. After you have opened a device again, get its queues again, too.
+- **A frame has one owner.** Forget its number once it is sent or released. An arena that notices a mistake stops
+  working and says why, because a card might otherwise write into a packet that is in use. It cannot notice
+  every one.
+- **It does not work everywhere.** `NewArena` returns `ErrUnsupported` on arm64 and where DPDK works with
+  physical addresses, as it does without an IOMMU, for example on most cloud instances, and `Open` returns
+  it for drivers that cannot do it. Print the error, since it also says when only an option is wrong. To
+  copy instead, close what is open and open all the devices with `WithQueues(1)` in place of `WithArenas`,
+  and see "Copy packets in and out". Intel cards with the igb and ixgbe drivers can. Those with i40e and ice
+  (X710, E810) can if you give `NewArena` the option `WithEALArgs("--force-max-simd-bitwidth=128")`. That
+  holds for all devices of the process. Intel's igc and iavf, Mellanox, Broadcom and virtio cannot. Only the
+  X550 was tried with real traffic; the others are allowed because their source was read, in DPDK 23.11.
+
+What the example does not show:
+
+- `Arena.Alloc` gives frames for packets of the program's own. Fill in `Offset` and `Length` of their `Packet`. The
+  `Tag`, `Options` and `User` fields say where a packet came from, what the card found out about it, and what the
+  program likes to note. `ArenaRx.SetTag` sets the first of them.
+- `Send` returns a `*BadPacket` if a packet has fewer than 17 bytes, is longer than the MTU of the device allows, or is
+  not inside its frame, and then sends none of the 256 at most that it looked at.
+  If the devices have different MTUs, look at the length first.
+- `ArenaRx.Dropped` counts packets that the driver returned and `Receive` did not, and `ArenaTx.NumInFlight` the frames
+  that a send queue still has.
+- `WithArenas` does not go together with `WithSteering` (but for `Promiscuous`), `WithTSO`, `WithFrames`,
+  `WithPowerOfTwoFrames`, `WithAffinity`, or `WithRingsPerQueue` of more than 1.
+- A device that is made of others (`net_bonding`, `net_failsafe`) cannot be open together with one that has an arena.
+- To try it without a card, open `net_null0` and `net_null1`, and give `NewArena` and `Open` the option
+  `WithoutHugePages(256)`.
+
+A program that wants its worker on one processor pins it itself. All functions are described in
+[inplace.go](inplace.go); `go doc` does not show them, because they need the `dpdk` build tag.
+
+`examples/dpdk/l3fwd -arena` is a complete program, for one device.
+
 ## Options
 
 The ones every backend spells the same way:

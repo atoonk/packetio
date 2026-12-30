@@ -44,6 +44,9 @@ type Device struct {
 	plainReason string
 	spread      bool // counted in spreadDevices
 
+	arenas  *attachment // what it has instead of region and shares, or nil
+	devargs string
+
 	closeMu sync.Mutex
 	closed  bool
 	// How far Open got, which is how far Close has to go back. A port whose
@@ -96,7 +99,7 @@ type Info struct {
 	FrameSize    int
 	Stride       int
 	StrideReason string
-	Frames       int
+	Frames       int // with arenas all of theirs, those of other devices included
 	MaxPacket    int
 	TxQueues     int
 	TxDepth      int
@@ -142,6 +145,9 @@ type Info struct {
 // The name is a network interface (eth0), a PCI address (0000:c1:00.1), or a
 // virtual device (net_null0, or net_af_packet0,iface=veth1). An interface name
 // is resolved to the PCI address behind it.
+//
+// The device's port belongs to the Device until its Close. A program that also calls DPDK itself must not close or
+// remove the port before: DPDK gives its number to the next device, and Close would then close that one.
 func Open(name string, opts ...Option) (d *Device, err error) {
 	cfg := defaults()
 	for _, o := range opts {
@@ -177,7 +183,7 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 	rings := cfg.ringsPerQueue
 	if rings == 0 {
 		rings = 1
-		if cfg.rxQueues == 0 && cfg.txQueues >= 2 && isMellanox(devargs) {
+		if len(cfg.arenas) == 0 && cfg.rxQueues == 0 && cfg.txQueues >= 2 && isMellanox(devargs) {
 			rings = ringsPerCopiedQueue
 		}
 	}
@@ -186,11 +192,13 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 			"and %d is the most this backend opens", cfg.txQueues, rings, cfg.txQueues*rings, maxQueues)
 	}
 
-	frames, counts, err := shareFrames(cfg, rings)
-	if err != nil {
-		return nil, err
+	var counts []int
+	if len(cfg.arenas) == 0 { // which have the frames, and as many as they have
+		var err error
+		if cfg.frames, counts, err = shareFrames(cfg, rings); err != nil {
+			return nil, err
+		}
 	}
-	cfg.frames = frames
 
 	if err := eal.Init(eal.Args{
 		Devices:  []string{devargs},
@@ -219,23 +227,27 @@ func Open(name string, opts ...Option) (d *Device, err error) {
 // openPort is Open from the point where the environment is up. plainReason, if
 // there is one, is why the frames may not be spread; see layout.go.
 func openPort(name, devargs string, cfg config, counts []int, rings int, plainReason string) (d *Device, err error) {
-	port, err := open(devargs)
+	d, err = find(devargs, cfg)
 	if err != nil {
 		return nil, err
 	}
-
-	// The device handle is taken now, while the port still exists: closing the
-	// port releases its id and with it the only route back to the device.
-	d = &Device{port: port, handle: eal.Handle(port), cfg: cfg, plainReason: plainReason}
+	port := d.port
+	d.plainReason = plainReason
 	// Anything that fails from here leaves nothing behind that the next Open
-	// cannot take over: the memzone and mempools are freed, and the port is
-	// left as Close describes. The cleanup holds its own reference, because
+	// cannot take over: the memzone and mempools are freed, but not an arena
+	// that the driver may remember, and the port is left as Close describes. The cleanup holds its own reference, because
 	// returning "nil, err" clears the named result before the deferred
 	// function runs.
 	half := d
 	defer func() {
 		if err != nil {
-			half.Close()
+			// With an arena it matters what went wrong here, too: the memory stays then.
+			if half.arenas != nil {
+				half.arenas.openErr = err
+			}
+			if undo := half.Close(); undo != nil && half.arenas != nil {
+				err = errors.Join(err, undo)
+			}
 			d = nil
 		}
 	}()
@@ -280,6 +292,9 @@ func openPort(name, devargs string, cfg config, counts []int, rings int, plainRe
 	// port but its memory node, and everything that can go wrong with it --
 	// too few hugepages, above all -- then goes wrong while the port is still
 	// only probed and there is nothing to undo.
+	if len(cfg.arenas) > 0 {
+		return d, d.openOnArenas(di)
+	}
 	d.shares = divide(port, counts, cfg.txQueues*rings, rings, cfg.txDepth)
 	if d.plainReason == "" {
 		d.plainReason = layoutReason(runtime.GOARCH, di.Driver, eal.IOVAMode())
@@ -524,7 +539,7 @@ func (d *Device) Capabilities() packetio.Capabilities {
 		// the af_packet vdev, false on anything bound to vfio-pci.
 		KernelCoexistence: d.info.Coexists,
 		MultiBuffer:       false, // one frame per packet; the MTU is kept inside one
-		RSS:               len(d.rx) > 1,
+		RSS:               d.cfg.rxQueues > 1,
 		BlockingPoll:      false, // polling only: no interrupt is armed
 		SharedRegion:      true,
 		// The driver frees each mbuf into the pool the mbuf names, and this
@@ -538,12 +553,18 @@ func (d *Device) Capabilities() packetio.Capabilities {
 	// false: it means per-frame metadata in both directions, and this backend
 	// carries it only outbound -- a receive queue has no LRO to report, so
 	// there is no OffloadReceiver to assert.
+	if d.arenas != nil { // each arena is on its own, and has no Region and no Reclaim
+		c.SharedRegion, c.HandsBackFrames = false, false
+	}
 	c.TxChecksumOffload = d.txChecksums
 	c.RxChecksumFlags = d.rxChecksums
 	return c
 }
 
 // NumTxQueues and NumRxQueues are how many queues were opened.
+//
+// They are 0 for a device that was opened with WithArenas: its queues are not those of packetio.Device. Info has
+// their number.
 func (d *Device) NumTxQueues() int { return len(d.tx) }
 
 // NumRxQueues is how many receive queues were opened.
@@ -581,7 +602,7 @@ func (d *Device) Rx(i int) *RxQueue {
 	return d.rx[i]
 }
 
-// Region is the frame memory every queue of this device draws on.
+// Region is the frame memory every queue of this device draws on. It is empty with WithArenas: see Arena.
 func (d *Device) Region() packetio.Region { return &d.view }
 
 // ErrLinkUnknown is Link's answer when the ethdev layer reports that the
@@ -651,7 +672,9 @@ func (d *Device) PortXStatsMap() (map[string]uint64, error) {
 // The order is not negotiable: the queues are told first so that a goroutine in
 // Poll stops touching the driver, then the port is stopped and closed, then the
 // mempools and the region go, and finally the device is removed from the
-// environment so the same one can be opened again.
+// environment so the same one can be opened again. With arenas the queues are told
+// last, and the memory stays unless the driver has certainly forgotten it. The error may
+// then be why an arena has ended, though the device did close.
 //
 // A device that Open gave up on part-way is treated differently: the port is
 // left probed, and configured if it got that far, with its isolation and
@@ -676,6 +699,13 @@ func (d *Device) Close() error {
 		return nil
 	}
 	d.closed = true
+	defer d.unclaim()
+
+	if d.arenas != nil {
+		comeAndGo.Lock()
+		defer comeAndGo.Unlock()
+		return d.closeOnArenas()
+	}
 
 	var errs []error
 	// Tell the queues before anything is taken away. Each receive queue's
@@ -689,6 +719,8 @@ func (d *Device) Close() error {
 	for _, q := range d.rx {
 		q.shut()
 	}
+	comeAndGo.Lock()
+	defer comeAndGo.Unlock()
 	if d.started {
 		if err := eal.Stop(d.port); err != nil {
 			errs = append(errs, err)
@@ -700,27 +732,7 @@ func (d *Device) Close() error {
 			errs = append(errs, err)
 		}
 	} else {
-		// Isolation and promiscuous mode are both asked for before the port
-		// is configured and neither is reset by anything short of closing
-		// it, so a half-open Close takes them back by hand. A bifurcated
-		// port left isolated receives nothing for the kernel; a port left
-		// promiscuous is replayed as promiscuous by every start after it,
-		// and would take everything while reporting that it takes nothing.
-		if d.isolated {
-			if err := eal.Isolate(d.port, false); err != nil {
-				errs = append(errs, err)
-			}
-			d.isolated = false
-		}
-		if d.info.Promiscuous {
-			// A driver can grant the mode without having it -- the null
-			// vdev is born promiscuous, so enabling returns early and
-			// disabling reaches a missing op -- which is not a failure.
-			if err := eal.Promiscuous(d.port, false); err != nil && !errors.Is(err, eal.ErrNoPromiscuous) {
-				errs = append(errs, err)
-			}
-			d.info.Promiscuous = false
-		}
+		errs = append(errs, d.undoModes())
 	}
 	if err := d.freeMemory(); err != nil {
 		errs = append(errs, err)
@@ -733,8 +745,36 @@ func (d *Device) Close() error {
 		if err := eal.Remove(d.handle); err != nil {
 			errs = append(errs, err)
 		}
+		forget(d.devargs)
 	}
 	d.handle = nil
+	return errors.Join(errs...)
+}
+
+// undoModes takes back the modes of a port that is not closed.
+func (d *Device) undoModes() error {
+	var errs []error
+	// Isolation and promiscuous mode are both asked for before the port
+	// is configured and neither is reset by anything short of closing
+	// it, so a half-open Close takes them back by hand. A bifurcated
+	// port left isolated receives nothing for the kernel; a port left
+	// promiscuous is replayed as promiscuous by every start after it,
+	// and would take everything while reporting that it takes nothing.
+	if d.isolated {
+		if err := eal.Isolate(d.port, false); err != nil {
+			errs = append(errs, err)
+		}
+		d.isolated = false
+	}
+	if d.info.Promiscuous {
+		// A driver can grant the mode without having it -- the null
+		// vdev is born promiscuous, so enabling returns early and
+		// disabling reaches a missing op -- which is not a failure.
+		if err := eal.Promiscuous(d.port, false); err != nil && !errors.Is(err, eal.ErrNoPromiscuous) {
+			errs = append(errs, err)
+		}
+		d.info.Promiscuous = false
+	}
 	return errors.Join(errs...)
 }
 

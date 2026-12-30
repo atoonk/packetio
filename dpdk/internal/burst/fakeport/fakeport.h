@@ -18,4 +18,8 @@ void      pio_fake_group(uint32_t n);
 void      pio_fake_burst_max(uint32_t n);
 uint16_t  pio_fake_rx_burst(uint64_t *mbufs, uint16_t n);
 
+int       pio_fake_driven(uint32_t i);
+
+const char *pio_fake_mempool_ops(uint32_t i);
+
 #endif

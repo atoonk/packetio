@@ -68,6 +68,9 @@ type Args struct {
 	// allow-list entry and anything else a virtual device.
 	Devices []string
 
+	// Later says that devices come later, and that they may be PCI devices.
+	Later bool
+
 	// NoHuge runs without hugepages, for a virtual device on a machine that
 	// has none reserved. It cannot be combined with the in-memory mode: DPDK
 	// refuses the pair with nothing but "Invalid 'command line' arguments"
@@ -85,6 +88,14 @@ type Args struct {
 	// not name. Each element becomes one argv entry, so nothing here can add
 	// an option the caller did not write.
 	Extra []string
+}
+
+// noIOMMU is where vfio says whether it lets cards work without an IOMMU. DPDK then gives them physical addresses.
+var noIOMMU = "/sys/module/vfio/parameters/enable_unsafe_noiommu_mode"
+
+func withoutIOMMU() bool {
+	on, _ := os.ReadFile(noIOMMU)
+	return len(on) > 0 && (on[0] == 'Y' || on[0] == '1')
 }
 
 func (a Args) argv() []string {
@@ -111,7 +122,16 @@ func (a Args) argv() []string {
 			out = append(out, "--vdev", d)
 		}
 	}
-	if !pci {
+	if a.Later && len(a.Devices) == 0 {
+		// With --no-pci no card could be opened later either. With a list of devices it leaves alone those that
+		// are not on it, until they are opened. There is no such device.
+		out = append(out, "-a", "ffff:ff:1f.7")
+		// DPDK chooses the kind of addresses now, from the devices that it sees, and sees none. Without an IOMMU it
+		// may choose virtual ones, and then no card could be opened until the process ends, not even to copy.
+		if !a.NoHuge && withoutIOMMU() {
+			out = append(out, "--iova-mode=pa")
+		}
+	} else if !pci {
 		// Without this the EAL scans and binds every PCI device it can, which
 		// on a machine whose other NICs are in use is not ours to do.
 		out = append(out, "--no-pci")
@@ -147,6 +167,7 @@ func Init(a Args) error {
 		return initErr
 	}
 	started = true
+	devices = a.Devices
 
 	ready := make(chan error, 1)
 	work = make(chan call)
@@ -188,6 +209,15 @@ func Init(a Args) error {
 
 	initErr = <-ready
 	return initErr
+}
+
+var devices []string
+
+// Devices are the ones that the environment was started with, with their arguments.
+func Devices() []string {
+	mu.Lock()
+	defer mu.Unlock()
+	return devices
 }
 
 // Started reports whether the environment is up.
