@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.3.1
+
+**dpdk: Mellanox cards may receive with the vector functions of their driver.** The driver
+uses them where they fit, for example not with packets in several frames. Until now `Open`
+switched them off with `rx_vec_en=0`, because receiving once stopped after a few hundred
+packets with them. That was a fault of this package before its first release, not of the
+driver: `Receive` asked for no more packets than the last `Fill` had posted, and the vector
+functions return nothing to a program that asks for fewer than four. It was fixed at the time
+and the argument was left in. On a ConnectX-6 Lx one core forwarded 10% more small packets.
+A program that spends most of its time on other work may see no gain.
+
+- `WithDevArgs("rx_vec_en=0")` switches them off. `Open` does so by itself for a receive
+  depth below 32, which they are not made for, if the card is named by its interface or PCI
+  address and not as part of a bonding device. An argument in the name you pass to `Open`
+  counts as well. Neither changes a device that DPDK has started already in this process,
+  for an earlier `Open` or because it was named in `WithEALArgs`.
+- A program that keeps so many frames that a receive ring runs empty has to give back up to
+  as many as the ring holds before packets come again. Until now one was enough.
+- `PortStats().NoBuffer` counts all the buffers of a refill that failed, not one. It can
+  also rise when no packet was lost: `Missed` says how many were.
+- Received packets can now have `OptL3ChecksumOK` and `OptChecksumOK` without checksum
+  offload. The card has checked them all the same. `Capabilities().RxChecksumFlags` stays
+  false then, so do not count on them.
+- ConnectX-3 cards have another driver, mlx4, which refuses arguments it does not know. It
+  got this one too, and by its source `Open` failed for that. It no longer gets it. This was
+  not tested on such a card.
+
 ## v0.3.0
 
 **Two optional calls for programs that copy packets anyway.** `ReceiveInto` of

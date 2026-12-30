@@ -207,6 +207,49 @@ var netRing = regexp.MustCompile(`(^|(^|,)(slave=|member=|dev\())(vdev:)?(net|et
 
 var pciAddr = regexp.MustCompile(`^([0-9a-fA-F]{4}:)?[0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7]$`)
 
+// smallestVectorRing is the shortest receive ring that mlx5's vector receive is made for.
+// It asks for new buffers when a part of the ring is missing, for four fewer than are. In a
+// ring of four or fewer that is none, and it stops; in one of eight it can ask for less than
+// none. One of 16 works, but not in a driver built with its assertions, which want more.
+const smallestVectorRing = 32
+
+// withoutShortVector tells mlx5 not to use its vector receive for a ring too short for it,
+// unless the caller has said which one to use. driver is the kernel's for the device, which
+// mlx5 shares it with.
+func withoutShortVector(devargs, driver string, rxDepth int) string {
+	if driver != "mlx5_core" || rxDepth >= smallestVectorRing {
+		return devargs
+	}
+	for _, arg := range driverArgs(devargs) {
+		if arg.key == "rx_vec_en" {
+			return devargs
+		}
+	}
+	return devargs + ",rx_vec_en=0"
+}
+
+// sysfsAddr is a PCI address as sysfs spells it: with its domain, in lower case.
+func sysfsAddr(addr string) string {
+	if strings.Count(addr, ":") == 1 {
+		addr = "0000:" + addr
+	}
+	return strings.ToLower(addr)
+}
+
+// kernelDriver is the kernel driver that holds a PCI device, or "".
+func kernelDriver(devargs string) string {
+	addr, _, _ := strings.Cut(devargs, ",")
+	if !safePCIAddr(addr) {
+		return ""
+	}
+	addr = sysfsAddr(addr)
+	link, err := os.Readlink(filepath.Join("/sys/bus/pci/devices", addr, "driver"))
+	if err != nil {
+		return ""
+	}
+	return filepath.Base(link)
+}
+
 // isMellanox reports whether a PCI address names a Mellanox/NVIDIA card, read
 // from sysfs before DPDK is asked about it. The vendor id 0x15b3 is theirs.
 func isMellanox(devargs string) bool {
