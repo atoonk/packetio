@@ -5,6 +5,7 @@ package dpdk_test
 import (
 	"errors"
 	"fmt"
+	"math/rand"
 	"os/exec"
 	"strings"
 	"testing"
@@ -29,8 +30,23 @@ func maySpread(t *testing.T) (bool, string) {
 	return reason == "", reason
 }
 
+// spreadsAnyCount skips a test of frame counts with which a driver that registers each
+// queue's memory rightly keeps the plain layout.
+func spreadsAnyCount(t *testing.T) {
+	t.Helper()
+	d, err := open(t)
+	if err != nil {
+		t.Skipf("cannot open a device: %v", err)
+	}
+	defer d.Close()
+	if driver := d.Info().Driver; dpdk.RegistersQueues(driver) {
+		t.Skipf("%s does not spread every number of frames", driver)
+	}
+}
+
 // What a user sees of the stride: the distance between frames, and nothing else.
 func TestStrideIsOnlyADistance(t *testing.T) {
+	spreadsAnyCount(t)
 	spread, reason := maySpread(t)
 	gap := 0
 	if spread {
@@ -68,6 +84,165 @@ func TestStrideIsOnlyADistance(t *testing.T) {
 		}
 		if err := d.Close(); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+// Where the driver registers each queue's memory, the frames of every queue begin on a page
+// or are not spread. Elsewhere they are spread either way.
+func TestEveryQueueBeginsOnAPage(t *testing.T) {
+	if name, _ := device(); name != "net_null0" {
+		t.Skipf("only on net_null, not %s, which may need what this switches off", name)
+	}
+	if spread, reason := maySpread(t); !spread {
+		t.Skipf("this device keeps the plain layout: %s", reason)
+	}
+	for _, registers := range []bool{false, true} {
+		for _, c := range []struct {
+			size, frames, depth int
+			fits                bool
+		}{
+			{512, 0, 256, true}, {512, 0, 128, true}, {2048, 0, 256, true}, {4096, 4672, 256, true},
+			{4096, 4099, 256, false}, {2048, 1027, 32, false}, {2048, 300, 16, false},
+		} {
+			t.Run(fmt.Sprintf("%v/%+v", registers, c), func(t *testing.T) {
+				dpdk.SetRegistersQueues(t, registers)
+				name, opts := device()
+				opts = append(opts, dpdk.WithFrameSize(c.size), dpdk.WithTxQueues(2), dpdk.WithRxQueues(3),
+					dpdk.WithTxDepth(c.depth), dpdk.WithRxDepth(c.depth), dpdk.WithMTU(128))
+				if c.frames != 0 {
+					opts = append(opts, dpdk.WithFrames(c.frames))
+				}
+				d, err := dpdk.Open(name, opts...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.Close()
+				i, starts := d.Info(), dpdk.ShareStarts(d)
+				if len(starts) != 5 || i.Frames != d.Region().NumFrames() || c.frames != 0 && i.Frames != c.frames {
+					t.Errorf("%d frames, the region has %d, for %d queues", i.Frames, d.Region().NumFrames(), len(starts))
+				}
+				if want := c.fits || !registers; (i.Stride == c.size+64) != want || !want && !strings.Contains(i.StrideReason, "registers for both") {
+					t.Errorf("stride %d, %q", i.Stride, i.StrideReason)
+				}
+				for q, at := range starts {
+					if c.fits && at%4096 != 0 {
+						t.Errorf("queue %d begins %d into a page", q, at%4096)
+					}
+				}
+				exercise(t, d)
+			})
+		}
+	}
+}
+
+// A card may be told of each queue's memory by itself: in whole pages, or as the hugepage
+// that all of it is in. No frame that begins in such a piece may end behind it.
+func TestFramesOfTwoQueuesAreApart(t *testing.T) {
+	const page, huge = 4096, 2 << 20
+	rnd := rand.New(rand.NewSource(1))
+	good, bad := 0, 0
+	for range 30000 {
+		stride := uint64(512)<<rnd.Intn(5) + 64
+		hugepage := []uint64{page, huge, huge, 1 << 30}[rnd.Intn(4)]
+		base := uint64(1<<31) - uint64(rnd.Intn(3*huge/page))*page
+		var counts []int
+		for range 1 + rnd.Intn(4) {
+			n := 1 + rnd.Intn(3000)
+			if rnd.Intn(4) > 0 {
+				n = (n + 63) / 64 * 64
+			}
+			counts = append(counts, n)
+		}
+		want, at := true, base // by going over all the frames
+		for _, n := range counts {
+			from, to := at, at+uint64(n)*stride
+			at = to
+			lo, hi := from/page*page, (to+page-1)/page*page
+			if hi < from/hugepage*hugepage+hugepage {
+				lo = from / hugepage * hugepage
+				hi = lo + hugepage
+			}
+			frame := base
+			for _, m := range counts {
+				for range m {
+					if b := frame + uint64(dpdk.BufferStart); lo <= b && b < hi && frame+stride > hi {
+						want = false
+					}
+					frame += stride
+				}
+			}
+		}
+		if err := dpdk.Apart(counts, base, stride, hugepage); (err == nil) != want {
+			t.Fatalf("%v frames %d apart from %#x in pages of %#x: %v, want %v", counts, stride, base, hugepage, err, want)
+		}
+		if want {
+			good++
+		} else {
+			bad++
+		}
+	}
+	if good < 1000 || bad < 1000 {
+		t.Errorf("%d were apart and %d were not: both have to be tried", good, bad)
+	}
+}
+
+func TestSinglePagesKeepThePlainLayout(t *testing.T) {
+	const card = "0000:01:00.0,"
+	for args, plain := range map[string]bool{
+		card: false, card + "mr_mempool_reg_en=1": false, card + "rx_vec_en=0": false, card + "mr_mempool_reg_en=0x1": false,
+		card + "mr_ext_memseg_en=1": false, card + "mr_ext_memseg_en=0": true, card + "mr_mempool_reg_en=0": true,
+		card + "rx_vec_en=1,mr_mempool_reg_en=0x0": true,
+	} {
+		if r := dpdk.SinglePages(args); (r != "") != plain {
+			t.Errorf("%s: %q", args, r)
+		}
+	}
+}
+
+// What counts is what the port was probed with, whoever asked for that, and only where the
+// driver registers each queue's memory.
+func TestThePortsOwnArgumentsCount(t *testing.T) {
+	if name, _ := device(); name != "net_null0" {
+		t.Skipf("only on net_null, not %s", name)
+	}
+	if spread, reason := maySpread(t); !spread {
+		t.Skipf("this device keeps the plain layout: %s", reason)
+	}
+	dpdk.WholeMemory(t, "copy") // an argument that net_null has
+	for _, c := range []struct {
+		name, args       string
+		registers, plain bool
+	}{
+		{"net_null70", "copy=0", true, true}, {"net_null71", "copy=1", true, false},
+		{"net_null72", "size=128", true, false}, {"net_null73", "copy=0", false, false},
+		{"net_null74", "", true, true}, // probed below
+	} {
+		if c.args == "" {
+			if err := dpdk.Probe(c.name + ",copy=0"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		dpdk.SetRegistersQueues(t, c.registers)
+		d, err := dpdk.Open(c.name, dpdk.WithDevArgs(c.args), dpdk.WithoutHugePages(256),
+			dpdk.WithEALArgs("-a", "0000:01:00.0,copy=0")) // of another device
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i := d.Info(); (i.Stride == i.FrameSize) != c.plain || c.plain && !strings.Contains(i.StrideReason, "copy=0") {
+			t.Errorf("%+v: Stride %d, StrideReason %q", c, i.Stride, i.StrideReason)
+		}
+		d.Close()
+	}
+}
+
+func TestWhichDriversRegisterQueues(t *testing.T) {
+	for driver, does := range map[string]bool{
+		"mlx5_pci": true, "mlx5_auxiliary": true, "net_bonding": true, "net_failsafe": true, "net_netvsc": true,
+		"net_ixgbe": false, "net_i40e": false, "net_ice": false, "net_ena": false, "net_null": false, "net_mlx4": false,
+	} {
+		if dpdk.RegistersQueues(driver) != does {
+			t.Errorf("%s: %v", driver, !does)
 		}
 	}
 }
@@ -128,6 +303,7 @@ func TestStrideReasonHasNoLogLine(t *testing.T) {
 // the plain one, says why, carries packets, and has left nothing behind that
 // stops the next Open from having the spread one.
 func TestOpenFallsBackToThePlainLayout(t *testing.T) {
+	spreadsAnyCount(t)
 	if spread, reason := maySpread(t); !spread {
 		t.Skipf("this device keeps the plain layout: %s", reason)
 	}
@@ -268,7 +444,8 @@ func TestWhichDevicesKeepThePlainLayout(t *testing.T) {
 		{"amd64", "net_af_packet", va, true}, {"amd64", "net_null", va, true}, {"amd64", "net_never_heard_of", va, true},
 		{"amd64", "net_ixgbe", pa, false}, {"amd64", "net_ena", pa, false}, {"amd64", "net_ixgbe", 0, false},
 		{"amd64", "net_af_xdp", va, false},
-		{"amd64", "mlx5_pci", va, false}, {"amd64", "mlx5_auxiliary", va, false}, {"amd64", "net_mlx4", va, false},
+		{"amd64", "mlx5_pci", va, false}, {"amd64", "mlx5_auxiliary", va, false}, {"amd64", "mlx5_pci", pa, false},
+		{"amd64", "net_mlx4", va, false}, {"arm64", "mlx5_pci", va, false},
 		{"arm64", "net_ena", va, false}, {"arm64", "net_null", va, false},
 	} {
 		if r := dpdk.LayoutReason(c.arch, c.driver, c.iova); (r == "") != c.spread {

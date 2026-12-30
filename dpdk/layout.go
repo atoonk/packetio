@@ -4,6 +4,8 @@ package dpdk
 
 import (
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -18,12 +20,16 @@ import (
 //
 // A device is spread unless layoutReason says why not. From there two things lead
 // back to the plain layout: buildMemory, when the memory or a mempool cannot be had
-// or does not check out, and Open, when the driver refuses a queue (spreadRefused).
+// or does not check out, or the queues' frames are not apart, and Open, when the driver
+// refuses a queue (spreadRefused).
 
 // strideGap is what the spread layout adds to each frame: one cache line, which
 // makes the distance between frames an odd number of them. VPP does the same
 // with its buffers.
 const strideGap = 64
+
+// pageSize is that of amd64, the only processor frames are spread on.
+const pageSize = 4096
 
 // layoutReason says why a device keeps its frames a power of two apart, or
 // nothing if they may be spread.
@@ -43,6 +49,24 @@ func layoutReason(arch, driver string, iovaMode int) string {
 		return "not yet tried on a Mellanox card"
 	case arch != "amd64":
 		return "not yet tried on " + arch
+	}
+	return ""
+}
+
+// wholeMemory are the arguments of mlx5 without which it may register single pages with
+// the card.
+var wholeMemory = []string{"mr_ext_memseg_en", "mr_mempool_reg_en"}
+
+// singlePages says why the frames of a device probed with these arguments may not be
+// spread, or nothing: a frame cannot cross a page that is registered by itself.
+func singlePages(devargs string) string {
+	for _, arg := range driverArgs(devargs) {
+		if !slices.Contains(wholeMemory, arg.key) {
+			continue
+		}
+		if n, err := strconv.ParseInt(arg.value, 0, 64); err != nil || n == 0 {
+			return arg.key + "=" + arg.value + " may make the driver register single pages, and there a frame cannot cross a page"
+		}
 	}
 	return ""
 }
@@ -91,6 +115,45 @@ func divide(port eal.Port, counts []int, txRings, ringsPerQueue, txDepth int) []
 	return shares
 }
 
+// registersQueues reports whether a driver may register each queue's memory with the card
+// separately: mlx5, and those that can have it behind them.
+var registersQueues = func(driver string) bool {
+	switch driver {
+	case "net_bonding", "net_failsafe", "net_netvsc":
+		return true
+	}
+	return strings.HasPrefix(driver, "mlx5")
+}
+
+// apart is an error if a driver that registers each queue's memory with the card
+// separately could send a frame with the wrong registration.
+//
+// mlx5 does so, in whole pages, and for a mempool that lies in one hugepage it registers
+// all of that page. It looks up a packet's registration by the address of its buffer. In
+// memory that two registrations cover, it may find the other queue's. If the frame then
+// goes on beyond the end of that one, the card cannot read the rest, and the driver
+// starts the send queue over: on a ConnectX-6 Lx that lost 1023 packets, a whole ring.
+// Frames that are not spread never cross the end of such a piece.
+func apart(shares []share, r *eal.Region, stride uint64) error {
+	base, huge := r.VA, r.PageSize
+	for _, s := range shares {
+		first := base + uint64(s.first)*stride
+		after := first + uint64(s.frames)*stride
+		end := (after + pageSize - 1) / pageSize * pageSize
+		if page := first / huge * huge; after < page+huge {
+			end = page + huge
+		}
+		// The frame that end is in belongs to another queue, if there is one.
+		at := (end - base) / stride
+		buffer := base + at*stride + uint64(mempoolHeader+mbuf.Size)
+		if last := shares[len(shares)-1]; end > after && at < uint64(last.first+last.frames) && buffer < end {
+			return fmt.Errorf("frames of two queues share memory that the driver registers for both; more frames " +
+				"(WithFrames) or deeper queues can change that")
+		}
+	}
+	return nil
+}
+
 // spreadDevices is how many open devices of this process are spread. They may have
 // taken the memory that another one lacks.
 var spreadDevices atomic.Int32
@@ -133,10 +196,15 @@ func (d *Device) buildLayout(l mbuf.Layout) (err error) {
 	if err := failAt("reserve", l.Stride); err != nil {
 		return err
 	}
-	// Aligned to the usable size, a power of two, whatever the stride.
-	d.region, err = eal.ReserveRegion(regionName(d.port), d.cfg.frames*l.Stride, l.FrameSize, d.info.Socket)
+	// Aligned to the usable size, a power of two, whatever the stride, and to a page.
+	d.region, err = eal.ReserveRegion(regionName(d.port), d.cfg.frames*l.Stride, max(l.FrameSize, pageSize), d.info.Socket)
 	if err != nil {
 		return err
+	}
+	if l.Stride != l.FrameSize && registersQueues(d.info.Driver) {
+		if err := apart(d.shares, d.region, uint64(l.Stride)); err != nil {
+			return err
+		}
 	}
 	for i := range d.shares {
 		s := &d.shares[i]

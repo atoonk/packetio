@@ -17,9 +17,9 @@ func TestShareFrames(t *testing.T) {
 	}{
 		{"the defaults", 1, 1, 1, 1024, 1024, 0, 4160, 2048, 2112},
 		{"a queue of each per worker", 16, 1, 16, 1024, 1024, 0, 66560, 2048, 2112},
-		{"a shallow receive queue beside another", 1, 1, 2, 1024, 256, 0, 4778, 2048, 1365},
-		{"one receive queue for four", 4, 1, 1, 1024, 1024, 0, 18292, 3277, 5184},
-		{"four rings behind each", 2, 4, 2, 1024, 1024, 0, 36584, 3277, 5184},
+		{"a shallow receive queue beside another", 1, 1, 2, 1024, 256, 0, 4864, 2048, 1408},
+		{"one receive queue for four", 4, 1, 1, 1024, 1024, 0, 18496, 3328, 5184},
+		{"four rings behind each", 2, 4, 2, 1024, 1024, 0, 36992, 3328, 5184},
 		{"a deep receive queue", 1, 1, 1, 256, 4096, 0, 16384, 8192, 8192},
 		{"only transmit", 4, 1, 0, 1024, 1024, 0, 8192, 2048, 0},
 		{"only receive", 0, 1, 4, 1024, 1024, 0, 8192, 0, 2048},
@@ -108,6 +108,9 @@ func TestShareFramesKeepsItsPromises(t *testing.T) {
 			}
 			if !cfg.framesSet {
 				least = promised
+			}
+			if !cfg.framesSet && n%64 != 0 {
+				t.Fatalf("queue %d gets %d frames, which do not fill whole pages", j, n)
 			}
 			if n < least {
 				t.Fatalf("%d x %d rings of %d and %d queues of %d, %d frames: queue %d gets %d, and needs %d",

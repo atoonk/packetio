@@ -284,6 +284,9 @@ func openPort(name, devargs string, cfg config, counts []int, rings int, plainRe
 	if d.plainReason == "" {
 		d.plainReason = layoutReason(runtime.GOARCH, di.Driver, eal.IOVAMode())
 	}
+	if d.plainReason == "" && registersQueues(di.Driver) {
+		d.plainReason = singlePages(di.Args)
+	}
 	if err := d.buildMemory(); err != nil {
 		return nil, err
 	}

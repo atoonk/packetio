@@ -31,7 +31,7 @@ const spare = 64
 // it had up to v0.1.17: programs work with that, also some that send the frames of
 // one receive queue on more rings than assumed here. Where that takes more frames
 // than this backend reserves, the receive queues get their old share first, and may
-// not have enough to forward.
+// not have enough to forward. Each count is then raised to a multiple of pageFrames.
 //
 // With WithFrames, what is left beyond the first need goes to the receive queues
 // until they can forward, then to all until they have what they want, and then to
@@ -106,7 +106,28 @@ func shareFrames(cfg config, rings int) (frames int, counts []int, err error) {
 	for i := range counts {
 		counts[i] += part(left, len(counts), i)
 	}
+	if !cfg.framesSet {
+		frames, counts = byPages(frames, counts)
+	}
 	return frames, counts, nil
+}
+
+// pageFrames is how many spread frames come to whole pages, whatever their size: the
+// stride is strideGap more than a power of two from 512 on.
+const pageFrames = pageSize / strideGap
+
+// byPages raises each count to a multiple of pageFrames, so that every queue's frames
+// begin on a page: see apart. It leaves them where that takes more than maxFrames.
+func byPages(frames int, counts []int) (int, []int) {
+	total, up := 0, make([]int, len(counts))
+	for i, n := range counts {
+		up[i] = (n + pageFrames - 1) / pageFrames * pageFrames
+		total += up[i]
+	}
+	if total > maxFrames {
+		return frames, counts
+	}
+	return total, up
 }
 
 // framesBefore is how many frames a device had without WithFrames up to v0.1.17,

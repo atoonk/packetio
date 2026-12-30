@@ -29,6 +29,7 @@ type Port uint16
 // DevInfo is what a device says it can do.
 type DevInfo struct {
 	Driver        string
+	Args          string // what it was probed with, whoever asked for that
 	Socket        int
 	MaxRxQueues   int
 	MaxTxQueues   int
@@ -132,6 +133,7 @@ func Info(p Port) (DevInfo, error) {
 	}
 	d := DevInfo{
 		Driver:        C.GoString(&info.driver[0]),
+		Args:          C.GoString(&info.args[0]),
 		Socket:        int(info.socket),
 		MaxRxQueues:   int(info.max_rx_queues),
 		MaxTxQueues:   int(info.max_tx_queues),

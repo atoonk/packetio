@@ -144,3 +144,50 @@ func OwnFrames(d *Device, q *queue.Rx) (into, receive, want [2]uint64) {
 	}
 	return own(in("Into")), receive, want
 }
+
+// SinglePages is singlePages.
+func SinglePages(devargs string) string { return singlePages(devargs) }
+
+// ShareStarts is the address at which the frames of each hardware queue begin.
+func ShareStarts(d *Device) []uint64 {
+	var at []uint64
+	for _, s := range d.shares {
+		at = append(at, d.region.VA+uint64(s.first*d.layout.Stride))
+	}
+	return at
+}
+
+// Apart is apart, for queues with these numbers of frames.
+func Apart(counts []int, base, stride, huge uint64) error {
+	var shares []share
+	first := 0
+	for _, n := range counts {
+		shares = append(shares, share{first: first, frames: n})
+		first += n
+	}
+	return apart(shares, &eal.Region{VA: base, PageSize: huge}, stride)
+}
+
+// RegistersQueues is registersQueues.
+func RegistersQueues(driver string) bool { return registersQueues(driver) }
+
+// SetRegistersQueues has every driver count as one that registers each queue's memory
+// separately, or as one that does not, until the test ends.
+func SetRegistersQueues(t *testing.T, does bool) {
+	was := registersQueues
+	registersQueues = func(string) bool { return does }
+	t.Cleanup(func() { registersQueues = was })
+}
+
+// WholeMemory has these arguments count as those of wholeMemory, until the test ends.
+func WholeMemory(t *testing.T, args ...string) {
+	was := wholeMemory
+	wholeMemory = args
+	t.Cleanup(func() { wholeMemory = was })
+}
+
+// Probe brings up a device without opening it, as WithEALArgs can.
+func Probe(devargs string) error {
+	_, err := eal.Probe(devargs)
+	return err
+}
