@@ -5,6 +5,7 @@ import (
 	"math/rand"
 	"testing"
 
+	"github.com/atoonk/packetio"
 	"github.com/atoonk/packetio/dpdk/internal/mbuf"
 )
 
@@ -175,6 +176,35 @@ func TestMlx5GoesOnWithFramesHeldBack(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A program that kept so many frames that the ring ran empty has to give back enough for
+// the vector receive to fill it again, in one piece. The other one goes on with the first.
+func TestMlx5AfterRunningDry(t *testing.T) {
+	const depth, frames = 64, 128
+	for _, scalar := range []bool{true, false} {
+		q, p := mlx5Queue(t, newRig, frames, depth, scalar)
+		var held []packetio.Desc
+		for range 100 {
+			p.arrive(8)
+			held = append(held, q.Receive(64)...)
+		}
+		back := 0
+		for len(held) > 0 {
+			q.Recycle(held[:1])
+			q.Fill(1)
+			held, back = held[1:], back+1
+			got := len(q.Receive(64)) // the vector one only asks for buffers here
+			p.arrive(1)
+			if got+len(q.Receive(64)) > 0 {
+				break
+			}
+		}
+		t.Logf("scalar %v: goes on after %d of %d frames came back", scalar, back, frames)
+		if scalar && back != 1 || back > depth {
+			t.Errorf("scalar %v: goes on after %d of %d frames came back", scalar, back, frames)
+		}
+	}
 }
 
 // Below a depth of 16 the vector receive does not work as its authors meant: with 4 or fewer

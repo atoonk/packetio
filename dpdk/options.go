@@ -168,6 +168,8 @@ func WithRingsPerQueue(n int) Option { return func(c *config) { c.ringsPerQueue 
 func WithTxDepth(n int) Option { return func(c *config) { c.txDepth = n } }
 
 // WithRxDepth sets how many buffers a receive queue may have outstanding.
+// A program that keeps so many frames that the queue runs out of them may have to
+// give back as many as this before packets come again.
 func WithRxDepth(n int) Option { return func(c *config) { c.rxDepth = n } }
 
 // WithFrames sets how many frames the region holds.

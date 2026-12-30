@@ -68,7 +68,8 @@ func TestVectorReceiveArgument(t *testing.T) {
 		want            string
 	}{
 		{"0000:c1:00.1", "mlx5_core", 1024, "0000:c1:00.1"},
-		{"0000:c1:00.1", "mlx5_core", 16, "0000:c1:00.1"},
+		{"0000:c1:00.1", "mlx5_core", 32, "0000:c1:00.1"},
+		{"0000:c1:00.1", "mlx5_core", 16, "0000:c1:00.1,rx_vec_en=0"},
 		{"0000:c1:00.1", "mlx5_core", 8, "0000:c1:00.1,rx_vec_en=0"},
 		{"0000:c1:00.1", "mlx5_core", 1, "0000:c1:00.1,rx_vec_en=0"},
 		{"0000:c1:00.1,dv_flow_en=1", "mlx5_core", 4, "0000:c1:00.1,dv_flow_en=1,rx_vec_en=0"},
@@ -80,6 +81,16 @@ func TestVectorReceiveArgument(t *testing.T) {
 	} {
 		if got := withoutShortVector(c.devargs, c.driver, c.rxDepth); got != c.want {
 			t.Errorf("%s on %s with a ring of %d: %s, want %s", c.devargs, c.driver, c.rxDepth, got, c.want)
+		}
+	}
+}
+
+func TestSysfsAddr(t *testing.T) {
+	for in, want := range map[string]string{
+		"0000:c1:00.1": "0000:c1:00.1", "C1:00.1": "0000:c1:00.1", "0001:0A:00.0": "0001:0a:00.0",
+	} {
+		if got := sysfsAddr(in); got != want {
+			t.Errorf("%s: %s, want %s", in, got, want)
 		}
 	}
 }

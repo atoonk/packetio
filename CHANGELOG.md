@@ -2,7 +2,8 @@
 
 ## v0.3.1
 
-**dpdk: Mellanox cards receive with the vector functions of their driver.** Until now `Open`
+**dpdk: Mellanox cards may receive with the vector functions of their driver.** The driver
+uses them where they fit, for example not with packets in several frames. Until now `Open`
 switched them off with `rx_vec_en=0`, because receiving once stopped after a few hundred
 packets with them. That was a fault of this package before its first release, not of the
 driver: `Receive` asked for no more packets than the last `Fill` had posted, and the vector
@@ -11,11 +12,14 @@ and the argument was left in. On a ConnectX-6 Lx one core forwarded 10% more sma
 A program that spends most of its time on other work may see no gain.
 
 - `WithDevArgs("rx_vec_en=0")` switches them off. `Open` does so by itself for a receive
-  depth below 16, which they are not made for. Both now also go by an argument that is in the
-  name you pass to `Open`.
-- Received packets can now have `OptL3ChecksumOK` and `OptChecksumOK` without
-  `WithChecksumOffload`. The card has checked them all the same.
-  `Capabilities().RxChecksumFlags` stays false then, so do not count on them.
+  depth below 32, which they are not made for. An argument in the name you pass to `Open`
+  counts as well. Neither changes a device that an earlier `Open` in the same process has
+  started already.
+- A program that keeps so many frames that a receive ring runs empty has to give back up to
+  as many as the ring holds before packets come again. Until now one was enough.
+- Received packets can now have `OptL3ChecksumOK` and `OptChecksumOK` without checksum
+  offload. The card has checked them all the same. `Capabilities().RxChecksumFlags` stays
+  false then, so do not count on them.
 - ConnectX-3 cards have another driver, mlx4, which refuses arguments it does not know. It
   got this one too, and by its source `Open` failed for that. It no longer gets it. This was
   not tested on such a card.
