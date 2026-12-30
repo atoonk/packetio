@@ -5,6 +5,7 @@ package queue
 import (
 	"math/rand"
 	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/atoonk/packetio"
@@ -162,6 +163,38 @@ func TestTransmitFromUpToTheLastByte(t *testing.T) {
 					t.Errorf("%d of %d bytes: other bytes were sent", n, size)
 				}
 			}
+		}
+	})
+}
+
+// Packets behind the first 4 GB of the memory are sent like any other. Only the pages that
+// are touched exist.
+func TestTransmitFromFarIntoTheMemory(t *testing.T) {
+	const size = 5 << 30
+	mem, err := syscall.Mmap(-1, 0, size, syscall.PROT_READ|syscall.PROT_WRITE,
+		syscall.MAP_PRIVATE|syscall.MAP_ANON|syscall.MAP_NORESERVE)
+	if err != nil {
+		t.Skip(err)
+	}
+	defer syscall.Munmap(mem)
+	eachWay(t, func(t *testing.T, build func(testing.TB, int) *rig) {
+		r := build(t, 8)
+		r.pmd.watch = true
+		q := r.tx(t, poolA, 0, 8, 8)
+		from := []packetio.Desc{{Addr: 1<<32 - 30, Len: 60}, {Addr: 1<<32 + 64, Len: 60}, {Addr: size - 60, Len: 60}}
+		for i, d := range from {
+			mem[d.Addr], mem[d.Addr+59] = byte(i+1), byte(i+11)
+		}
+		if n, err := q.TransmitFrom(mem, from); n != 3 || err != nil {
+			t.Fatalf("%d sent, %v", n, err)
+		}
+		for i, b := range r.pmd.sentBytes {
+			if len(b) != 60 || b[0] != byte(i+1) || b[59] != byte(i+11) {
+				t.Errorf("packet %d: %x", i, b)
+			}
+		}
+		if n, err := q.TransmitFrom(mem, []packetio.Desc{{Addr: size - 59, Len: 60}}); n != 0 || err == nil {
+			t.Errorf("a byte beyond the end: %d sent, %v", n, err)
 		}
 	})
 }
