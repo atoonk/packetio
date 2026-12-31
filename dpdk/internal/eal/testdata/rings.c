@@ -5,6 +5,7 @@
  * TestTheRingsWithThreadSanitizer builds and runs this. The code under test is what the
  * queues run: the two files as they are. */
 #include "../shim.c"
+#include "../arena.c"
 #include "../../burst/burst.c"
 
 #include <pthread.h>

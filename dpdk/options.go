@@ -4,6 +4,7 @@ package dpdk
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/atoonk/packetio"
 )
@@ -43,6 +44,9 @@ type config struct {
 	// ringsPerQueue is how many hardware send queues back one TxQueue; 0
 	// means the device chooses from the driver and the queue count.
 	ringsPerQueue int
+
+	// arenas is where the device has its frames, if it has none of its own; see WithArenas.
+	arenas []arenaUse
 }
 
 func defaults() config {
@@ -84,6 +88,10 @@ const maxDepth = 1<<16 - 1
 
 func (c *config) validate() error {
 	switch {
+	case c.arenas != nil && len(c.arenas) == 0:
+		return fmt.Errorf("dpdk: WithArenas without an arena")
+	case slices.ContainsFunc(c.arenas, func(u arenaUse) bool { return u.arena == nil || u.rx < 0 || u.rx > 1 || u.tx < 0 || u.rx+u.tx == 0 }):
+		return fmt.Errorf("dpdk: WithArenas needs arenas that are not nil, each with 0 or 1 receive queue and at least one queue")
 	case c.txQueues < 0 || c.rxQueues < 0:
 		return fmt.Errorf("dpdk: %d transmit and %d receive queues", c.txQueues, c.rxQueues)
 	case c.txQueues == 0 && c.rxQueues == 0:
@@ -262,7 +270,8 @@ func WithPromiscuous() Option { return func(c *config) { c.promisc = true } }
 //
 // Do not use it for packets you send yet. Drivers expect part of the UDP or TCP
 // checksum to be in the packet already, which this backend neither writes nor
-// checks, so packets can go out with a wrong one. That goes for every way to send.
+// checks, so packets can go out with a wrong one. That goes for every way to send but
+// [ArenaTx.Send], which never asks the card for one.
 // Leave the option out, and send packets whose checksums are complete. For an IPv4
 // fragment only the checksum of the IP header is computed.
 func WithChecksumOffload() Option { return func(c *config) { c.checksums = true } }

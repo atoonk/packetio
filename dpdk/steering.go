@@ -286,7 +286,11 @@ func open(devargs string) (eal.Port, error) {
 	if port, ok := eal.PortOf(devargs); ok {
 		return port, nil
 	}
-	return eal.Probe(devargs)
+	port, err := eal.Probe(devargs)
+	if err == nil {
+		remember(devargs)
+	}
+	return port, err
 }
 
 // steeringRules turns the filter into the rules the device installs: one per

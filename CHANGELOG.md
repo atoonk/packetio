@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+**dpdk: send a packet on another device without copying it.** `NewArena` makes frame memory that several
+devices share, and `WithArenas` opens a device with it. What one device received another one can send
+as it is. See [Send on another device without a copy](dpdk/README.md#send-on-another-device-without-a-copy).
+Programs that do not use it work as before.
+
 ## v0.3.2
 
 **dpdk: Mellanox cards from the ConnectX-4 on have their frames 64 bytes further apart

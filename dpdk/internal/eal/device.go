@@ -5,6 +5,7 @@ package eal
 /*
 #include <stdlib.h>
 #include "shim.h"
+#include "arena.h"
 */
 import "C"
 
@@ -37,8 +38,12 @@ type DevInfo struct {
 	MaxRxPktLen   int
 	RxOffloadCapa uint64
 	TxOffloadCapa uint64
+	MinRxDesc     int
 	MaxRxDesc     int
+	RxDescAlign   int
+	MinTxDesc     int
 	MaxTxDesc     int
+	TxDescAlign   int
 	MAC           [6]byte
 
 	// Bifurcated is true when the kernel still has a network interface for
@@ -105,19 +110,17 @@ func Handle(p Port) DeviceHandle {
 }
 
 // Remove detaches a device, so the same one can be opened again later.
-func Remove(h DeviceHandle) error {
-	if h == nil {
+func (h *Hold) Remove(dev DeviceHandle) error {
+	if dev == nil {
 		return nil
 	}
-	var (
-		errbuf [errLen]C.char
-		rc     C.int
-	)
-	onEAL(func() { rc = C.pio_remove(unsafe.Pointer(h), &errbuf[0], errLen) })
-	if rc != 0 {
-		return cerr(&errbuf[0], "detaching the device")
+	var p Port // the device has none any more, and the hold knows which one it was
+	if h != nil {
+		p = h.port
 	}
-	return nil
+	return h.call(p, C.PIO_DOING_REMOVE, "detaching the device", func(errbuf *C.char) C.int {
+		return C.pio_remove(unsafe.Pointer(dev), errbuf, errLen)
+	})
 }
 
 // Info reports what the device can do.
@@ -141,8 +144,12 @@ func Info(p Port) (DevInfo, error) {
 		MaxRxPktLen:   int(info.max_rx_pktlen),
 		RxOffloadCapa: uint64(info.rx_offload_capa),
 		TxOffloadCapa: uint64(info.tx_offload_capa),
+		MinRxDesc:     int(info.rx_desc_min),
 		MaxRxDesc:     int(info.rx_desc_max),
+		RxDescAlign:   int(info.rx_desc_align),
+		MinTxDesc:     int(info.tx_desc_min),
 		MaxTxDesc:     int(info.tx_desc_max),
+		TxDescAlign:   int(info.tx_desc_align),
 		Bifurcated:    info.is_bifurcated != 0,
 		IfIndex:       int(info.if_index),
 	}
@@ -165,97 +172,63 @@ func IOVAMode() int { return int(C.pio_iova_mode()) }
 // not always what was asked for: a PMD that does not offer one has it dropped
 // silently rather than failing the whole configure. Capabilities are built from
 // the returned mask, never from the request.
-func Configure(p Port, nrx, ntx, mtu int, offloads uint32) (uint32, error) {
-	var (
-		errbuf  [errLen]C.char
-		rc      C.int
-		applied C.uint32_t
-	)
-	onEAL(func() {
-		rc = C.pio_configure(C.uint16_t(p), C.uint16_t(nrx), C.uint16_t(ntx),
-			C.uint32_t(mtu), C.uint32_t(offloads), &applied, &errbuf[0], errLen)
+func (h *Hold) Configure(p Port, nrx, ntx, mtu int, offloads uint32) (uint32, error) {
+	var applied C.uint32_t
+	err := h.call(p, C.PIO_DOING_CONFIGURE, fmt.Sprintf("configuring port %d", p), func(errbuf *C.char) C.int {
+		return C.pio_configure(C.uint16_t(p), C.uint16_t(nrx), C.uint16_t(ntx),
+			C.uint32_t(mtu), C.uint32_t(offloads), &applied, errbuf, errLen)
 	})
-	if rc != 0 {
-		return 0, withLog(cerr(&errbuf[0], "configuring port %d", p))
-	}
-	return uint32(applied), nil
+	return uint32(applied), err
 }
 
 // SetupRx and SetupTx create one queue each.
-func SetupRx(p Port, q, desc, socket int, mp *Mempool) error {
-	var (
-		errbuf [errLen]C.char
-		rc     C.int
-	)
-	onEAL(func() {
-		rc = C.pio_rx_queue_setup(C.uint16_t(p), C.uint16_t(q), C.uint16_t(desc),
-			C.int(socket), mp.mp, &errbuf[0], errLen)
+func (h *Hold) SetupRx(p Port, q, desc, socket int, pool Pool) error {
+	return h.call(p, C.PIO_DOING_SETUP, fmt.Sprintf("port %d", p), func(errbuf *C.char) C.int {
+		return C.pio_rx_queue_setup(C.uint16_t(p), C.uint16_t(q), C.uint16_t(desc),
+			C.int(socket), pool.mempool(), errbuf, errLen)
 	})
-	if rc != 0 {
-		return withLog(cerr(&errbuf[0], "port %d", p))
-	}
-	return nil
 }
 
 // SetupTx creates one transmit queue.
-func SetupTx(p Port, q, desc, socket int) error {
-	var (
-		errbuf [errLen]C.char
-		rc     C.int
-	)
-	onEAL(func() {
-		rc = C.pio_tx_queue_setup(C.uint16_t(p), C.uint16_t(q), C.uint16_t(desc),
-			C.int(socket), &errbuf[0], errLen)
+func (h *Hold) SetupTx(p Port, q, desc, socket int) error {
+	return h.call(p, C.PIO_DOING_SETUP, fmt.Sprintf("port %d", p), func(errbuf *C.char) C.int {
+		return C.pio_tx_queue_setup(C.uint16_t(p), C.uint16_t(q), C.uint16_t(desc),
+			C.int(socket), errbuf, errLen)
 	})
-	if rc != 0 {
-		return withLog(cerr(&errbuf[0], "port %d", p))
-	}
-	return nil
 }
 
 // Start, Stop and Close move the port through its states.
-func Start(p Port) error {
-	var (
-		errbuf [errLen]C.char
-		rc     C.int
-	)
-	onEAL(func() { rc = C.pio_start(C.uint16_t(p), &errbuf[0], errLen) })
-	if rc != 0 {
-		return withLog(cerr(&errbuf[0], "port %d", p))
-	}
-	return nil
+func (h *Hold) Start(p Port) error {
+	return h.call(p, C.PIO_DOING_START, fmt.Sprintf("port %d", p), func(errbuf *C.char) C.int {
+		return C.pio_start(C.uint16_t(p), errbuf, errLen)
+	})
 }
 
 // Stop halts the port. The driver frees the buffers still in its rings, which
 // arrive back through the queues' returned rings.
-func Stop(p Port) error {
-	var (
-		errbuf [errLen]C.char
-		rc     C.int
-	)
-	onEAL(func() { rc = C.pio_stop(C.uint16_t(p), &errbuf[0], errLen) })
-	if rc != 0 {
-		return cerr(&errbuf[0], "port %d", p)
-	}
-	return nil
+func (h *Hold) Stop(p Port) error {
+	return h.call(p, C.PIO_DOING_STOP, fmt.Sprintf("port %d", p), func(errbuf *C.char) C.int {
+		return C.pio_stop(C.uint16_t(p), h.portLife(), errbuf, errLen)
+	})
 }
 
 // Close releases the port's resources.
-func Close(p Port) error {
-	var (
-		errbuf [errLen]C.char
-		rc     C.int
-	)
-	onEAL(func() { rc = C.pio_eal_close(C.uint16_t(p), &errbuf[0], errLen) })
-	if rc != 0 {
-		return cerr(&errbuf[0], "port %d", p)
-	}
-	return nil
+func (h *Hold) Close(p Port) error {
+	return h.call(p, C.PIO_DOING_CLOSE, fmt.Sprintf("port %d", p), func(errbuf *C.char) C.int {
+		return C.pio_eal_close(C.uint16_t(p), h.portLife(), errbuf, errLen)
+	})
 }
 
 // ErrNoPromiscuous is what Promiscuous returns from a driver that has no such
 // mode at all, as distinct from one that has it and refused.
 var ErrNoPromiscuous = errors.New("this driver has no promiscuous mode")
+
+// PromiscuousNow is 1 if the port is in promiscuous mode and 0 if it is not. It is for tests.
+func PromiscuousNow(p Port) int {
+	var on C.int
+	onEAL(func() { on = C.pio_promiscuous_now(C.uint16_t(p)) })
+	return int(on)
+}
 
 // Promiscuous asks the port to take every packet it sees.
 func Promiscuous(p Port, on bool) error {
@@ -330,6 +303,19 @@ type Stats struct {
 	InBytes, OutBytes     uint64
 	Missed, InErrors      uint64
 	OutErrors, NoBuffer   uint64
+}
+
+// MadeOfOthers is a device that DPDK has and that is made of others, or empty.
+func MadeOfOthers() string {
+	var (
+		name [errLen]C.char
+		p    C.int
+	)
+	onEAL(func() { p = C.pio_made_of_others(&name[0], errLen) })
+	if p < 0 {
+		return ""
+	}
+	return C.GoString(&name[0])
 }
 
 // PortStats reads the port's counters.

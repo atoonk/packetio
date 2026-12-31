@@ -37,23 +37,12 @@
 #include <string.h>
 #include <unistd.h>
 
+#include "pool.h"
+
 /* Everything the Go side indexes by hand depends on these. */
 _Static_assert(sizeof(struct rte_mbuf) == 128, "rte_mbuf is not 128 bytes");
 _Static_assert(RTE_IOVA_IN_MBUF == 1, "buf_iova is not in the mbuf");
 _Static_assert(RTE_PKTMBUF_HEADROOM == 128, "the headroom is not 128 bytes");
-
-/* What the mempool library puts in front of every object.
- *
- * NOT a fixed 64. The mempool aligns each object header up to
- * RTE_MEMPOOL_ALIGN, which is RTE_CACHE_LINE_SIZE -- 64 on x86-64 but *128 on
- * aarch64*, because Graviton has 128-byte cache lines. Hardcoding 64 makes
- * elt_size 64 bytes too large on arm64, the library pads the object out to the
- * next alignment boundary, and objects stop being exactly one frame apart.
- * Measured on a c8gn.large: header 128, trailer 64, and Open refused.
- *
- * It is still checked against the mempool actually built rather than trusted. */
-#define PIO_OBJ_HEADER \
-	((int)RTE_ALIGN_CEIL(sizeof(struct rte_mempool_objhdr), RTE_MEMPOOL_ALIGN))
 
 static int failf(char *err, size_t errlen, const char *fmt, ...)
 {
@@ -84,6 +73,9 @@ static inline uint32_t pio_add_sat(uint32_t a, uint32_t b)
 
 static int pio_mp_enqueue(struct rte_mempool *mp, void *const *obj, unsigned n)
 {
+	if (pio_is_arena(mp))
+		return pio_arena_enqueue(mp, obj, n);
+
 	struct pio_pool *p = mp->pool_config;
 	struct pio_ring *r = &p->returned;
 	uint64_t *buf = r->buf;
@@ -103,23 +95,13 @@ static int pio_mp_enqueue(struct rte_mempool *mp, void *const *obj, unsigned n)
 	return unlikely(take < n) ? -ENOBUFS : 0;
 }
 
-/* pio_rx_reset puts an mbuf into the state the driver needs to receive into it:
- * mbuf.ResetRx, which says why it is these fields. It has to happen to every
- * buffer: the frame may have been sent on another queue, which left that
- * queue's pool in it, or have come out of a chain. */
-static inline void pio_rx_reset(struct rte_mbuf *m, struct rte_mempool *mp)
-{
-	const uint16_t word[4] = { RTE_PKTMBUF_HEADROOM, 1, 1, RTE_MBUF_PORT_INVALID };
-
-	memcpy(&m->rearm_data, word, sizeof(word));
-	m->pool = mp;
-	m->next = NULL;
-}
-
 /* The buffers are made ready here rather than when Go posts them: the driver
  * reads and writes the same mbufs next. */
 static int pio_mp_dequeue(struct rte_mempool *mp, void **obj, unsigned n)
 {
+	if (pio_is_arena(mp))
+		return pio_arena_dequeue(mp, obj, n);
+
 	struct pio_pool *p = mp->pool_config;
 	struct pio_ring *r = &p->supply;
 	const uint64_t *buf = r->buf;
@@ -155,6 +137,9 @@ int pio_mempool_give(uint64_t mp, const uint64_t *in, uint32_t n)
  * then, but not behind, so the number is never below zero, and it is cut to the size. */
 static unsigned pio_mp_get_count(const struct rte_mempool *mp)
 {
+	if (pio_is_arena(mp))
+		return pio_arena_level(mp->pool_config);
+
 	const struct pio_ring *r = &((const struct pio_pool *)mp->pool_config)->supply;
 	const uint32_t head = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
 	const uint32_t tail = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
@@ -297,28 +282,14 @@ int pio_mempool_check(void *mp_, void *vaddr, uint64_t page_size, uint32_t n, ui
 	return 0;
 }
 
-int pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t n,
-		    uint32_t stride, uint32_t room, uint32_t ring_size, int socket,
-		    void **mp_out, struct pio_pool **pool_out, char *err, size_t errlen)
+int pio_mempool_build(const char *name, void *vaddr, uint64_t page_size, uint32_t n, uint32_t stride,
+		      uint32_t room, int socket, int arena, void *config,
+		      struct rte_mempool **mp_out, char *err, size_t errlen)
 {
 	struct rte_mempool *mp;
 	struct rte_pktmbuf_pool_private priv;
-	struct pio_pool *pool;
 	uint32_t elt_size;
 	int rc;
-
-	if (ring_size == 0 || (ring_size & (ring_size - 1)))
-		return failf(err, errlen, "a ring of %u entries, which must be a power of two",
-			     ring_size);
-
-	pool = rte_zmalloc_socket(NULL, sizeof(*pool), RTE_CACHE_LINE_SIZE, socket);
-	if (!pool)
-		return failf(err, errlen, "allocating the pool arrays");
-	if (ring_init(&pool->supply, ring_size, socket) != 0 ||
-	    ring_init(&pool->returned, ring_size, socket) != 0) {
-		pio_mempool_free(NULL, pool);
-		return failf(err, errlen, "allocating the ring buffers");
-	}
 
 	/* One object per frame: the mempool's own object header, then the mbuf,
 	 * then the data buffer, then whatever the stride adds, which the driver
@@ -334,33 +305,29 @@ int pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t 
 	 * Using it put 4 KiB between objects and fitted 511 of 1024 frames.
 	 * What the library actually chose is for the caller to check, with
 	 * pio_mempool_check and pio_mempool_layout. */
-	if (stride < PIO_OBJ_HEADER + sizeof(struct rte_mbuf) + room || room > UINT16_MAX) {
-		pio_mempool_free(NULL, pool);
+	if (stride < PIO_OBJ_HEADER + sizeof(struct rte_mbuf) + room || room > UINT16_MAX)
 		return failf(err, errlen, "a buffer of %u bytes in a frame of %u", room, stride);
-	}
 	elt_size = stride - PIO_OBJ_HEADER;
 	mp = rte_mempool_create_empty(name, n, elt_size, 0,
 				      sizeof(struct rte_pktmbuf_pool_private),
 				      socket, RTE_MEMPOOL_F_NO_SPREAD);
-	if (!mp) {
-		pio_mempool_free(NULL, pool);
+	if (!mp)
 		return failf(err, errlen, "rte_mempool_create_empty(%s): %s", name,
 			     rte_strerror(rte_errno));
-	}
 	if (mp->header_size != PIO_OBJ_HEADER || mp->trailer_size != 0) {
 		uint32_t h = mp->header_size, t = mp->trailer_size;
 		rte_mempool_free(mp);
-		pio_mempool_free(NULL, pool);
 		return failf(err, errlen, "this DPDK puts %u bytes in front of a mempool object and "
 			     "%u behind it; this backend's frame layout needs %d and 0",
 			     h, t, PIO_OBJ_HEADER);
 	}
-	rc = rte_mempool_set_ops_byname(mp, "packetio", pool);
+	rc = rte_mempool_set_ops_byname(mp, "packetio", config);
 	if (rc != 0) {
 		rte_mempool_free(mp);
-		pio_mempool_free(NULL, pool);
 		return failf(err, errlen, "set_ops_byname(packetio): %d", rc);
 	}
+	if (arena)
+		mp->pool_data = config; /* for pio_is_arena */
 	memset(&priv, 0, sizeof(priv));
 	priv.mbuf_data_room_size = (uint16_t)room;
 	priv.mbuf_priv_size = 0;
@@ -383,18 +350,45 @@ int pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t 
 				       NULL, NULL);
 	if (rc < 0) {
 		rte_mempool_free(mp);
-		pio_mempool_free(NULL, pool);
 		return failf(err, errlen, "rte_mempool_populate_virt(%s): %d (%s)", name, rc,
 			     rte_strerror(-rc));
 	}
 	if ((uint32_t)rc != n) {
 		rte_mempool_free(mp);
-		pio_mempool_free(NULL, pool);
 		return failf(err, errlen, "%s took %d objects of the %u it was given room for: "
 			     "a frame straddles a %" PRIu64 "-byte page", name, rc, n, page_size);
 	}
 	/* Bind every mbuf to the data buffer that follows it, once and for all. */
 	rte_mempool_obj_iter(mp, rte_pktmbuf_init, NULL);
+	*mp_out = mp;
+	return 0;
+}
+
+int pio_mempool_new(const char *name, void *vaddr, uint64_t page_size, uint32_t n,
+		    uint32_t stride, uint32_t room, uint32_t ring_size, int socket,
+		    void **mp_out, struct pio_pool **pool_out, char *err, size_t errlen)
+{
+	struct rte_mempool *mp;
+	struct pio_pool *pool;
+
+	if (ring_size == 0 || (ring_size & (ring_size - 1)))
+		return failf(err, errlen, "a ring of %u entries, which must be a power of two",
+			     ring_size);
+
+	pool = rte_zmalloc_socket(NULL, sizeof(*pool), RTE_CACHE_LINE_SIZE, socket);
+	if (!pool)
+		return failf(err, errlen, "allocating the pool arrays");
+	if (ring_init(&pool->supply, ring_size, socket) != 0 ||
+	    ring_init(&pool->returned, ring_size, socket) != 0) {
+		pio_mempool_free(NULL, pool);
+		return failf(err, errlen, "allocating the ring buffers");
+	}
+
+	if (pio_mempool_build(name, vaddr, page_size, n, stride, room, socket, 0, pool,
+			      &mp, err, errlen) != 0) {
+		pio_mempool_free(NULL, pool);
+		return -1;
+	}
 
 	/* Populate handed every object to our enqueue, so they are all sitting
 	 * in the returned ring. The caller's free list already accounts for
@@ -488,6 +482,22 @@ int pio_probe(const char *devargs, uint16_t *port, char *err, size_t errlen)
 	return 0;
 }
 
+int pio_made_of_others(char *name, size_t len)
+{
+	struct rte_eth_dev_info info;
+	uint16_t p;
+
+	RTE_ETH_FOREACH_DEV(p) {
+		if (rte_eth_dev_info_get(p, &info) != 0 || !info.driver_name)
+			continue;
+		if (strcmp(info.driver_name, "net_bonding") != 0 && strcmp(info.driver_name, "net_failsafe") != 0)
+			continue;
+		snprintf(name, len, "%s", info.device ? rte_dev_name(info.device) : info.driver_name);
+		return p;
+	}
+	return -1;
+}
+
 int pio_find_port(const char *devargs, uint16_t *port)
 {
 	struct rte_eth_dev_info info;
@@ -565,8 +575,12 @@ int pio_dev_info(uint16_t port, struct pio_dev_info *out, char *err, size_t errl
 	out->max_rx_pktlen = info.max_rx_pktlen;
 	out->rx_offload_capa = info.rx_offload_capa;
 	out->tx_offload_capa = info.tx_offload_capa;
+	out->rx_desc_min = info.rx_desc_lim.nb_min;
 	out->rx_desc_max = info.rx_desc_lim.nb_max;
+	out->rx_desc_align = info.rx_desc_lim.nb_align;
+	out->tx_desc_min = info.tx_desc_lim.nb_min;
 	out->tx_desc_max = info.tx_desc_lim.nb_max;
+	out->tx_desc_align = info.tx_desc_lim.nb_align;
 	if (rte_eth_macaddr_get(port, &mac) == 0)
 		memcpy(out->mac, mac.addr_bytes, 6);
 	/* A device the kernel still has a netdev for is one this backend can
@@ -715,24 +729,80 @@ int pio_start(uint16_t port, char *err, size_t errlen)
 	return 0;
 }
 
+/* How often a port's number was given up, plus one. DPDK gives the number to the next
+ * device that comes. */
+static uint64_t lives[RTE_MAX_ETHPORTS];
+
+static int gave_up(uint16_t port, enum rte_eth_event_type event, void *arg, void *ret)
+{
+	(void)event;
+	(void)arg;
+	(void)ret;
+	__atomic_fetch_add(&lives[port], 1, __ATOMIC_RELEASE);
+	return 0;
+}
+
+uint64_t pio_port_life(uint16_t port)
+{
+	/* Once more for the same device changes nothing. */
+	if (rte_eth_dev_callback_register(port, RTE_ETH_EVENT_DESTROY, gave_up, NULL) != 0)
+		return 0;
+	return __atomic_load_n(&lives[port], __ATOMIC_ACQUIRE) + 1;
+}
+
+const uint64_t *pio_port_lives(uint16_t port) { return &lives[port]; }
+
+static int is_gone(uint16_t port, uint64_t life) { return life && life != __atomic_load_n(&lives[port], __ATOMIC_ACQUIRE) + 1; }
+
+/* i40e and ice say that a port has stopped also if the card did not stop one of its queues. They free its
+ * buffers all the same, but leave the queue's state as it was. A driver that has no way to tell the state is
+ * taken at its word. If it has one and it fails, nobody knows. */
+static int may_have_running_queue(uint16_t port)
+{
+	struct rte_eth_dev_info info;
+	struct rte_eth_rxq_info rx;
+	struct rte_eth_txq_info tx;
+	uint16_t q;
+	int rc;
+
+	if (rte_eth_dev_info_get(port, &info) != 0)
+		return 1;
+	for (q = 0; q < info.nb_rx_queues; q++) {
+		rc = rte_eth_rx_queue_info_get(port, q, &rx);
+		if (rc != -ENOTSUP && (rc != 0 || rx.queue_state == RTE_ETH_QUEUE_STATE_STARTED))
+			return 1;
+	}
+	for (q = 0; q < info.nb_tx_queues; q++) {
+		rc = rte_eth_tx_queue_info_get(port, q, &tx);
+		if (rc != -ENOTSUP && (rc != 0 || tx.queue_state == RTE_ETH_QUEUE_STATE_STARTED))
+			return 1;
+	}
+	return 0;
+}
+
 /* Only a negative return is a failure. The ethdev API documents stop and close
  * as "zero on success, negative if something went wrong", and a driver may
  * return a positive value that means nothing to us: ixgbe's close returns 1,
  * which read as an error made every Close on an Intel card fail, while mlx5
- * returns 0 and never showed it. */
-int pio_stop(uint16_t port, char *err, size_t errlen)
+ * returns 0 and never showed it.
+ *
+ * A port that is not there is no failure either, unless life says that it has to be:
+ * then nobody knows how it was stopped and closed. */
+int pio_stop(uint16_t port, uint64_t life, char *err, size_t errlen)
 {
-	int rc = rte_eth_dev_stop(port);
-	if (rc < 0 && rc != -ENODEV)
+	int rc = is_gone(port, life) ? -ENODEV : rte_eth_dev_stop(port);
+	if (rc < 0 && (rc != -ENODEV || life))
 		return failf(err, errlen, "stopping port %u: %d (%s)", port, rc,
 			     rte_strerror(-rc));
+	if (life && may_have_running_queue(port))
+		return failf(err, errlen, "stopping port %u: a queue did not stop, or its state cannot be read", port);
 	return 0;
 }
 
-int pio_eal_close(uint16_t port, char *err, size_t errlen)
+int pio_eal_close(uint16_t port, uint64_t life, char *err, size_t errlen)
 {
-	int rc = rte_eth_dev_close(port);
-	if (rc < 0 && rc != -ENODEV)
+	int rc = is_gone(port, life) ? -ENODEV : rte_eth_dev_close(port);
+	if (rc < 0 && (rc != -ENODEV || life))
 		return failf(err, errlen, "closing port %u: %d (%s)", port, rc,
 			     rte_strerror(-rc));
 	return 0;
@@ -748,6 +818,8 @@ int pio_promiscuous(uint16_t port, int on, char *err, size_t errlen)
 			     rte_strerror(-rc));
 	return 0;
 }
+
+int pio_promiscuous_now(uint16_t port) { return rte_eth_promiscuous_get(port); }
 
 int pio_link_status(uint16_t port, int *up, uint32_t *speed_mbps)
 {

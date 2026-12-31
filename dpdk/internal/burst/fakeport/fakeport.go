@@ -107,3 +107,44 @@ func Give(mbufs []uint64) {
 func RxBurst(out []uint64) int {
 	return int(C.pio_fake_rx_burst((*C.uint64_t)(unsafe.Pointer(&out[0])), C.uint16_t(len(out))))
 }
+
+// Driver is a port's driver. Both get the very array a burst was called with. They run on the
+// thread that made the call, and may use the port's mempool as a driver does.
+type Driver interface {
+	Receive(queue int, mbufs []uint64) int
+	Send(queue int, mbufs []uint64) int
+}
+
+var drivers = map[uint16]Driver{}
+
+// Driven makes the pretend port i, one of four, that has this driver, and returns its number. Not
+// while another thread uses such a port.
+func Driven(i int, d Driver) uint16 {
+	port := C.pio_fake_driven(C.uint32_t(i))
+	if port < 0 {
+		panic("fakeport: there are four such ports")
+	}
+	drivers[uint16(port)] = d
+	return uint16(port)
+}
+
+//export pioFakeReceive
+func pioFakeReceive(port, q C.uint16_t, mbufs *C.uint64_t, n C.uint16_t) C.uint16_t {
+	return C.uint16_t(drivers[uint16(port)].Receive(int(q), unsafe.Slice((*uint64)(unsafe.Pointer(mbufs)), int(n))))
+}
+
+//export pioFakeSend
+func pioFakeSend(port, q C.uint16_t, mbufs *C.uint64_t, n C.uint16_t) C.uint16_t {
+	return C.uint16_t(drivers[uint16(port)].Send(int(q), unsafe.Slice((*uint64)(unsafe.Pointer(mbufs)), int(n))))
+}
+
+// MempoolOps are the kinds of mempool that DPDK has.
+func MempoolOps() (names []string) {
+	for i := C.uint32_t(0); ; i++ {
+		name := C.pio_fake_mempool_ops(i)
+		if name == nil {
+			return names
+		}
+		names = append(names, C.GoString(name))
+	}
+}
