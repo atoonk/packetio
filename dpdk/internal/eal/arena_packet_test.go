@@ -28,6 +28,7 @@ type card struct {
 	seats []*seat
 	rx    []*cardRx
 	tx    []*cardTx
+	burst int // packets that a receive queue asks for at once, or 0 for as many as ever
 }
 
 type seat struct {
@@ -78,7 +79,7 @@ func newCard(t *testing.T, i, depth, rx, tx int, as ...*Arena) *card {
 
 func (c *card) sit(a *Arena, depth, rx, tx int) *seat {
 	c.t.Helper()
-	b := Booking{Rx: rx, RxQueue: len(c.rx), RxMost: depth + PacketBurst, Tx: tx, TxQueue: len(c.tx), TxMost: depth}
+	b := Booking{Rx: rx, RxQueue: len(c.rx), RxMost: depth + PacketBurst, Tx: tx, TxQueue: len(c.tx), TxMost: depth, Burst: c.burst}
 	place, err := a.Book(c.port, b)
 	if err != nil {
 		c.t.Fatal(err)
@@ -1046,6 +1047,43 @@ func TestArenaReceiveRoom(t *testing.T) {
 		sound(t, a)
 	}
 	ends(t, a, c)
+}
+
+// A queue asks its driver for as many packets at once as was booked, and goes on as long as there is room for as many.
+func TestArenaReceiveBurst(t *testing.T) {
+	for _, burst := range []int{8, 16, 32} {
+		a := packetArena(t, 600)
+		c := newCard(t, 0, 256, 0, 1)
+		c.burst = burst
+		q := c.sit(a, 256, 1, 0).place.Rx
+		out := make([]uint32, 256)
+		for _, room := range []int{burst - 1, burst, 2*burst + 1, 64, 100} {
+			c.rx[0].give, c.rx[0].asked = 256, 0
+			n, _, f := q.Receive(out[:room])
+			if f != nil || n != room-room%burst || c.rx[0].asked != room/burst {
+				t.Errorf("%d at a time, room for %d: %d packets with %d bursts, %v", burst, room, n, c.rx[0].asked, f)
+			}
+			if f := a.Release(out[:n]); f != nil {
+				t.Fatal(f)
+			}
+		}
+		// Three packets less are a full burst, and four are not.
+		c.rx[0].give, c.rx[0].asked, c.rx[0].short = many, 0, []int{burst - 3, burst - 4, burst}
+		if n, _, f := q.Receive(out); f != nil || n != 2*burst-7 || c.rx[0].asked != 2 {
+			t.Errorf("%d at a time: %d packets with %d bursts, %v", burst, n, c.rx[0].asked, f)
+		} else if f := a.Release(out[:n]); f != nil {
+			t.Fatal(f)
+		}
+		sound(t, a)
+		ends(t, a, c)
+	}
+	a := packetArena(t, 64)
+	for _, burst := range []int{-8, 4, 12, 31, 40, 64} {
+		if _, err := a.Book(3, Booking{Rx: 1, RxMost: 1, Burst: burst}); err == nil || !strings.Contains(err.Error(), "in steps of 8") {
+			t.Errorf("%d at a time: %v", burst, err)
+		}
+	}
+	ends(t, a)
 }
 
 // A burst that lacks up to three packets is not the end of what waits. mlx5 gives such ones.

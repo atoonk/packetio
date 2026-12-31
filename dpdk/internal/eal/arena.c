@@ -47,6 +47,7 @@ struct pio_arena {
 static __thread struct {
 	uint32_t n, doing;
 	uint16_t port;
+	uint8_t lacked; /* in this receive the driver wanted more buffers than there were */
 	uint32_t place[PIO_HOLD_MOST];
 	struct pio_arena *a[PIO_HOLD_MOST];
 } hold;
@@ -192,7 +193,10 @@ static inline void set_level(struct pio_arena *a, uint32_t level)
 /* Whether the driver that is being called may free what this owner has. It must be a queue of its own port.
  * A burst only gives back what its kind of queue had: one that sends has no business with a receive ring, so
  * what it takes from there was freed before, and has been taken since. The calls that set up, stop or close a
- * port free both. */
+ * port free both.
+ *
+ * And a receive that lacked buffers has none to give back. In mlx5 the recovery from an error of the card does,
+ * and gives back a wrong one, that the card may still write to. */
 static inline int may_free(const struct pio_arena *a, int h, uint32_t owner)
 {
 	const uint32_t place = hold.place[h];
@@ -202,7 +206,7 @@ static inline int may_free(const struct pio_arena *a, int h, uint32_t owner)
 	if (owner < PIO_OWNER_QUEUE || a->queue[owner].place != place)
 		return 0;
 	return hold.doing == PIO_DOING_SEND ? owner != a->at[place].rx :
-	       hold.doing == PIO_DOING_RECEIVE ? owner == a->at[place].rx : 1;
+	       hold.doing == PIO_DOING_RECEIVE ? owner == a->at[place].rx && !hold.lacked : 1;
 }
 
 /* The driver frees. In an arena that has ended the frames stay wherever they are: nobody may
@@ -308,8 +312,10 @@ int pio_arena_dequeue(struct rte_mempool *mp, void **obj, unsigned n)
 		ends_here(a, PIO_FAULT_OVER, PIO_NO_FRAME);
 		return -ENOENT;
 	}
-	if (unlikely(a->level < n))
+	if (unlikely(a->level < n)) {
+		hold.lacked = 1;
 		return -ENOENT;
+	}
 	while (n > 0) {
 		const uint32_t k = RTE_MIN(n, (uint32_t)RTE_DIM(frames));
 
@@ -550,7 +556,7 @@ static __rte_always_inline int gone(struct pio_arena *a, uintptr_t life, uint64_
 
 static inline struct pio_arena_result failed(uint64_t fault) { return (struct pio_arena_result){ .fault = fault }; }
 
-_Static_assert(PIO_ARENA_BURST % 8 == 0, "or a driver may never give all it is asked for");
+_Static_assert(PIO_ARENA_STEP % 8 == 0 && PIO_ARENA_BURST % PIO_ARENA_STEP == 0, "or a driver may never give all it is asked for");
 
 /* As pio_checksums in burst.c, for the copying queues. */
 static inline uint16_t checksums(uint64_t flags)
@@ -654,23 +660,25 @@ static __rte_always_inline int received(struct pio_arena *a, struct pio_arena_rx
 	return likely(i == got) ? (int)n : -1;
 }
 
-struct pio_arena_result pio_arena_receive(struct pio_arena_rx *q, uint32_t *frames, uint32_t most)
+static __rte_always_inline struct pio_arena_result bursts(struct pio_arena_rx *q, uint32_t *frames, uint32_t most,
+							  const uint32_t burst)
 {
 	struct rte_mbuf *mbufs[PIO_ARENA_BURST];
 	struct pio_arena *a = q->a;
 	struct pio_arena_result r = { .fault = begin(a, q->place, PIO_DOING_RECEIVE, q->port) };
-	uint32_t got = PIO_ARENA_BURST;
+	uint32_t got = burst;
 	int k;
 
 	if (unlikely(r.fault))
 		return r;
 	if (unlikely(gone(a, q->life, q->was)))
 		return failed(pio_hold_end());
+	hold.lacked = 0;
 	/* A burst that lacks no more than three packets does not mean that no more wait: the vector functions of
 	 * mlx5 give out what the card has compressed in fours, and leave the rest of a burst that ends between. */
-	for (; got > PIO_ARENA_BURST - 4 && most >= PIO_ARENA_BURST; most -= got) {
-		got = rte_eth_rx_burst(q->port, q->queue, mbufs, PIO_ARENA_BURST);
-		if (unlikely(got > PIO_ARENA_BURST))
+	for (; got > burst - 4 && most >= burst; most -= got) {
+		got = rte_eth_rx_burst(q->port, q->queue, mbufs, burst);
+		if (unlikely(got > burst))
 			ends_here(a, PIO_FAULT_COUNT, PIO_NO_FRAME);
 		if (unlikely(pio_arena_fault(a)))
 			break;
@@ -687,6 +695,12 @@ struct pio_arena_result pio_arena_receive(struct pio_arena_rx *q, uint32_t *fram
 	}
 	r.fault = pio_hold_end();
 	return unlikely(r.fault) ? failed(r.fault) : r;
+}
+
+/* The usual burst is a constant for the compiler. */
+struct pio_arena_result pio_arena_receive(struct pio_arena_rx *q, uint32_t *frames, uint32_t most)
+{
+	return q->burst == PIO_ARENA_BURST ? bursts(q, frames, most, PIO_ARENA_BURST) : bursts(q, frames, most, q->burst);
 }
 
 /* Takes the frames of n packets from the caller for a queue, and has their mbufs in mbufs. It returns n,

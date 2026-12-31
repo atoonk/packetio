@@ -86,7 +86,7 @@ enum {
 	PIO_FAULT_BUSY,      /* two calls held the arena at once */
 	PIO_FAULT_OVER,      /* a queue has more than was booked for it */
 	PIO_FAULT_ALIEN,     /* a driver came with what is not one of the arena's frames */
-	PIO_FAULT_EXTRA,     /* a driver freed a frame that it did not have, or not in this call */
+	PIO_FAULT_EXTRA,     /* a driver freed a frame that it did not have, or not in this call, or when it lacked some */
 	PIO_FAULT_MISSING,   /* a port is closed and has not freed everything */
 	PIO_FAULT_CENSUS,    /* the frames do not add up */
 	PIO_FAULT_RETIRED,   /* Go's decision */
@@ -170,9 +170,10 @@ uint64_t pio_hold_end(void);
  * With a fault nothing of the call counts, and no frame may be used again. The owners, the counts and the stack
  * still agree after one, and say who has which frame. */
 
-/* Packets that a driver is asked for at once, never fewer. Some drivers round what they are asked for down to a
- * multiple of 4 or 8, and would give nothing for less. */
+/* Packets that a driver is asked for at once, at most. A queue may ask for fewer, but only for a multiple of
+ * PIO_ARENA_STEP: some drivers round what they are asked for down to a multiple of 4 or 8. */
 #define PIO_ARENA_BURST 32
+#define PIO_ARENA_STEP  8
 /* The shortest packet that every driver sends. For i40e and ice a shorter one is malicious, and stops the queue. */
 #define PIO_ARENA_LEAST 17
 #define PIO_ARENA_BATCH 256 /* packets that are sent at once, at most */
@@ -202,6 +203,7 @@ struct pio_arena_rx {
 	uint8_t owner;
 	uint8_t checksums; /* whether each entry says what the card found */
 	uint16_t tag;      /* for each packet that is received */
+	uint16_t burst;    /* packets that the driver is asked for at once */
 	uintptr_t life;    /* what pio_port_lives returns, or 0. As a pointer Go would look at the queue in every call */
 	uint64_t was;
 	uint64_t dropped;  /* packets that were not one buffer with something in it. Of a call with a fault those that

@@ -251,8 +251,8 @@ func (d *Device) ArenaTx(i int) *ArenaTx {
 }
 
 // Receive returns the frames of packets that have arrived, and how many bytes the packets have together. It does
-// not wait. It asks the driver for ReceiveBurst packets at a time while there is room for as many, and with less room
-// than that it is an error.
+// not wait. It asks the driver for ReceiveBurst packets at a time, or fewer where its driver is better off with that, while
+// there is room for as many. With room for less than ReceiveBurst it is an error.
 //
 // After an error nothing was received. If [Arena.Err] is nil the program goes on having its frames, for example when
 // only this device is closed. Otherwise no frame may be used any more.

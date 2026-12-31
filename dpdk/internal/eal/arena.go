@@ -5,6 +5,7 @@ package eal
 /*
 #include <stdlib.h>
 #include "shim.h"
+#include <rte_version.h>
 #include "arena.h"
 */
 import "C"
@@ -277,6 +278,7 @@ type Booking struct {
 	Tx, TxQueue, TxMost int
 	Longest             int  // packet that the port sends, or 0 if any is right that is in its frame
 	Checksums           bool // the receive queue passes on what the card says about them
+	Burst               int  // packets the driver is asked for at once, or 0 for PacketBurst
 }
 
 // Place is a port's place in an arena, with the queues that it has there. Rx is nil if it has none.
@@ -301,6 +303,13 @@ func (a *Arena) Book(p Port, b Booking) (*Place, error) {
 	if b.Rx < 0 || b.Rx > 1 || b.Tx < 0 || b.Rx+b.Tx == 0 || b.Rx == 1 && b.RxMost < 1 {
 		return nil, fmt.Errorf("dpdk: a port has at most one receive queue in an arena, and some queue, and not "+
 			"%d receive queues of %d buffers and %d send queues", b.Rx, b.RxMost, b.Tx)
+	}
+	burst := b.Burst
+	if burst == 0 {
+		burst = PacketBurst
+	}
+	if burst < 0 || burst > PacketBurst || burst%C.PIO_ARENA_STEP != 0 {
+		return nil, fmt.Errorf("dpdk: a driver is asked for %d packets at most, in steps of %d, and not for %d", PacketBurst, C.PIO_ARENA_STEP, burst)
 	}
 	if a.c == nil {
 		return nil, a.gone()
@@ -346,7 +355,8 @@ func (a *Arena) Book(p Port, b Booking) (*Place, error) {
 	a.mu.Unlock()
 	if b.Rx == 1 {
 		place.Rx = &ArenaRx{arenaQueue: arenaQueue{a: a, port: p, number: b.RxQueue, owner: uint8(rx)},
-			c: C.struct_pio_arena_rx{a: a.c, place: C.uint32_t(n), port: C.uint16_t(p), queue: C.uint16_t(b.RxQueue), owner: rx, life: life, was: was}}
+			c: C.struct_pio_arena_rx{a: a.c, place: C.uint32_t(n), port: C.uint16_t(p), queue: C.uint16_t(b.RxQueue), owner: rx,
+				burst: C.uint16_t(burst), life: life, was: was}}
 		if b.Checksums {
 			place.Rx.c.checksums = 1
 		}
@@ -438,6 +448,11 @@ func (a *Arena) freeMemory(mp unsafe.Pointer, c *C.struct_pio_arena) error {
 
 // SIMDBits is the widest vector that a driver may use.
 func SIMDBits() int { return int(C.pio_simd_bits()) }
+
+// Version is that of the DPDK that runs: year, month and minor.
+func Version() [3]int {
+	return [3]int{int(C.rte_version_year()), int(C.rte_version_month()), int(C.rte_version_minor())}
+}
 
 // HoldMost is how many arenas a port can use.
 const HoldMost = C.PIO_HOLD_MOST

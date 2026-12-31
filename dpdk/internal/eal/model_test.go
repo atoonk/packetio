@@ -66,7 +66,8 @@ func TestArenaAgainstAModel(t *testing.T) {
 	for _, m := range []struct{ name, is, becomes string }{
 		{"a driver may free any queue's", "owner < PIO_OWNER_QUEUE || a->queue[owner].place != place", "owner < PIO_OWNER_QUEUE"},
 		{"a send may free the receive ring", "owner != a->at[place].rx", "1"},
-		{"a receive may free what was sent", "owner == a->at[place].rx : 1", "1 : 1"},
+		{"a receive may free what was sent", "owner == a->at[place].rx && !hold.lacked : 1", "!hold.lacked : 1"},
+		{"a receive may free when it lacks buffers", " && !hold.lacked", ""},
 		{"it may deliver any queue's", "a->owner[f] != q->owner)) {\n\t\t\tends_here(a, PIO_FAULT_GAVE", "a->owner[f] < PIO_OWNER_QUEUE)) {\n\t\t\tends_here(a, PIO_FAULT_GAVE"},
 		{"it may take one more", "a->queue[rx].most - a->queue[rx].out < n", "a->queue[rx].most + 1 - a->queue[rx].out < n"},
 		{"a refused batch keeps a frame", "k < i; k++)\n\t\t\ta->owner[frames[k]] = PIO_OWNER_CALLER", "k + 1 < i; k++)\n\t\t\ta->owner[frames[k]] = PIO_OWNER_CALLER"},

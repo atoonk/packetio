@@ -16,7 +16,7 @@ import (
 	"github.com/atoonk/packetio/internal/pool"
 )
 
-// PacketBurst is the room that Receive needs for each burst, and PacketBatch the most that Send sends.
+// PacketBurst is the room that Receive needs, and the longest burst, and PacketBatch the most that Send sends.
 const (
 	PacketBurst = C.PIO_ARENA_BURST
 	PacketBatch = C.PIO_ARENA_BATCH
@@ -85,7 +85,7 @@ type ArenaTx struct {
 
 // Receive returns the frames of packets, and how many bytes the packets have together, until the driver has
 // fewer than a burst left or as many packets came as there is room for, with those that were dropped.
-// So with room for less than PacketBurst it does nothing, and the driver gets no new buffers either. Packets says
+// So with room for less than a burst it does nothing, and the driver gets no new buffers either. Packets says
 // where in its frame each packet is.
 func (q *ArenaRx) Receive(frames []uint32) (n int, bytes uint64, f *Fault) {
 	if q.closed.Load() {

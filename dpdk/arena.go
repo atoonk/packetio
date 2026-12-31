@@ -107,12 +107,13 @@ func arenaOn(arch, driver string, iovaMode int) error {
 
 // booking is what a use needs: what the driver may have to receive into, and full send rings. The numbers
 // of its queues on the port start at rxQueue and txQueue.
-func (u arenaUse) booking(cfg config, rxQueue, txQueue int) eal.Booking {
+func (u arenaUse) booking(cfg config, driver string, rxQueue, txQueue int) eal.Booking {
 	return eal.Booking{
 		Rx: u.rx, RxQueue: rxQueue, RxMost: cfg.rxDepth + driverAhead,
 		Tx: u.tx, TxQueue: txQueue, TxMost: cfg.txDepth,
 		Longest:   cfg.mtu + tagsAndHeader,
 		Checksums: cfg.checksums,
+		Burst:     arenaDrivers[driver].burst,
 	}
 }
 
@@ -273,6 +274,9 @@ func (d *Device) openOnArenas(di eal.DevInfo) error {
 	if err := arenaVariant(d.info.Driver, d.devargs, eal.SIMDBits(), d.cfg.frameSize); err != nil {
 		return err
 	}
+	if err := vectorsFixed(d.info.Driver, d.devargs, eal.Version()); err != nil {
+		return err
+	}
 	if len(cfg.arenas) > eal.HoldMost {
 		return fmt.Errorf("dpdk: a device can use %d arenas, and this is %d", eal.HoldMost, len(cfg.arenas))
 	}
@@ -298,7 +302,7 @@ func (d *Device) openOnArenas(di eal.DevInfo) error {
 	rx, tx = 0, 0
 	for i, u := range cfg.arenas {
 		err := failAt(fmt.Sprintf("attach %d", i), u.arena.layout.Stride)
-		b := u.booking(cfg, rx, tx)
+		b := u.booking(cfg, d.info.Driver, rx, tx)
 		var place *eal.Place
 		if err == nil {
 			place, err = u.arena.attach(d.port, b)
@@ -438,6 +442,10 @@ func arenaFits(cfg config, di eal.DevInfo) error {
 	if least := refill + eal.PacketBurst; refill > 0 && cfg.rxQueues > 0 && cfg.rxDepth < least {
 		return fmt.Errorf("dpdk: a receive queue of %d, and with fewer than %d %s may never refill it; raise WithRxDepth",
 			cfg.rxDepth, least, di.Driver)
+	}
+	if least := arenaDrivers[di.Driver].least; cfg.txQueues > 0 && cfg.txDepth < least {
+		return fmt.Errorf("dpdk: a send queue of %d, and %s makes it longer if it has fewer than %d; raise WithTxDepth",
+			cfg.txDepth, di.Driver, least)
 	}
 	has := newLayout(cfg.frameSize, true).MaxPacket() / unit * unit
 	if need := cfg.mtu + arenaHeaders; cfg.rxQueues > 0 && need > has {
