@@ -224,8 +224,9 @@ come back when the queue is given more to send. A queue that sends nothing keeps
   copy instead, close what is open and open all the devices with `WithQueues(1)` in place of `WithArenas`,
   and see "Copy packets in and out". Intel cards with the igb and ixgbe drivers can. Those with i40e and ice
   (X710, E810) can if you give `NewArena` the option `WithEALArgs("--force-max-simd-bitwidth=128")`. That
-  holds for all devices of the process. Intel's igc and iavf, Mellanox, Broadcom and virtio cannot. Only the
-  X550 was tried with real traffic; the others are allowed because their source was read, in DPDK 23.11.
+  holds for all devices of the process. Mellanox cards (`mlx5_pci`) can with DPDK 23.11.4, 24.11.2, 25.03 or a later one of
+  these. Intel's igc and iavf, Broadcom and virtio cannot. Only the X550 and a ConnectX-6 Lx were tried with real
+  traffic; the others are allowed because their source was read, in DPDK 23.11.
 
 What the example does not show:
 

@@ -191,7 +191,7 @@ static void two_workers(void)
 			m->buf_addr = m + 1;
 			rte_mbuf_refcnt_set(m, 1);
 		}
-		w->rx = (struct pio_arena_rx){ .a = &w->a, .queue = i, .owner = RX };
+		w->rx = (struct pio_arena_rx){ .a = &w->a, .queue = i, .owner = RX, .burst = PIO_ARENA_BURST };
 		w->tx = (struct pio_arena_tx){ .a = &w->a, .queue = i, .owner = RX + 1, .longest = UINT16_MAX };
 		rxq[i] = txq[i] = w;
 	}

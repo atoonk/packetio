@@ -159,6 +159,25 @@ static void to_pool(uint32_t f)
 
 enum { SENDING, RECEIVING, OTHER };
 
+/* What a receive does wrong, or unusually. */
+enum rx_trick {
+	RX_FINE, RX_FREES_ITS_RING, RX_FREES_AGAIN, RX_GIVES_FREE, RX_GIVES_OTHER_PORTS, RX_GIVES_TWICE, RX_GIVES_CALLERS,
+	RX_GIVES_SENT, RX_GIVES_ALIEN, RX_LOSES, RX_TAKES_TOO_MANY, RX_CHAIN, RX_CHAIN_LIES, RX_SHARED, RX_EMPTY, RX_EXTERNAL,
+	RX_TOO_LONG, RX_OTHER_POOL, RX_COUNTS_WRONG, RX_CALLS_BACK, RX_THREAD, RX_LINK, RX_LONGER, RX_ALL_EMPTY, RX_OTHER_BUFFER,
+	RX_FREES_SHARED, RX_LACKS_AND_FREES
+};
+
+static struct {
+	enum rx_trick trick;
+	uint32_t packets, refill;
+	struct list delivered; /* what the caller is to get */
+	uint32_t dropped;
+	uint64_t bytes;
+	uint32_t asked;
+	int lacked;     /* it wanted more buffers than there were */
+	uint32_t after; /* how often it was asked again after a fault */
+} receiving;
+
 /* What is wrong with an mbuf, by the table in arena.h. */
 static uint32_t odd_mbuf(const struct rte_mbuf *m, int several)
 {
@@ -184,7 +203,7 @@ static void gives(int port, int doing, struct rte_mbuf **m, uint32_t n)
 
 		if (f == PIO_NO_FRAME)
 			ends(PIO_FAULT_ALIEN, f);
-		else if ((doing != SENDING && has[f] == RX + port) ||
+		else if ((doing != SENDING && has[f] == RX + port && !(doing == RECEIVING && receiving.lacked)) ||
 			 (doing != RECEIVING && has[f] >= TX && (has[f] - TX) / SENDS == port)) {
 			if (odd_mbuf(m[i], 0))
 				ends(odd_mbuf(m[i], 0), f);
@@ -214,6 +233,7 @@ static int takes(int port, int doing, uint32_t n)
 	if (!fault.reason && count(RX + port) + n > depth + ahead)
 		ends(PIO_FAULT_OVER, PIO_NO_FRAME);
 	if (fault.reason || stack.n < n) {
+		receiving.lacked = 1;
 		if (rc == 0)
 			wrong("the driver got %u buffers that it must not have", n);
 		return 0;
@@ -249,24 +269,6 @@ static void on_another_thread(struct rte_mbuf *m)
 	pthread_join(t, NULL);
 	ends(PIO_FAULT_FREE, PIO_NO_FRAME);
 }
-
-/* What a receive does wrong, or unusually. */
-enum rx_trick {
-	RX_FINE, RX_FREES_ITS_RING, RX_FREES_AGAIN, RX_GIVES_FREE, RX_GIVES_OTHER_PORTS, RX_GIVES_TWICE, RX_GIVES_CALLERS,
-	RX_GIVES_SENT, RX_GIVES_ALIEN, RX_LOSES, RX_TAKES_TOO_MANY, RX_CHAIN, RX_CHAIN_LIES, RX_SHARED, RX_EMPTY, RX_EXTERNAL,
-	RX_TOO_LONG, RX_OTHER_POOL, RX_COUNTS_WRONG, RX_CALLS_BACK, RX_THREAD, RX_LINK, RX_LONGER, RX_ALL_EMPTY, RX_OTHER_BUFFER,
-	RX_FREES_SHARED
-};
-
-static struct {
-	enum rx_trick trick;
-	uint32_t packets, refill;
-	struct list delivered; /* what the caller is to get */
-	uint32_t dropped;
-	uint64_t bytes;
-	uint32_t asked;
-	uint32_t after; /* how often it was asked again after a fault */
-} receiving;
 
 /* What the arena makes of a buffer that a receive delivered. */
 static void delivered(int port, struct rte_mbuf *m)
@@ -317,6 +319,8 @@ static uint16_t card_rx(void *queue, struct rte_mbuf **m, uint16_t n)
 	enum rx_trick trick = receiving.trick;
 	uint32_t k = 0, f, more = 0;
 
+	if (n != rx[port].burst)
+		wrong("the driver was asked for %u packets, and it should be %u", n, rx[port].burst);
 	receiving.asked++;
 	receiving.after += fault.reason != 0;
 	receiving.trick = RX_FINE;
@@ -411,6 +415,10 @@ static uint16_t card_rx(void *queue, struct rte_mbuf **m, uint16_t n)
 			rte_mbuf_refcnt_set(mbuf(ring[port].f[0]), 2);
 			give(port, RECEIVING, shift(&ring[port]));
 		}
+		break;
+	case RX_LACKS_AND_FREES:
+		if (ring[port].n > 0 && !takes(port, RECEIVING, stack.n + 1))
+			give(port, RECEIVING, ring[port].f[0]);
 		break;
 	case RX_LONGER:
 		if (last)
@@ -661,13 +669,13 @@ static void receive(int port, uint32_t packets, uint32_t refill, enum rx_trick t
 	receiving.packets = packets;
 	receiving.refill = refill;
 	receiving.trick = trick;
-	receiving.delivered.n = receiving.dropped = receiving.after = receiving.asked = 0;
+	receiving.lacked = receiving.delivered.n = receiving.dropped = receiving.after = receiving.asked = 0;
 	receiving.bytes = 0;
 	r = pio_arena_receive(&rx[port], got, most);
 	n = r.n;
 	result(r);
 	/* It goes on after a burst that lacks three packets at most, and only with room for a whole one. */
-	if (receiving.asked && (receiving.asked - 1) * (PIO_ARENA_BURST - 3) + PIO_ARENA_BURST > most)
+	if (receiving.asked && (receiving.asked - 1) * (rx[port].burst - 3u) + rx[port].burst > most)
 		wrong("with room for %u the driver was asked %u times", most, receiving.asked);
 	if (fault.reason) {
 		if (receiving.after)
@@ -680,7 +688,7 @@ static void receive(int port, uint32_t packets, uint32_t refill, enum rx_trick t
 		wrong("%lu bytes, and it should be %lu", r.bytes, receiving.bytes);
 	if (rx[port].dropped - dropped != receiving.dropped)
 		wrong("%lu dropped, and it should be %u", rx[port].dropped - dropped, receiving.dropped);
-	if (there > 0 && most >= PIO_ARENA_BURST && n + receiving.dropped == 0)
+	if (there > 0 && most >= rx[port].burst && n + receiving.dropped == 0)
 		wrong("%u packets are there, and none came", there);
 	for (uint32_t i = 0; i < n; i++) {
 		if (a->packet[got[i]].offset != RTE_PKTMBUF_HEADROOM || a->packet[got[i]].length < LENGTH)
@@ -840,7 +848,8 @@ static void begins(uint32_t n, uint32_t d, uint32_t more)
 			wrong("port %d has place %d", port, place);
 		freed[port] = PIO_NO_FRAME;
 		ring[port].n = 0;
-		rx[port] = (struct pio_arena_rx){ .a = a, .place = place, .port = port, .owner = r };
+		rx[port] = (struct pio_arena_rx){ .a = a, .place = place, .port = port, .owner = r,
+						 .burst = port == 0 ? PIO_ARENA_BURST : PIO_ARENA_BURST / 2 };
 		for (int q = 0; q < SENDS; q++) {
 			sent[port][q].n = 0;
 			tx[port][q] = (struct pio_arena_tx){ .a = a, .place = place, .port = port, .queue = q, .owner = t[q],
@@ -894,7 +903,7 @@ static void finishes(int forgets)
 
 /* The steps that are no trick come first, HONEST of them. */
 #define HONEST 14
-#define SENDER  (HONEST + 25) /* the first trick of a send, after those of a receive */
+#define SENDER  (HONEST + 26) /* the first trick of a send, after those of a receive */
 #define MISTAKE (SENDER + 16) /* the first of the others */
 #define STEPS   (MISTAKE + 21)
 

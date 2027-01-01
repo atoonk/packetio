@@ -1436,6 +1436,14 @@ func TestArenaVariants(t *testing.T) {
 		{"net_i40e", "0000:01:00.0", 128, ""},
 		{"net_i40e", "0000:01:00.0", 256, "force-max-simd-bitwidth=128"},
 		{"net_ixgbe", "0000:01:00.0", 512, ""},
+		{"mlx5_pci", "0000:01:00.0", 512, ""},
+		{"mlx5_pci", "0000:01:00.0", 128, ""},
+		{"mlx5_pci", "0000:01:00.0", 64, "rx_vec_en=0"},
+		{"mlx5_pci", "0000:01:00.0,rx_vec_en=0", 64, ""},
+		{"mlx5_pci", "0000:01:00.0,rx_vec_en=0,rx_vec_en=1", 64, "rx_vec_en=0"},
+		{"mlx5_pci", "0000:01:00.0,mr_ext_memseg_en=0", 512, "single pages"},
+		{"mlx5_pci", "0000:01:00.0,mr_mempool_reg_en=0", 512, "single pages"},
+		{"mlx5_pci", "0000:01:00.0,mr_mempool_reg_en=1", 512, ""},
 		{"net_null", "net_null0", 512, ""},
 		{"net_null", "net_null0,size=1728,copy=1", 256, ""},
 		{"net_null", "net_null0,copy=1,size=1729", 256, "have room for 1728"},
@@ -1455,6 +1463,27 @@ func TestArenaVariants(t *testing.T) {
 		t.Errorf("packets that are longer than a buffer: %v, %v", d, err)
 	}
 	whole(t, a)
+}
+
+// Some releases of DPDK have an mlx5 that must not receive into an arena with vectors.
+func TestArenaMlx5Release(t *testing.T) {
+	for v, ok := range map[[3]int]bool{
+		{23, 11, 0}: false, {23, 11, 3}: false, {23, 11, 4}: true, {23, 11, 7}: true, {24, 3, 0}: false, {24, 7, 4}: false,
+		{24, 11, 1}: false, {24, 11, 2}: true, {25, 3, 0}: true, {26, 11, 0}: true,
+	} {
+		if err := vectorsFixed("mlx5_pci", "0000:01:00.0", v); (err == nil) != ok {
+			t.Errorf("%v: %v", v, err)
+		}
+		if err := vectorsFixed("mlx5_pci", "0000:01:00.0,rx_vec_en=0", v); err != nil {
+			t.Errorf("%v without vectors: %v", v, err)
+		}
+		if err := vectorsFixed("net_ixgbe", "0000:01:00.0", v); err != nil {
+			t.Errorf("%v with another card: %v", v, err)
+		}
+	}
+	if v := eal.Version(); v[0] < 23 {
+		t.Errorf("DPDK %v", v)
+	}
 }
 
 // A failed Open leaves the device up with its arguments, and the next one with others would not get what it asks for.
@@ -1542,7 +1571,7 @@ func TestArenaDrivers(t *testing.T) {
 		{"net_memif", "thread of its own"},
 		{"net_bnxt", "thread of its own"},
 		{"net_bonding", "order"},
-		{"mlx5_pci", "two cards"},
+		{"mlx5_pci", ""},
 		{"net_ring", "sender's"},
 		{"net_new", "not been read"},
 		{"", "not been read"},
@@ -1566,6 +1595,20 @@ func TestArenaDriversAreComplete(t *testing.T) {
 		}
 		if d.refused == "" && name != "net_null" && d.refill == 0 {
 			t.Errorf("%s: a card, and when does it refill?", name)
+		}
+	}
+}
+
+// How many packets a driver is asked for at a time is in the table, and it is as long as ever for one that says nothing.
+func TestArenaBurst(t *testing.T) {
+	for driver, want := range map[string]int{"mlx5_pci": 16, "net_null": 0} {
+		if b := (arenaUse{rx: 1, tx: 1}).booking(config{rxDepth: 1024, txDepth: 1024}, driver, 0, 0); b.Burst != want {
+			t.Errorf("%s: %d, want %d", driver, b.Burst, want)
+		}
+	}
+	for name, d := range arenaDrivers {
+		if d.burst < 0 || d.burst > eal.PacketBurst || d.burst%8 != 0 {
+			t.Errorf("%s: %d packets at a time", name, d.burst)
 		}
 	}
 }
@@ -1595,6 +1638,12 @@ func TestArenaFitsTheCard(t *testing.T) {
 		{"net_ixgbe", 2048, 994, 1024, 1024, ""},
 		{"net_ixgbe", 2048, 995, 1024, 1024, "WithFrameSize"},
 		{"net_i40e", 2048, 1500, 1024, 1024, ""},
+		// It uses the buffer to the last byte: 1728 less the 30 of the headers.
+		{"mlx5_pci", 2048, 1698, 1024, 1024, ""},
+		{"mlx5_pci", 2048, 1699, 1024, 1024, "WithFrameSize"},
+		{"mlx5_pci", 4096, 1500, 64, 1024, "fewer than 96"},
+		{"mlx5_pci", 4096, 1500, 1024, 32, "fewer than 64"},
+		{"mlx5_pci", 4096, 1500, 1024, 64, ""},
 		// The driver takes these rings, and refills them only when more than 32 or 64 buffers are missing.
 		{"net_e1000_igb", 4096, 1500, 32, 1024, "fewer than 64 net_e1000_igb may never refill"},
 		{"net_e1000_igb", 4096, 1500, 64, 1024, ""},
@@ -1689,7 +1738,7 @@ func TestArenaSmallestGoesOn(t *testing.T) {
 				whole(t, u.arena)
 			}
 			u.arena = anArena(t, frames)
-			place, _ = u.arena.attach(port, u.booking(cfg, 0, 0))
+			place, _ = u.arena.attach(port, u.booking(cfg, "net_null", 0, 0))
 		}
 		a := u.arena.mem
 		cards := make([]*lazy, c.queues)
@@ -1733,7 +1782,7 @@ func TestArenaSmallestGoesOn(t *testing.T) {
 		}); f != nil {
 			t.Fatal(f)
 		}
-		if err := u.arena.detach(port, place, u.booking(cfg, 0, 0), nil); err != nil {
+		if err := u.arena.detach(port, place, u.booking(cfg, "net_null", 0, 0), nil); err != nil {
 			t.Fatal(err)
 		}
 		whole(t, u.arena)
