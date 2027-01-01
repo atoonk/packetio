@@ -1019,6 +1019,49 @@ static void busy(void)
 	compare();
 }
 
+/* ------------------------------------------------------------ two things alone */
+
+/* The frame of an address, against a division: for every stride, at each edge of a frame, and far outside. */
+static void frames_start_where(void)
+{
+	for (uint64_t stride = 512 + 128; stride <= 65536 + 1024; stride += 64) {
+		const struct pio_arena b = { .first = (1ull << 40) + 128, .inv = UINT64_MAX / stride + 1, .stride = (uint32_t)stride,
+					     .frames = 1u << 24 };
+
+		for (uint64_t i = 0; i < 400; i++) {
+			const uint64_t f = i < 3 ? i : i < 6 ? b.frames + 2 - i : i < 200 ? below(b.frames) : (uint64_t)below(UINT32_MAX) << 30;
+			const int64_t by[] = { 0, 1, 8, 64, (int64_t)stride / 2, (int64_t)stride - 64, (int64_t)stride - 1, -1 };
+
+			for (uint32_t k = 0; k < RTE_DIM(by); k++) {
+				const uint64_t off = f * stride + (uint64_t)by[k];
+				const uint64_t is = frame_of(&b, (const void *)(uintptr_t)(b.first + off));
+				const int in = off % stride == 0 && off / stride < b.frames;
+
+				if (in ? is != off / stride : is < b.frames)
+					wrong("%lu bytes from the first of frames %lu apart is frame %lu", off, stride, is);
+			}
+		}
+	}
+}
+
+/* A driver takes more than a burst, and one of them is not free: the others go back, in their order. */
+static void a_refill_goes_back(void)
+{
+	void *m[100];
+	uint32_t f;
+
+	begins(400, 70, RTE_DIM(m));
+	f = a->stack[a->level - 71];
+	a->owner[f] = 0;
+	has[f] = NOBODY;
+	pio_hold_begin(&(struct pio_arena *){ a }, &rx[0].place, 1, PIO_DOING_START, 0);
+	if (pio_arena_dequeue(&pool, m, RTE_DIM(m)) == 0)
+		wrong("the driver got a buffer that is not free");
+	ends(PIO_FAULT_STACK, f);
+	returned(pio_hold_end());
+	compare();
+}
+
 int main(int argc, char **argv)
 {
 	static void *rxq[PORTS][1], *txq[PORTS][SENDS], *none[SENDS];
@@ -1043,6 +1086,8 @@ int main(int argc, char **argv)
 		ops->txq.data = txq[p];
 		ops->rxq.clbk = ops->txq.clbk = none;
 	}
+	frames_start_where();
+	a_refill_goes_back();
 	if (strcmp(argv[1], "all") == 0) {
 		uint64_t all = 1;
 

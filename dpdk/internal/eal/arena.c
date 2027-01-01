@@ -132,19 +132,39 @@ static inline struct rte_mbuf *mbuf_of(const struct pio_arena *a, uint32_t frame
 	return (struct rte_mbuf *)(uintptr_t)(a->first + frame * a->stride);
 }
 
-/* off / stride, without a division. inv is less than 1 too large, which makes no difference to an offset below
- * 2^64 / stride. For any other the number may be wrong, so frame_of looks where that frame is. */
-static inline uint64_t frame_at(const struct pio_arena *a, uint64_t off)
+/* What a loop over packets needs of the arena. It is a copy in the loop's own variables: an owner is a byte, and
+ * the compiler has to take it that storing one may change anything in memory, so it would load each of these
+ * again for every packet. */
+struct shape {
+	uint64_t first, inv;
+	uint32_t frames;
+	uint8_t *owner;
+	struct rte_mempool *mp;
+};
+
+static __rte_always_inline struct shape shape_of(const struct pio_arena *a)
 {
-	return (uint64_t)(((unsigned __int128)off * a->inv) >> 64);
+	return (struct shape){ .first = a->first, .inv = a->inv, .frames = a->frames, .owner = a->owner, .mp = a->mp };
 }
 
-/* The number of the frame whose mbuf this is, or one that is not below frames. */
+/* The number of the frame whose mbuf this is, or one that is not below frames.
+ *
+ * It is off / stride without a division. inv is 2^64 / stride rounded up, by less than 1. So off * inv has the
+ * quotient in its upper half, and in its lower one off % stride times inv and a little, which is less than inv
+ * only if nothing is left over. That holds for an offset below 2^64 / stride. The quotient of any larger one is
+ * not below frames. */
+static __rte_always_inline uint64_t frame_in(const struct shape *s, const void *mbuf)
+{
+	const unsigned __int128 p = (unsigned __int128)((uintptr_t)mbuf - s->first) * s->inv;
+
+	return likely((uint64_t)p < s->inv) ? (uint64_t)(p >> 64) : UINT64_MAX;
+}
+
 static inline uint64_t frame_of(const struct pio_arena *a, const void *mbuf)
 {
-	const uint64_t off = (uintptr_t)mbuf - a->first, f = frame_at(a, off);
+	const struct shape s = shape_of(a);
 
-	return likely(f * a->stride == off) ? f : UINT64_MAX;
+	return frame_in(&s, mbuf);
 }
 
 /* Whether refcnt or segs is not 1. They are next to each other, and one comparison does for both. */
@@ -157,12 +177,14 @@ static __rte_always_inline int not_alone(const struct rte_mbuf *m)
 }
 
 /* Whether anything is wrong with an mbuf, but for its owner and a packet's length: see the table in arena.h. */
-static __rte_always_inline int odd(const struct pio_arena *a, const struct rte_mbuf *m)
+static __rte_always_inline int odd_in(const struct rte_mempool *mp, const struct rte_mbuf *m)
 {
-	return not_alone(m) || m->next != NULL || m->pool != a->mp ||
+	return not_alone(m) || m->next != NULL || m->pool != mp ||
 	       ((m->ol_flags >> 56) & ((RTE_MBUF_F_EXTERNAL | RTE_MBUF_F_INDIRECT) >> 56)) ||
 	       m->buf_addr != (const void *)(m + 1);
 }
+
+static inline int odd(const struct pio_arena *a, const struct rte_mbuf *m) { return odd_in(a->mp, m); }
 
 /* The same, as a fault. With several what holds buffers together is not looked at. */
 static __rte_cold uint32_t odd_what(const struct pio_arena *a, const struct rte_mbuf *m, int several)
@@ -213,10 +235,11 @@ static inline int may_free(const struct pio_arena *a, int h, uint32_t owner)
  * use them again. written is whether the mbufs are: not yet while the mempool is built. */
 static __rte_always_inline int put(struct pio_arena *a, void *const *obj, unsigned n, const int written)
 {
+	const struct shape s = shape_of(a);
 	const int h = holding(a);
-	uint32_t from = 256, run = 0; /* whose the last frames were, and how many in a row. First nobody's */
+	uint32_t from = 256;    /* whose the last frames were. First nobody's */
+	size_t i, since = 0; /* and the first of them in a row */
 	uint32_t *stack;
-	unsigned i;
 
 	if (unlikely(h < 0)) {
 		end_arena(a, PIO_FAULT_FREE, 0, PIO_NO_PORT, PIO_NO_FRAME);
@@ -228,34 +251,33 @@ static __rte_always_inline int put(struct pio_arena *a, void *const *obj, unsign
 	/* One after another, so that a frame that is here twice is found the second time. That is also why there
 	 * is room: none of them was on the stack. */
 	for (i = 0; i < n; i++) {
-		const uint64_t f = frame_of(a, obj[i]);
+		const uint64_t f = frame_in(&s, obj[i]);
 		uint32_t owner;
 
-		if (unlikely(f >= a->frames)) {
+		if (unlikely(f >= s.frames)) {
 			ends_here(a, PIO_FAULT_ALIEN, f);
 			break;
 		}
-		owner = a->owner[f];
+		owner = s.owner[f];
 		if (unlikely(owner != from)) {
 			if (unlikely(!may_free(a, h, owner))) {
 				ends_here(a, PIO_FAULT_EXTRA, f);
 				break;
 			}
-			a->queue[from].out -= run;
+			a->queue[from].out -= (uint32_t)(i - since);
 			from = owner;
-			run = 0;
+			since = i;
 		}
-		if (unlikely(written && odd(a, obj[i]))) {
+		if (unlikely(written && odd_in(s.mp, obj[i]))) {
 			ends_odd(a, f);
 			break;
 		}
-		a->owner[f] = PIO_OWNER_POOL;
+		s.owner[f] = PIO_OWNER_POOL;
 		stack[i] = (uint32_t)f;
-		run++;
 	}
 	/* Those before a wrong one have come back. */
-	a->queue[from].out -= run;
-	set_level(a, a->level + i);
+	a->queue[from].out -= (uint32_t)(i - since);
+	set_level(a, a->level + (uint32_t)i);
 	return likely(i == n) ? 0 : -EPERM;
 }
 
@@ -292,8 +314,10 @@ int pio_arena_dequeue(struct rte_mempool *mp, void **obj, unsigned n)
 {
 	const uint16_t word[4] = { RTE_PKTMBUF_HEADROOM, 1, 1, RTE_MBUF_PORT_INVALID };
 	struct pio_arena *a = mp->pool_config;
+	const struct shape s = shape_of(a);
+	const uint64_t stride = a->stride;
 	const int h = holding(a);
-	uint32_t frames[64];
+	const uint32_t *top;
 	uint8_t rx;
 
 	if (unlikely(h < 0)) {
@@ -316,21 +340,24 @@ int pio_arena_dequeue(struct rte_mempool *mp, void **obj, unsigned n)
 		hold.lacked = 1;
 		return -ENOENT;
 	}
-	while (n > 0) {
-		const uint32_t k = RTE_MIN(n, (uint32_t)RTE_DIM(frames));
+	top = a->stack + a->level;
+	for (unsigned i = 0; i < n; i++) {
+		const uint32_t f = *--top; /* last in, first out */
+		struct rte_mbuf *m;
 
-		if (unlikely(pop(a, frames, k, rx) != 0))
+		if (unlikely(s.owner[f] != PIO_OWNER_POOL)) {
+			ends_here(a, PIO_FAULT_STACK, f);
+			while (i-- > 0) /* after a fault all are where they were */
+				s.owner[*++top] = PIO_OWNER_POOL;
 			return -ENOENT;
-		a->queue[rx].out += k;
-		for (uint32_t i = 0; i < k; i++) {
-			struct rte_mbuf *m = mbuf_of(a, frames[i]);
-
-			memcpy(&m->rearm_data, word, sizeof(word));
-			obj[i] = m;
 		}
-		obj += k;
-		n -= k;
+		s.owner[f] = rx;
+		m = (struct rte_mbuf *)(uintptr_t)(s.first + f * stride);
+		memcpy(&m->rearm_data, word, sizeof(word));
+		obj[i] = m;
 	}
+	a->queue[rx].out += n;
+	set_level(a, a->level - n);
 	return 0;
 }
 
@@ -620,13 +647,17 @@ static __rte_cold __rte_noinline int odd_packet(struct pio_arena *a, struct pio_
 static __rte_always_inline int received(struct pio_arena *a, struct pio_arena_rx *q, struct rte_mbuf **mbufs,
 					uint32_t got, uint32_t *frames, uint64_t *sum, const int ask)
 {
+	const struct shape s = shape_of(a);
+	struct pio_packet *const packet = a->packet;
+	const uint32_t buffer = a->buffer;
 	const uint16_t tag = q->tag;
+	const uint8_t owner = q->owner;
 	uint64_t bytes = 0;
 	uint32_t n = 0, i;
 
 	for (i = 0; i < got; i++) {
 		struct rte_mbuf *m = mbufs[i];
-		const uint64_t f = frame_of(a, m);
+		const uint64_t f = frame_in(&s, m);
 		uint32_t off, len;
 
 		if (i + 4 < got) {
@@ -634,29 +665,29 @@ static __rte_always_inline int received(struct pio_arena *a, struct pio_arena_rx
 			rte_prefetch0(&mbufs[i + 4]->next);
 		}
 		/* First of all, because until then m may point anywhere. */
-		if (unlikely(f >= a->frames)) {
+		if (unlikely(f >= s.frames)) {
 			ends_here(a, PIO_FAULT_ALIEN, f);
 			break;
 		}
-		if (unlikely(a->owner[f] != q->owner)) {
+		if (unlikely(s.owner[f] != owner)) {
 			ends_here(a, PIO_FAULT_GAVE, f);
 			break;
 		}
 		off = m->data_off;
 		len = m->data_len;
-		if (unlikely(odd(a, m) || m->pkt_len != len || len == 0 || off + len > a->buffer)) {
+		if (unlikely(odd_in(s.mp, m) || m->pkt_len != len || len == 0 || off + len > buffer)) {
 			if (odd_packet(a, q, m, (uint32_t)f) != 0)
 				break;
 			continue;
 		}
-		a->owner[f] = PIO_OWNER_CALLER;
-		a->packet[f] = (struct pio_packet){ .offset = (uint16_t)off, .length = (uint16_t)len, .tag = tag,
+		s.owner[f] = PIO_OWNER_CALLER;
+		packet[f] = (struct pio_packet){ .offset = (uint16_t)off, .length = (uint16_t)len, .tag = tag,
 						       .options = ask ? checksums(m->ol_flags) : 0 };
 		frames[n++] = (uint32_t)f;
 		bytes += len;
 	}
 	*sum += bytes;
-	a->queue[q->owner].out -= n;
+	a->queue[owner].out -= n;
 	return likely(i == got) ? (int)n : -1;
 }
 
@@ -703,65 +734,53 @@ struct pio_arena_result pio_arena_receive(struct pio_arena_rx *q, uint32_t *fram
 	return q->burst == PIO_ARENA_BURST ? bursts(q, frames, most, PIO_ARENA_BURST) : bursts(q, frames, most, q->burst);
 }
 
-/* Takes the frames of n packets from the caller for a queue, and has their mbufs in mbufs. It returns n,
- * or the number of the first packet that cannot be sent: then all of them are the caller's again. */
+/* Takes the frames of n packets from the caller for a queue, describes the packets to the driver, and has their
+ * mbufs in mbufs. It returns n, or the number of the first packet that cannot be sent, or that ended the arena.
+ * Then all of them are the caller's again. */
 static inline uint32_t claim(struct pio_arena *a, uint8_t owner, uint32_t longest, const uint32_t *frames,
-			     uint32_t n, struct rte_mbuf **mbufs)
+			     uint32_t n, struct rte_mbuf **mbufs, uint64_t *bytes)
 {
-	const uint32_t range = longest - PIO_ARENA_LEAST;
+	const struct shape s = shape_of(a);
+	const struct pio_packet *const packet = a->packet;
+	const uint64_t stride = a->stride;
+	const uint32_t buffer = a->buffer, range = longest - PIO_ARENA_LEAST;
+	uint64_t sum = 0;
 	uint32_t i;
 
 	for (i = 0; i < n; i++) {
 		const uint32_t f = frames[i];
+		struct rte_mbuf *m;
+		struct pio_packet p;
 
+		/* It may be no frame at all. Then it is a hint for nothing. */
+		if (i + 4 < n)
+			__builtin_prefetch((void *)(uintptr_t)(s.first + frames[i + 4] * stride), 1);
 		/* Whose it is comes first: only the caller's own entries say anything. */
-		if (unlikely(f >= a->frames || a->owner[f] != PIO_OWNER_CALLER)) {
+		if (unlikely(f >= s.frames || s.owner[f] != PIO_OWNER_CALLER)) {
 			ends_here(a, PIO_FAULT_SENT, f);
 			break;
 		}
-		if (unlikely(a->packet[f].length - (uint32_t)PIO_ARENA_LEAST > range ||
-			     (uint32_t)a->packet[f].offset + a->packet[f].length > a->buffer))
+		p = packet[f];
+		if (unlikely(p.length - (uint32_t)PIO_ARENA_LEAST > range || (uint32_t)p.offset + p.length > buffer))
 			break;
-		a->owner[f] = owner;
-		mbufs[i] = mbuf_of(a, f);
-		__builtin_prefetch(mbufs[i], 1);
-	}
-	if (unlikely(i < n))
-		for (uint32_t k = 0; k < i; k++)
-			a->owner[frames[k]] = PIO_OWNER_CALLER;
-	return i;
-}
-
-/* Describes the packets to the driver. After a fault all of them are the caller's again. */
-static inline int describe(struct pio_arena *a, const uint32_t *frames, uint32_t n, struct rte_mbuf **mbufs,
-			   uint64_t *bytes)
-{
-	uint64_t sum = 0;
-
-	uint32_t i;
-
-	for (i = 0; i < n; i++) {
-		const struct pio_packet p = a->packet[frames[i]];
-		struct rte_mbuf *m = mbufs[i];
-
-		if (unlikely(not_alone(m)))
+		m = (struct rte_mbuf *)(uintptr_t)(s.first + f * stride);
+		if (unlikely(not_alone(m))) {
+			ends_odd(a, f);
 			break;
+		}
+		s.owner[f] = owner;
+		mbufs[i] = m;
 		m->data_off = p.offset;
 		m->ol_flags = 0;
 		m->pkt_len = p.length;
 		m->data_len = p.length;
 		sum += p.length;
 	}
-	/* The arena may have ended meanwhile. Then the driver is not asked. */
-	if (likely(i == n && !pio_arena_fault(a))) {
-		*bytes = sum;
-		return 0;
-	}
-	for (uint32_t k = 0; k < n; k++)
-		a->owner[frames[k]] = PIO_OWNER_CALLER;
-	if (i < n)
-		ends_odd(a, frames[i]);
-	return -1;
+	*bytes = sum;
+	if (unlikely(i < n))
+		for (uint32_t k = 0; k < i; k++)
+			s.owner[frames[k]] = PIO_OWNER_CALLER;
+	return i;
 }
 
 struct pio_arena_result pio_arena_send(struct pio_arena_tx *q, const uint32_t *frames, uint32_t n)
@@ -777,13 +796,18 @@ struct pio_arena_result pio_arena_send(struct pio_arena_tx *q, const uint32_t *f
 	if (unlikely(gone(a, q->life, q->was)))
 		return failed(pio_hold_end());
 	n = RTE_MIN(n, (uint32_t)PIO_ARENA_BATCH);
-	claimed = claim(a, q->owner, q->longest, frames, n, mbufs);
+	claimed = claim(a, q->owner, q->longest, frames, n, mbufs, &r.bytes);
 	if (unlikely(claimed < n)) {
 		r.fault = pio_hold_end();
 		r.bad = r.fault ? 0 : claimed + 1;
+		r.bytes = 0;
 		return r;
 	}
-	if (likely(n > 0 && describe(a, frames, n, mbufs, &r.bytes) == 0)) {
+	/* The arena may have ended meanwhile. Then the driver is not asked. */
+	if (unlikely(pio_arena_fault(a))) {
+		for (uint32_t i = 0; i < n; i++)
+			a->owner[frames[i]] = PIO_OWNER_CALLER;
+	} else if (likely(n > 0)) {
 		/* All of them count before the burst, because the driver may free them within it. */
 		*out += n;
 		r.n = rte_eth_tx_burst(q->port, q->queue, mbufs, (uint16_t)n);
